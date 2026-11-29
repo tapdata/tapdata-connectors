@@ -524,7 +524,7 @@
       "scale": 16383
     },
     "real": {
-      "binaryFloat": true, "to": "TapNumber",
+      "to": "TapNumber",
       "name": "REAL",
       "precision": [
         1,
@@ -541,7 +541,7 @@
       "fixed": false
     },
     "float4": {
-      "binaryFloat": true, "to": "TapNumber",
+      "to": "TapNumber",
       "name": "FLOAT4",
       "precision": [
         1,
@@ -558,7 +558,7 @@
       "fixed": false
     },
     "double": {
-      "binaryFloat": true, "to": "TapNumber",
+      "to": "TapNumber",
       "name": "DOUBLE",
       "precision": [
         1,
@@ -575,7 +575,7 @@
       "fixed": false
     },
     "precision": {
-      "binaryFloat": true, "to": "TapNumber",
+      "to": "TapNumber",
       "name": "PRECISION",
       "precision": [
         1,
@@ -592,7 +592,7 @@
       "fixed": false
     },
     "float8": {
-      "binaryFloat": true, "to": "TapNumber",
+      "to": "TapNumber",
       "name": "FLOAT8",
       "precision": [
         1,
@@ -609,7 +609,7 @@
       "fixed": false
     },
     "binary_double": {
-      "binaryFloat": true, "to": "TapNumber",
+      "to": "TapNumber",
       "name": "BINARY_DOUBLE",
       "precision": [
         1,
@@ -626,7 +626,7 @@
       "fixed": false
     },
     "float[($precision)]": {
-      "binaryFloat": true, "to": "TapNumber",
+      "to": "TapNumber",
       "precision": [
         1,
         53
