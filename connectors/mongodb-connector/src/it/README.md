@@ -62,3 +62,9 @@ its 34-digit precision or exponent range are stored as exact decimal text. Large
 BigInteger values follow the same rule, while signed 64-bit integers remain Int64.
 This fallback changes the target BSON type to string, preserving digits rather
 than silently rounding. Query and index semantics follow the stored BSON type.
+
+The Decimal128 source codec uses the standard `TapNumberValue` exact payload from
+common-lib #225. Build and deploy with PDK API 2.0.12-SNAPSHOT containing that
+change and an Agent/runner built with its matching filters and serialization.
+Updating only the connector on an older Agent is not supported. The default
+unwrapper returns BigDecimal; the existing Mongo target BSON codecs remain unchanged.
