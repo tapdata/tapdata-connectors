@@ -71,29 +71,6 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
     private DbForgeLeaseProvider dbForgeLeaseProvider;
     private DataMap dbForgeConnectionConfig;
 
-    // The frozen TapNumberValue stores Double. Mongo's registered exact numeric
-    // carrier keeps BigDecimal instead, and has its own registered unwrap codec.
-    @Override
-    protected Set<Class<? extends io.tapdata.entity.schema.value.TapValue<?, ?>>> expectedTapValueClasses(io.tapdata.it.schema.TestDataType type) {
-        Set<Class<? extends io.tapdata.entity.schema.value.TapValue<?, ?>>> classes = new HashSet<>(super.expectedTapValueClasses(type));
-        if (type == io.tapdata.it.schema.TestDataType.DECIMAL) classes.add(io.tapdata.mongodb.codecs.ExactDecimalValue.class);
-        return classes;
-    }
-
-    @Override
-    protected Set<Class<? extends io.tapdata.entity.schema.value.TapValue<?, ?>>> expectedTapValueClassesForReadBack(io.tapdata.it.schema.TestDataType type) {
-        Set<Class<? extends io.tapdata.entity.schema.value.TapValue<?, ?>>> classes = new HashSet<>(super.expectedTapValueClassesForReadBack(type));
-        if (type == io.tapdata.it.schema.TestDataType.DECIMAL) classes.add(io.tapdata.mongodb.codecs.ExactDecimalValue.class);
-        return classes;
-    }
-
-    @Override
-    protected Set<Class<? extends io.tapdata.entity.schema.value.TapValue<?, ?>>> expectedTapValueClassesForTapType(io.tapdata.entity.schema.type.TapType type) {
-        Set<Class<? extends io.tapdata.entity.schema.value.TapValue<?, ?>>> classes = new HashSet<>(super.expectedTapValueClassesForTapType(type));
-        if (type instanceof io.tapdata.entity.schema.type.TapNumber) classes.add(io.tapdata.mongodb.codecs.ExactDecimalValue.class);
-        return classes;
-    }
-
     @Test
     @UnderTest(value = "writeRecord", requiresVerifier = true)
     @UnderTest(value = "batchRead", requiresVerifier = true)
@@ -103,7 +80,7 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
         TapTable table = discoverTable();
         registerTable(table);
         Map<String, Object> wrapped = wrapRow(rowById(batchReadAll(table), "seed"), table);
-        Object number = ((io.tapdata.entity.schema.value.TapValue<?, ?>) wrapped.get("V")).getValue();
+        Object number = ((io.tapdata.entity.schema.value.TapNumberValue) wrapped.get("V")).numberValue();
         assertEquals(0, new java.math.BigDecimal(finite).compareTo(new java.math.BigDecimal(number.toString())),
                 "reading Decimal128 must not pass through double");
         Object unwrapped = unwrapRow(wrapped).get("V");
