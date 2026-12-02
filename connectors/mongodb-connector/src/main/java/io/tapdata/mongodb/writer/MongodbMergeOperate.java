@@ -6,6 +6,7 @@ import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.kit.EmptyKit;
 import io.tapdata.mongodb.entity.MergeBundle;
 import io.tapdata.mongodb.entity.MergeFilter;
@@ -30,6 +31,7 @@ import java.util.concurrent.atomic.AtomicLong;
  **/
 public class MongodbMergeOperate {
 
+	private static final String TAG = MongodbMergeOperate.class.getSimpleName();
 	protected static final String UNSET_KEY = "$unset";
 
 	public static List<WriteModel<Document>> merge(AtomicLong inserted, AtomicLong updated, AtomicLong deleted, TapRecordEvent tapRecordEvent) {
@@ -182,8 +184,11 @@ public class MongodbMergeOperate {
 		switch (properties.getMergeType()) {
 			case updateOrInsert:
 				upsertMerge(mergeBundle, properties, mergeResult);
-				if (!mergeFilter.isAppend() && mergeFilter.getFilters().isEmpty()) {
-					mergeFilter.addFilter(filter(mergeBundle.getAfter(), properties.getJoinKeys()));
+				if (null != mergeFilter && !mergeFilter.isAppend() && mergeFilter.getFilters().isEmpty()) {
+					Map<String, Object> filterSource = MapUtils.isNotEmpty(mergeBundle.getAfter())
+							? mergeBundle.getAfter()
+							: mergeBundle.getBefore();
+					mergeFilter.addFilter(filter(filterSource, properties.getJoinKeys()));
 				}
 				break;
 			case updateWrite:
@@ -554,7 +559,25 @@ public class MongodbMergeOperate {
 				if (mergeResult.getOperation() == null) {
 					mergeResult.setOperation(MergeResult.Operation.DELETE);
 				}
+				warnIfNullDeleteFilter(filter, before);
 				break;
+		}
+	}
+
+	private static void warnIfNullDeleteFilter(Document filter, Map<String, Object> before) {
+		if (MapUtils.isEmpty(filter)) {
+			return;
+		}
+		boolean hasNonIdKey = filter.keySet().stream().anyMatch(key -> !"_id".equals(key));
+		if (!hasNonIdKey) {
+			return;
+		}
+		boolean allValuesNull = filter.values().stream().allMatch(Objects::isNull);
+		if (allValuesNull) {
+			TapLogger.warn(TAG,
+					"MongoDB DELETE merge filter has all null values for keys {} (before keys: {}). "
+							+ "Target document may not be deleted; check source preImage configuration.",
+					filter.keySet(), before != null ? before.keySet() : Collections.emptySet());
 		}
 	}
 

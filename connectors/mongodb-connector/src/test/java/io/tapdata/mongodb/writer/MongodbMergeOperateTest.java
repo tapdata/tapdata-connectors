@@ -4,6 +4,7 @@ import com.mongodb.client.model.UpdateOptions;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.mongodb.entity.MergeBundle;
 import io.tapdata.mongodb.entity.MergeFilter;
@@ -873,6 +874,96 @@ class MongodbMergeOperateTest {
 			String result = dynamicKey(targetPath, data);
 
 			assertEquals("txn_array_${txn_id}_1", result);
+		}
+	}
+
+	@Nested
+	@DisplayName("DELETE Merge Filter Fallback and Null Filter Warning Tests")
+	class DeleteMergeFilterFallbackAndWarnTest {
+		private List<Map<String, String>> joinKeys(String source, String target) {
+			Map<String, String> pair = new HashMap<>();
+			pair.put("source", source);
+			pair.put("target", target);
+			return Collections.singletonList(pair);
+		}
+
+		@Test
+		@DisplayName("recursiveMerge updateOrInsert DELETE falls back to before when after is null")
+		void recursiveMergeUpdateOrInsertDeleteUsesBeforeForMergeFilter() {
+			Map<String, Object> before = new HashMap<>();
+			before.put("_id", "oid-1");
+			before.put("TransID", "T-9001");
+			MergeBundle bundle = new MergeBundle(MergeBundle.EventOperation.DELETE, before, null);
+
+			MergeTableProperties properties = new MergeTableProperties();
+			properties.setId("main");
+			properties.setMergeType(MergeTableProperties.MergeType.updateOrInsert);
+			properties.setJoinKeys(joinKeys("TransID", "TransID"));
+
+			List<MergeResult> mergeResults = new ArrayList<>();
+			MergeFilter mergeFilter = new MergeFilter(false);
+
+			MongodbMergeOperate.recursiveMerge(
+					bundle,
+					properties,
+					mergeResults,
+					Collections.emptyList(),
+					null,
+					null,
+					mergeFilter,
+					1,
+					null
+			);
+
+			assertEquals(1, mergeResults.size());
+			assertEquals(MergeResult.Operation.DELETE, mergeResults.get(0).getOperation());
+			assertEquals("T-9001", mergeResults.get(0).getFilter().get("TransID"));
+			assertEquals(1, mergeFilter.getFilters().size());
+			assertEquals("T-9001", mergeFilter.getFilters().get(0).get("TransID"));
+		}
+
+		@Test
+		@DisplayName("upsertMerge DELETE logs WARN when non-_id filter keys are all null")
+		void upsertMergeDeleteLogsWarnWhenNonIdFilterAllNull() {
+			Map<String, Object> before = new HashMap<>();
+			before.put("_id", "oid-only");
+			MergeBundle bundle = new MergeBundle(MergeBundle.EventOperation.DELETE, before, null);
+
+			MergeTableProperties properties = new MergeTableProperties();
+			properties.setMergeType(MergeTableProperties.MergeType.updateOrInsert);
+			properties.setJoinKeys(joinKeys("TransID", "TransID"));
+
+			MergeResult mergeResult = new MergeResult();
+			try (MockedStatic<TapLogger> loggerMock = mockStatic(TapLogger.class)) {
+				MongodbMergeOperate.upsertMerge(bundle, properties, mergeResult);
+				assertEquals(MergeResult.Operation.DELETE, mergeResult.getOperation());
+				assertTrue(mergeResult.getFilter().containsKey("TransID"));
+				assertNull(mergeResult.getFilter().get("TransID"));
+				loggerMock.verify(() -> TapLogger.warn(
+						org.mockito.ArgumentMatchers.eq("MongodbMergeOperate"),
+						org.mockito.ArgumentMatchers.contains("all null values"),
+						any(), any()), org.mockito.Mockito.times(1));
+			}
+		}
+
+		@Test
+		@DisplayName("upsertMerge DELETE does not log WARN when non-_id filter key has value")
+		void upsertMergeDeleteDoesNotWarnWhenFilterPopulated() {
+			Map<String, Object> before = new HashMap<>();
+			before.put("_id", "oid-1");
+			before.put("TransID", "T-123");
+			MergeBundle bundle = new MergeBundle(MergeBundle.EventOperation.DELETE, before, null);
+
+			MergeTableProperties properties = new MergeTableProperties();
+			properties.setMergeType(MergeTableProperties.MergeType.updateOrInsert);
+			properties.setJoinKeys(joinKeys("TransID", "TransID"));
+
+			MergeResult mergeResult = new MergeResult();
+			try (MockedStatic<TapLogger> loggerMock = mockStatic(TapLogger.class)) {
+				MongodbMergeOperate.upsertMerge(bundle, properties, mergeResult);
+				assertEquals("T-123", mergeResult.getFilter().get("TransID"));
+				loggerMock.verifyNoInteractions();
+			}
 		}
 	}
 }

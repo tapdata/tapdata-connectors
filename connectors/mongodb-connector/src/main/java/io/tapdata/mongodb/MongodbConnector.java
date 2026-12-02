@@ -1385,6 +1385,9 @@ public class MongodbConnector extends ConnectorBase {
 	}
 
 	public void onStart(TapConnectionContext connectionContext) throws Throwable {
+		DataMap rawNodeConfig = connectionContext != null ? connectionContext.getNodeConfig() : null;
+		boolean preImageExplicit = rawNodeConfig != null && rawNodeConfig.containsKey("preImage") && rawNodeConfig.get("preImage") != null;
+		boolean explicitFillingEnabled = isExplicitBooleanTrue(rawNodeConfig, "enableFillingModifiedData");
 		MongodbUtil.initMongoDBConfig(connectionContext);
 		exceptionCollector = new MongodbExceptionCollector();
 		final DataMap connectionConfig = connectionContext.getConnectionConfig();
@@ -1401,7 +1404,23 @@ public class MongodbConnector extends ConnectorBase {
 			mongoDatabase = mongoClient.getDatabase(mongoConfig.getDatabase());
 			mongoVersion = MongodbUtil.getVersion(mongoClient, mongoConfig.getDatabase());
 		}
+		applyMongo6PreImageDefault(preImageExplicit, explicitFillingEnabled);
 		mongodbExecuteCommandFunction.setLog(connectionContext.getLog());
+	}
+
+	private static boolean isExplicitBooleanTrue(DataMap nodeConfig, String key) {
+		if (nodeConfig == null || !nodeConfig.containsKey(key)) {
+			return false;
+		}
+		Object value = nodeConfig.get(key);
+		return Boolean.TRUE.equals(value) || (value instanceof String && Boolean.parseBoolean(((String) value).trim()));
+	}
+
+	protected void applyMongo6PreImageDefault(boolean preImageExplicit, boolean explicitFillingEnabled) {
+		if (mongoVersion >= 6 && !preImageExplicit && !explicitFillingEnabled) {
+			mongoConfig.setPreImage(true);
+			mongoConfig.setEnableFillingModifiedData(false);
+		}
 	}
 
 	private void dropTable(TapConnectorContext connectorContext, TapDropTableEvent dropTableEvent) throws Throwable {

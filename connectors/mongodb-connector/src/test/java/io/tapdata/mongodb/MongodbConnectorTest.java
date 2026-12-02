@@ -1146,4 +1146,158 @@ class MongodbConnectorTest {
                     () -> ReflectionTestUtils.invokeMethod(mongodbConnector, "openPreImage", tapTable, nodeConfig));
         }
     }
+
+    @Nested
+    @DisplayName("MongoDB 6+ PreImage Default Fallback and Spec Visibility Tests")
+    class PreImageDefaultAndSpecTest {
+        private MongodbConnector startConnector(int version, DataMap nodeConfig) throws Throwable {
+            MongodbConnector connector = new MongodbConnector();
+            MongoClient mockClient = mock(MongoClient.class);
+            MongoDatabase mockDb = mock(MongoDatabase.class);
+            ReflectionTestUtils.setField(connector, "mongoClient", mockClient);
+            ReflectionTestUtils.setField(connector, "mongoDatabase", mockDb);
+            ReflectionTestUtils.setField(connector, "mongoVersion", version);
+
+            DataMap connectionConfig = new DataMap();
+            connectionConfig.put("isUri", true);
+            connectionConfig.put("uri", "mongodb://localhost:27017/test");
+            connectionConfig.put("database", "test");
+
+            TapConnectionContext ctx = mock(TapConnectionContext.class);
+            when(ctx.getConnectionConfig()).thenReturn(connectionConfig);
+            when(ctx.getNodeConfig()).thenReturn(nodeConfig);
+            when(ctx.getLog()).thenReturn(mock(Log.class));
+
+            connector.onStart(ctx);
+            return connector;
+        }
+
+        @Test
+        @DisplayName("MongoDB 6+: missing preImage with enableFillingModifiedData=false enables preImage by default")
+        void mongo6MissingPreImageWithFillingFalseEnablesPreImage() throws Throwable {
+            DataMap nodeConfig = new DataMap();
+            nodeConfig.put("writeConcern", "w1");
+            nodeConfig.put("enableFillingModifiedData", false);
+
+            MongodbConnector connector = startConnector(6, nodeConfig);
+            MongodbConfig config = (MongodbConfig) ReflectionTestUtils.getField(connector, "mongoConfig");
+            assertNotNull(config);
+            assertTrue(config.getPreImage());
+            assertFalse(config.isEnableFillingModifiedData());
+        }
+
+        @Test
+        @DisplayName("MongoDB 6+: empty nodeConfig enables preImage and disables enableFillingModifiedData by default")
+        void mongo6EmptyNodeConfigEnablesPreImage() throws Throwable {
+            DataMap nodeConfig = new DataMap();
+
+            MongodbConnector connector = startConnector(7, nodeConfig);
+            MongodbConfig config = (MongodbConfig) ReflectionTestUtils.getField(connector, "mongoConfig");
+            assertNotNull(config);
+            assertTrue(config.getPreImage());
+            assertFalse(config.isEnableFillingModifiedData());
+        }
+
+        @Test
+        @DisplayName("MongoDB 6+: explicit enableFillingModifiedData=true without preImage preserves filling mode")
+        void mongo6ExplicitFillingTrueKeepsPreImageFalse() throws Throwable {
+            DataMap nodeConfig = new DataMap();
+            nodeConfig.put("enableFillingModifiedData", true);
+
+            MongodbConnector connector = startConnector(6, nodeConfig);
+            MongodbConfig config = (MongodbConfig) ReflectionTestUtils.getField(connector, "mongoConfig");
+            assertNotNull(config);
+            assertFalse(config.getPreImage());
+            assertTrue(config.isEnableFillingModifiedData());
+        }
+
+        @Test
+        @DisplayName("MongoDB 6+: explicit preImage=false is strictly preserved")
+        void mongo6ExplicitPreImageFalsePreserved() throws Throwable {
+            DataMap nodeConfig = new DataMap();
+            nodeConfig.put("preImage", false);
+            nodeConfig.put("enableFillingModifiedData", false);
+
+            MongodbConnector connector = startConnector(6, nodeConfig);
+            MongodbConfig config = (MongodbConfig) ReflectionTestUtils.getField(connector, "mongoConfig");
+            assertNotNull(config);
+            assertFalse(config.getPreImage());
+            assertFalse(config.isEnableFillingModifiedData());
+        }
+
+        @Test
+        @DisplayName("MongoDB 6+: explicit preImage=true stays enabled")
+        void mongo6ExplicitPreImageTruePreserved() throws Throwable {
+            DataMap nodeConfig = new DataMap();
+            nodeConfig.put("preImage", true);
+            nodeConfig.put("enableFillingModifiedData", false);
+
+            MongodbConnector connector = startConnector(6, nodeConfig);
+            MongodbConfig config = (MongodbConfig) ReflectionTestUtils.getField(connector, "mongoConfig");
+            assertNotNull(config);
+            assertTrue(config.getPreImage());
+            assertFalse(config.isEnableFillingModifiedData());
+        }
+
+        @Test
+        @DisplayName("MongoDB <6: never auto-enables preImage regardless of enableFillingModifiedData")
+        void mongoBelow6NeverAutoEnablesPreImage() throws Throwable {
+            DataMap fillingFalse = new DataMap();
+            fillingFalse.put("enableFillingModifiedData", false);
+            MongodbConnector c1 = startConnector(5, fillingFalse);
+            MongodbConfig cfg1 = (MongodbConfig) ReflectionTestUtils.getField(c1, "mongoConfig");
+            assertNotNull(cfg1);
+            assertFalse(cfg1.getPreImage());
+            assertFalse(cfg1.isEnableFillingModifiedData());
+
+            DataMap empty = new DataMap();
+            MongodbConnector c2 = startConnector(5, empty);
+            MongodbConfig cfg2 = (MongodbConfig) ReflectionTestUtils.getField(c2, "mongoConfig");
+            assertNotNull(cfg2);
+            assertFalse(cfg2.getPreImage());
+            assertTrue(cfg2.isEnableFillingModifiedData());
+        }
+
+        @Test
+        @DisplayName("spec.json aligns all source node properties visibility to !$inputs.length")
+        void specSourceNodePropertiesUseNotInputsLength() throws Exception {
+            java.io.InputStream is = MongodbConnector.class.getClassLoader().getResourceAsStream("spec.json");
+            assertNotNull(is, "spec.json must exist on classpath");
+            StringBuilder sb = new StringBuilder();
+            try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(is, java.nio.charset.StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+            }
+            com.alibaba.fastjson.JSONObject root = com.alibaba.fastjson.JSON.parseObject(sb.toString());
+            com.alibaba.fastjson.JSONObject nodeProps = root.getJSONObject("configOptions")
+                    .getJSONObject("node")
+                    .getJSONObject("properties");
+
+            for (String key : Arrays.asList(
+                    "enableFillingModifiedData",
+                    "noCursorTimeout",
+                    "skipDeletedEventsOnFilling",
+                    "preImage",
+                    "decodeThreads",
+                    "decodeQueueSize")) {
+                com.alibaba.fastjson.JSONObject prop = nodeProps.getJSONObject(key);
+                assertNotNull(prop, "Missing node property: " + key);
+                Object reactions = prop.get("x-reactions");
+                assertNotNull(reactions, "Missing x-reactions on: " + key);
+                com.alibaba.fastjson.JSONObject firstReaction = reactions instanceof com.alibaba.fastjson.JSONArray
+                        ? ((com.alibaba.fastjson.JSONArray) reactions).getJSONObject(0)
+                        : (com.alibaba.fastjson.JSONObject) reactions;
+                com.alibaba.fastjson.JSONArray deps = firstReaction.getJSONArray("dependencies");
+                assertNotNull(deps, "Missing dependencies on: " + key);
+                assertEquals("$inputs", deps.getString(0), key + " must depend on $inputs");
+                assertFalse(deps.contains("$outputs"), key + " must not depend on $outputs");
+                String visible = firstReaction.getJSONObject("fulfill").getJSONObject("state").getString("visible");
+                assertNotNull(visible, "Missing visible expression on: " + key);
+                assertTrue(visible.contains("!$deps[0].length"), key + " visible must check !$deps[0].length, got: " + visible);
+            }
+        }
+    }
 }
