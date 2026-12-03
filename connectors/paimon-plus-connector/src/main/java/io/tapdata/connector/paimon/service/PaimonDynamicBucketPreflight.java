@@ -133,21 +133,27 @@ public final class PaimonDynamicBucketPreflight {
             // 当作“业务预检失败但资源已安全释放”。只有 checker 正常关闭才允许删除其 IO 目录。
             // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/crosspartition/GlobalIndexAssigner.java#L114
             // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/crosspartition/GlobalIndexAssigner.java#L276
-            Throwable checkerFailure = close(checker, scope);
-            failure = appendFailure(failure, checkerFailure);
-            if (checkerFailure == null) {
-                Throwable ioFailure = close(ioManager, scope);
-                failure = appendFailure(failure, ioFailure);
-                cleanupComplete = ioFailure == null;
-                try {
-                    scope.check("release preflight spill owners");
-                    PaimonSpillDirCleaner.ReleaseResult release = PaimonSpillDirCleaner.releaseAfterClose(spillDirs, cleanupComplete, scope.controller());
-                    cleanupComplete &= release.complete();
-                    failure = appendFailure(failure, release.failure());
-                } catch (Exception | Error releaseFailure) {
-                    cleanupComplete = false;
-                    failure = appendFailure(failure, releaseFailure);
-                }
+            final GlobalIndexAssigner ownedChecker = checker;
+            final IOManager ownedIo = ioManager;
+            final List<String> ownedDirs = spillDirs;
+            PaimonCleanupPlan cleanup = new PaimonCleanupPlan()
+                    .add(scope::recoverPrerequisites)
+                    .add(() -> { if (ownedChecker != null) { scope.run("close preflight index", ownedChecker::close); } })
+                    .add(() -> { if (ownedIo != null) { scope.run("close preflight IOManager", ownedIo::close); } })
+                    .add(() -> {
+                        PaimonSpillDirCleaner.ReleaseResult release = scope.call("release preflight spill owners",
+                                () -> PaimonSpillDirCleaner.releaseAfterClose(ownedDirs, true, scope.controller()));
+                        if (!release.complete()) { throw new IllegalStateException("Spill release incomplete", release.failure()); }
+                    })
+                    .add(() -> { scope.check("publish preflight close proof"); scope.completed(); });
+            // Publish before attempting cleanup, including when a reader failure has frozen ingress.
+            // Successful steps are removed so retries never re-close an already closed native handle.
+            scope.recovery(cleanup::run);
+            try {
+                cleanup.run();
+                cleanupComplete = true;
+            } catch (Exception | Error cleanupFailure) {
+                failure = appendFailure(failure, cleanupFailure);
             }
         }
         if (!cleanupComplete) { scope.retain(failure); throw new IncompleteCleanupException(tableKey, failure); }
@@ -168,12 +174,6 @@ public final class PaimonDynamicBucketPreflight {
         }
         return table.copy(Collections.singletonMap(
                 CoreOptions.CROSS_PARTITION_UPSERT_INDEX_TTL.key(), null));
-    }
-
-    private static Throwable close(AutoCloseable closeable, PaimonStopResources.Scope scope) {
-        if (closeable == null) { return null; }
-        try { scope.run("close preflight resource", closeable::close); return null; }
-        catch (Exception | Error failure) { return failure; }
     }
 
     private static Throwable appendFailure(Throwable first, Throwable next) {

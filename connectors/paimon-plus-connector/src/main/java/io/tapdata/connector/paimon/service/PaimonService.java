@@ -976,6 +976,11 @@ public class PaimonService implements AutoCloseable {
                 try {
                     commit = ddlScope.create("allocate DDL committer", () -> currentTable.newBatchWriteBuilder().newCommit());
                     commitClose = new PaimonNativeCommitterClose(commit, ddlScope);
+                    ddlScope.recovery(() -> {
+                        commitClose.close();
+                        stopController.checkAction("publish DDL committer close proof");
+                        ddlScope.completed();
+                    });
                 }
                 catch (Exception | Error allocation) {
                     if (ddlScope.hasResources()) { ddlScope.retain(allocation); } else { ddlScope.completed(); }
