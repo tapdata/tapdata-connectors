@@ -8,12 +8,16 @@ public final class PaimonGuardedReader<T> implements RecordReader<T> {
     private final RecordReader<T> delegate;
     private final PaimonStopResources.Scope scope;
     private final boolean completesScope;
+    private boolean closed;
+    private boolean delegateClosed;
     private final java.util.Set<RecordIterator<T>> outstanding = new java.util.LinkedHashSet<>();
     public PaimonGuardedReader(RecordReader<T> delegate, PaimonStopResources.Scope scope) {
         this(delegate, scope, true);
     }
     public PaimonGuardedReader(RecordReader<T> delegate, PaimonStopResources.Scope scope, boolean completesScope) {
         this.delegate = delegate; this.scope = scope; this.completesScope = completesScope;
+        if (completesScope) { scope.recovery(this::close); }
+        else { scope.recoveryPrerequisite(this::close); }
     }
     private <R> R call(String action, PaimonStopController.CheckedSupplier<R> body) throws IOException {
         try { return scope.call(action, body); }
@@ -39,13 +43,18 @@ public final class PaimonGuardedReader<T> implements RecordReader<T> {
         return guarded;
     }
     @Override public void close() throws IOException {
+        if (closed) { return; }
         try {
             // query limit、解码/回调异常都可能在 batch 中途退出。RecordReader 接口要求
             // 调用者 releaseBatch，不能推断 delegate.close 等价于释放所有 iterator。
             // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-common/src/main/java/org/apache/paimon/reader/RecordReader.java#L59
             for (RecordIterator<T> batch : new java.util.ArrayList<>(outstanding)) { batch.releaseBatch(); }
-            call("reader close", () -> { delegate.close(); return null; });
+            if (!delegateClosed) {
+                call("reader close", () -> { delegate.close(); return null; });
+                delegateClosed = true;
+            }
             scope.check("publish reader close proof");
+            closed = true;
             if (completesScope) { scope.completed(); }
         } catch (IOException | RuntimeException | Error failure) {
             scope.retain(failure);

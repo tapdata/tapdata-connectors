@@ -23,6 +23,30 @@ public final class PaimonStopController {
     private volatile boolean started;
     private volatile boolean frozen;
     private volatile boolean finished;
+    private volatile Thread recoveryThread;
+    private long recoveryStarted;
+
+    /** Only the service reclaimer may enter, after ingress and the old worker have exited. */
+    boolean beginRecovery() {
+        synchronized (gate) {
+            if (!frozen || !finished || recoveryThread != null || !actions.isEmpty()
+                    || (worker != null && worker.isAlive())) { return false; }
+            recoveryStarted = now();
+            recoveryThread = Thread.currentThread();
+            return true;
+        }
+    }
+
+    void endRecovery(boolean released) {
+        synchronized (gate) {
+            if (recoveryThread != Thread.currentThread()) { throw new IllegalStateException("Foreign reclaimer"); }
+            recoveryThread = null;
+            if (released) { PaimonStopResources.release(this); resourceRoot = null; }
+        }
+    }
+
+    public boolean isRecoveryThread() { return recoveryThread == Thread.currentThread(); }
+
     private Throwable failure;
     private volatile FinalAttempt finalAttempt;
     private StopTimeoutException timeout;
@@ -79,6 +103,7 @@ public final class PaimonStopController {
     public String owner() { return owner; }
 
     public long remainingNanos() {
+        if (isRecoveryThread()) { return Math.max(0, graceNanos - (now() - recoveryStarted)); }
         return started ? Math.max(0, totalNanos - (now() - startedNanos)) : totalNanos;
     }
 
@@ -102,6 +127,10 @@ public final class PaimonStopController {
     }
 
     private void checkLocked(String action) {
+        if (isRecoveryThread()) {
+            if (remainingNanos() == 0) { throw new FrozenException("Cleanup retry budget exhausted", failure); }
+            return;
+        }
         if (!frozen && !finished && expiredLocked()) { throw timeoutFailure(); }
         if (frozen || finished) {
             throw new FrozenException("Paimon STOP rejects " + action + " owner=" + owner, failure);
@@ -135,6 +164,7 @@ public final class PaimonStopController {
     public FinalAttempt beginFinal(String table, long identifier, PaimonCompactionLifecycle lifecycle) {
         FinalAttempt attempt;
         synchronized (gate) {
+            if (frozen) { throw new FrozenException("Recovery cannot prepare commits", failure); }
             checkLocked("final prepare");
             if (finalAttempt != null && !finalAttempt.terminated) {
                 throw new IllegalStateException("Previous final attempt is not terminated");
@@ -164,6 +194,7 @@ public final class PaimonStopController {
 
     public boolean admitFinalCommit(FinalAttempt attempt) {
         synchronized (gate) {
+            if (frozen) { throw new FrozenException("Recovery cannot commit", failure); }
             checkLocked("final commit");
             if (failure != null) { throw new IllegalStateException("STOP control failure prevents final commit", failure); }
             requireCurrent(attempt);
@@ -211,7 +242,7 @@ public final class PaimonStopController {
                         + " totalBudgetMs=" + TimeUnit.NANOSECONDS.toMillis(totalNanos)
                         + " finalBudgetMs=" + TimeUnit.NANOSECONDS.toMillis(finalNanos)
                         + " cancelGraceMs=" + TimeUnit.NANOSECONDS.toMillis(graceNanos)
-                        + "; resources retained until process exit");
+                        + "; resources retained pending safe cleanup");
             }
             return timeout;
         }

@@ -307,3 +307,23 @@ This connector is part of Tapdata and follows the same license.
 For issues and questions:
 - Tapdata Support: support@tapdata.io
 - Paimon Community: https://paimon.apache.org/community/
+
+### Failed writer cleanup recovery
+
+A failed initialization or STOP keeps the old writer fenced while its resources are being
+closed. Retained services are checked every five seconds. A cleanup retry starts only after
+business ingress, admitted native calls and the original STOP worker have exited; the commit
+scheduler is also drained before resources are closed. Only one recovery worker per service
+can run, and recovery never prepares or commits data or confirms offsets.
+
+Cleanup retries use the configured `compactionCancelGraceSeconds` as their cooperative action
+budget. Successfully completed close steps are not replayed. Physical-table ownership and the
+static retained service reference are removed only after all tracked writer resources, spill
+leases and the catalog have close proofs. The original task/STOP failure is preserved; a new
+task instance can acquire the table after recovery.
+
+Look for `[paimon-stop] event=recovery-complete`. `event=recovery-pending` means a cleanup step
+still fails and the table remains fenced. A native call that never returns, an unknown resource
+implementation, or a late allocation without a published close handle remains retained; there
+is no timeout-based force release. Recovery does not add disk capacity: correct the effective
+`diskTmpDir`/available space before restarting a task that failed with disk-full errors.

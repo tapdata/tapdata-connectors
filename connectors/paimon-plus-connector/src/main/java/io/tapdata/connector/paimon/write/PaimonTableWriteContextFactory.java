@@ -240,42 +240,52 @@ public final class PaimonTableWriteContextFactory {
             scope.check("publish table context");
             return context;
         } catch (Exception | Error original) {
-            boolean safe = !(original instanceof IncompleteCleanupException);
-            Throwable failure = !safe ? original.getCause()
+            Throwable failure = original instanceof IncompleteCleanupException ? original.getCause()
                     : original instanceof Exception && fileStoreTable.bucketMode() == BucketMode.KEY_DYNAMIC
                     ? PaimonDynamicBucketPollutedException.wrapIfPolluted(tableKey, (Exception) original) : original;
-            // 构造失败同样先停止实际任务，再消费所有 bucket Future；不能先 rawWriter.close
-            // (原生会 cancel) 或 IOManager.close (递归删除)。所有原始引用在类型检查前保存。
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/mergetree/MergeTreeWriter.java#L343
+            final PaimonNativeWriteAccess access = nativeWriteAccess;
+            final AutoCloseable writer = writerStrategy != null ? writerStrategy : rawWriter;
+            final AutoCloseable committer = tableCommitter != null ? tableCommitter
+                    : rawCommitter == null ? null
+                    : rawCommitter instanceof org.apache.paimon.table.sink.TableCommitImpl
+                    ? new PaimonNativeCommitterClose(rawCommitter, scope)
+                    : () -> { throw new IllegalArgumentException("Unknown committer maintenance executor"); };
+            final IOManager ownedIo = ioManager;
+            final List<String> ownedDirs = spillDirs;
+            io.tapdata.connector.paimon.service.PaimonCleanupPlan rollback =
+                    new io.tapdata.connector.paimon.service.PaimonCleanupPlan()
+                    .add(scope::recoverPrerequisites)
+                    .add(() -> {
+                        scope.run("shutdown construction compaction", compactionLifecycle::shutdown);
+                        while (!compactionLifecycle.isTerminated()) {
+                            scope.check("await construction compaction");
+                            compactionLifecycle.awaitTermination(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50));
+                        }
+                        if (access != null) {
+                            for (Throwable syncFailure : access.syncAll(scope)) {
+                                if (syncFailure != failure) { PaimonFailures.append(failure, syncFailure); }
+                            }
+                        }
+                    })
+                    .add(() -> { if (writer != null) { scope.run("close construction writer", writer::close); } })
+                    .add(() -> { if (committer != null) { scope.run("close construction committer", committer::close); } })
+                    .add(() -> { if (ownedIo != null) { scope.run("close construction IOManager", ownedIo::close); } })
+                    .add(() -> {
+                        PaimonSpillDirCleaner.ReleaseResult release = scope.call("release construction spill owner",
+                                () -> PaimonSpillDirCleaner.releaseAfterClose(ownedDirs, true, scope.controller()));
+                        if (!release.complete()) { throw new IllegalStateException("Spill release incomplete", release.failure()); }
+                    })
+                    .add(scope::completed);
+            scope.recovery(rollback::run);
             try {
-                scope.run("shutdown construction compaction", compactionLifecycle::shutdown);
-                while (!compactionLifecycle.isTerminated()) {
-                    scope.check("await construction compaction");
-                    compactionLifecycle.awaitTermination(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50));
-                }
-                if (nativeWriteAccess != null) {
-                    for (Throwable syncFailure : nativeWriteAccess.syncAll(scope)) {
-                        if (syncFailure != failure) { PaimonFailures.append(failure, syncFailure); }
-                    }
-                }
-                safe &= closeSuppressed(writerStrategy != null ? writerStrategy : rawWriter, failure, scope);
-                safe &= closeSuppressed(tableCommitter != null ? tableCommitter : rawCommitter == null ? null
-                        : new PaimonNativeCommitterClose(rawCommitter, scope), failure, scope);
-                if (ioManager != null && safe) {
-                    boolean deleted = closeSuppressed(ioManager, failure, scope);
-                    final List<String> ownedDirs = spillDirs;
-                    PaimonSpillDirCleaner.ReleaseResult release = scope.call("release construction spill owner",
-                            () -> PaimonSpillDirCleaner.releaseAfterClose(ownedDirs, deleted, scope.controller()));
-                    safe = deleted && release.complete();
-                    if (release.failure() != null) { PaimonFailures.append(failure, release.failure()); }
-                }
-                scope.check("publish construction rollback");
-            } catch (Exception | Error cleanup) {
-                safe = false;
-                if (cleanup != failure) { PaimonFailures.append(failure, cleanup); }
+                if (original instanceof IncompleteCleanupException) { throw (IncompleteCleanupException) original; }
+                rollback.run();
             }
-            if (safe) { scope.completed(); } else { scope.retain(failure); }
-            if (!safe) { throw new IncompleteCleanupException(tableKey, failure); }
+            catch (Exception | Error cleanup) {
+                if (cleanup != failure && cleanup != original) { PaimonFailures.append(failure, cleanup); }
+                scope.retain(failure);
+                throw new IncompleteCleanupException(tableKey, failure);
+            }
             if (failure instanceof Error) { throw (Error) failure; }
             throw (Exception) failure;
         }
@@ -302,14 +312,4 @@ public final class PaimonTableWriteContextFactory {
         return (TableWriteImpl<?>) rawWriter;
     }
 
-    private static boolean closeSuppressed(AutoCloseable closeable, Throwable original, PaimonStopResources.Scope scope) {
-        if (closeable == null) { return true; }
-        try {
-            scope.run("close construction resource", closeable::close);
-            return true;
-        } catch (Exception | Error closeError) {
-            if (closeError != original) { PaimonFailures.append(original, closeError); }
-            return false;
-        }
-    }
 }
