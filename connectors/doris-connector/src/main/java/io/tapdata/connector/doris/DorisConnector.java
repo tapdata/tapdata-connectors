@@ -1,6 +1,7 @@
 package io.tapdata.connector.doris;
 
 import io.tapdata.common.CommonDbConnector;
+import io.tapdata.common.ResultSetConsumer;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.ddl.DorisDDLSqlGenerator;
 import io.tapdata.connector.doris.streamload.DorisStreamLoader;
@@ -59,6 +60,12 @@ public class DorisConnector extends CommonDbConnector {
     private DorisConfig dorisConfig;
     private final Map<String, DorisStreamLoader> dorisStreamLoaderMap = new ConcurrentHashMap<>();
 
+
+    @Override
+    protected void queryAdvanceFilterRows(String sql, ResultSetConsumer consumer) throws SQLException {
+        // Connector/J uses this fetch size for client-side streaming.
+        jdbcContext.query(sql, Integer.MIN_VALUE, consumer);
+    }
 
     @Override
     public void onStart(TapConnectionContext tapConnectionContext) {

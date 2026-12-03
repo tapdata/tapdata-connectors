@@ -929,15 +929,19 @@ public abstract class CommonDbConnector extends ConnectorBase {
         eventsOffsetConsumer.accept(eventList, offsetState);
     }
 
+    protected void queryAdvanceFilterRows(String sql, ResultSetConsumer consumer) throws SQLException {
+        jdbcContext.query(sql, consumer);
+    }
+
     //for mysql type (with offset & limit)
     protected void queryByAdvanceFilterWithOffset(TapConnectorContext connectorContext, TapAdvanceFilter filter, TapTable table, Consumer<FilterResults> consumer) throws Throwable {
         String sql = commonSqlMaker.buildSelectClause(table, filter, false) + getSchemaAndTable(table.getId()) + commonSqlMaker.buildSqlByAdvanceFilter(filter);
-        jdbcContext.query(sql, resultSet -> {
+        queryAdvanceFilterRows(sql, resultSet -> {
             FilterResults filterResults = new FilterResults();
             try {
                 List<String> allColumn = DbKit.getColumnsFromResultSet(resultSet);
                 while (resultSet.next()) {
-                    DataMap dataMap = DbKit.getRowFromResultSet(resultSet, allColumn);
+                    DataMap dataMap = DbKit.getPositionedRowFromResultSet(resultSet, allColumn);
                     processDataMap(dataMap, table);
                     filterResults.add(dataMap);
                     if (filterResults.getResults().size() == BATCH_ADVANCE_READ_LIMIT) {
