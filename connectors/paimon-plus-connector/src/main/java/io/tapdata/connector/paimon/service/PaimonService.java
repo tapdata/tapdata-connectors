@@ -1740,7 +1740,7 @@ public class PaimonService implements AutoCloseable {
             validateHashKeyEncoding(tableKey, tableName, target);
             FileStoreTable fileStoreTable = PaimonWriteOptions.runtimeWriteTable(target, config);
             log.info("Paimon write-buffer spill decision for table {}: spillable={}, diskTmpDir={}",
-                    tableKey, PaimonWriteOptions.spillValue(config), config.getDiskTmpDir(tableName));
+                    tableKey, PaimonWriteOptions.spillValue(config), config.getDiskTmpDir());
             // Contract resolution must precede commit-state binding and the HASH_DYNAMIC
             // RocksDB pollution preflight, not merely raw writer construction.
             PaimonWriteSemanticContract writeSemanticContract =
@@ -1761,7 +1761,7 @@ public class PaimonService implements AutoCloseable {
                             config.getFullWarehousePath(),
                             tableKey,
                             fileStoreTable,
-                            config.getDiskTmpDir(tableName),
+                            config.getDiskTmpDir(),
                             stopResources.scope("preflight " + tableKey, stopController));
                 }
                 if (fileStoreTable.bucketMode() == BucketMode.KEY_DYNAMIC
@@ -1776,7 +1776,7 @@ public class PaimonService implements AutoCloseable {
                         tableName,
                         fileStoreTable,
                         binding.commitUser(),
-                        config.getDiskTmpDir(tableName),
+                        config.getDiskTmpDir(),
                         binding.nextCommitIdentifier(),
                         binding.store(),
                         io.tapdata.connector.paimon.write.bucket.DefaultPaimonBucketWriterRuntimeFactory.INSTANCE,
@@ -1793,7 +1793,7 @@ public class PaimonService implements AutoCloseable {
                 try {
                     PaimonStopLog.offerError(log, "Paimon writer initialization failed: table=" + tableKey
                             + ", bucketMode=" + fileStoreTable.bucketMode() + ", diskTmpDir="
-                            + config.getDiskTmpDir(tableName) + ", cause=" + e, e);
+                            + config.getDiskTmpDir() + ", cause=" + e, e);
                 } catch (RuntimeException | LinkageError ignored) { }
                 if (construction.hasResources() || stopController.isRetained() || stopController.expired() || e instanceof io.tapdata.connector.paimon.write.PaimonTableWriteContextFactory.IncompleteCleanupException) {
                     unsafeResourceOwners.add(tableKey);
