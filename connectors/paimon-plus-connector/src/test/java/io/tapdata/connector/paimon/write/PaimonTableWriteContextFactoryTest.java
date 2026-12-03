@@ -334,7 +334,7 @@ class PaimonTableWriteContextFactoryTest {
             assertTrue(Arrays.asList(original.getSuppressed()).contains(cleanup));
             InOrder order = inOrder(fixture.writer, fixture.committer, io);
             order.verify(fixture.writer).close();
-            order.verify(fixture.committer).close();
+            if (resource != RollbackResource.WRITER) { order.verify(fixture.committer).close(); }
             if (resource == RollbackResource.IO) {
                 order.verify(io).close();
             } else {
@@ -349,7 +349,7 @@ class PaimonTableWriteContextFactoryTest {
                 assertEquals(0, SpillTestSupport.reclaimInOtherJvm(dir));
             }
             verify(fixture.writer, org.mockito.Mockito.times(1)).close();
-            verify(fixture.committer, org.mockito.Mockito.times(1)).close();
+            verify(fixture.committer, org.mockito.Mockito.times(resource == RollbackResource.WRITER ? 0 : 1)).close();
         } finally {
             if (io != null) {
                 org.mockito.Mockito.doCallRealMethod().when(io).close();
@@ -418,13 +418,15 @@ class PaimonTableWriteContextFactoryTest {
             InOrder order = inOrder(reader, assigner, fixture.writer, fixture.committer, io);
             order.verify(reader).close();
             order.verify(assigner).close();
-            order.verify(fixture.writer).close();
-            order.verify(fixture.committer).close();
-            if (!assignerCloseFails) { order.verify(io).close(); }
+            if (!assignerCloseFails) {
+                order.verify(fixture.writer).close();
+                order.verify(fixture.committer).close();
+                order.verify(io).close();
+            }
             verify(reader, org.mockito.Mockito.times(1)).close();
             verify(assigner, org.mockito.Mockito.times(1)).close();
-            verify(fixture.writer, org.mockito.Mockito.times(1)).close();
-            verify(fixture.committer, org.mockito.Mockito.times(1)).close();
+            verify(fixture.writer, org.mockito.Mockito.times(assignerCloseFails ? 0 : 1)).close();
+            verify(fixture.committer, org.mockito.Mockito.times(assignerCloseFails ? 0 : 1)).close();
         } finally {
             if (io != null) {
                 io.close();

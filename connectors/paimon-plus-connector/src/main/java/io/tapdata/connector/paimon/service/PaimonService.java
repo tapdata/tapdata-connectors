@@ -128,6 +128,7 @@ public class PaimonService implements AutoCloseable {
     private final PaimonConfig config;
     /** Paimon Catalog 实例，负责数据库、表元数据和 FileStoreTable 的访问。 */
     private Catalog catalog;
+    private boolean catalogClosed;
 
     /**
      * 表级规范写上下文，Key 为 {@code database.tableName}。
@@ -3372,6 +3373,73 @@ public class PaimonService implements AutoCloseable {
         if (failure != null) { rethrow(failure); }
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean recoveryRunning = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** The timer never performs native IO; a stuck service cannot block recovery of other services. */
+    void requestRetainedRecovery() {
+        if (PaimonStopResources.retainedRoot(stopController) != this
+                || !stopController.isFinished() || !recoveryRunning.compareAndSet(false, true)) { return; }
+        Thread recovery = new Thread(CLOSE_WORKER_THREAD_GROUP, () -> {
+            try { recoverRetainedResources(); }
+            finally { recoveryRunning.set(false); }
+        }, "paimon-resource-recovery-" + serviceWriterOwner.substring(0, 8));
+        recovery.setDaemon(true);
+        recovery.setContextClassLoader(getClass().getClassLoader());
+        recovery.start();
+    }
+
+    void recoverRetainedResources() {
+        // Freeze ingress before checking quiescence; never race a late constructor or old close worker.
+        lifecycle.beginStopping();
+        if (!lifecycle.isQuiescent() || !stopController.beginRecovery()) { return; }
+        boolean released = false;
+        try {
+            awaitSchedulerTermination(stopController);
+            synchronized (this) {
+                stopResources.recoverExcept(catalogScope);
+                if (stopResources.size() != (catalogScope == null ? 0 : 1)) {
+                    throw new IllegalStateException("Resource cleanup proof incomplete");
+                }
+                for (PaimonTableWriteContext context : tableWriteContexts.values()) {
+                    if (!context.cleanupComplete()) { throw new IllegalStateException("Writer cleanup proof incomplete"); }
+                }
+                if (catalogScope != null && (catalogScope.hasUnpublishedAllocation()
+                        || (catalog == null && catalogScope.hasResources()))) {
+                    throw new IllegalStateException("Catalog allocation has no published close handle");
+                }
+                if (catalog != null) {
+                    if (!catalogClosed) {
+                        stopController.run("recovery close catalog", catalog::close);
+                        catalogClosed = true;
+                    }
+                    catalog = null;
+                }
+                if (catalogScope != null) { catalogScope.completed(); catalogScope = null; }
+                // All construction scopes and live contexts supplied positive close proofs.
+                for (String tableKey : new ArrayList<>(physicalTableByLogicalTable.keySet())) {
+                    unregisterPhysicalTableOwner(tableKey);
+                }
+                tableWriteContexts.clear();
+                unsafeResourceOwners.clear();
+                commitLocks.clear();
+                drainingTables.clear();
+                microBatchCoordinator.clear();
+                clearAllTableDerivedCaches();
+                dynamicSourceIngressGuards.clear();
+                activeConnectorContext = null;
+                boundTaskStateMap = null;
+                flushOffsetCallback = null;
+                released = true;
+            }
+            safeCloseInfo(closeLogFields(stopController, "recovery-complete"));
+        } catch (Exception | LinkageError failure) {
+            PaimonStopLog.offerError(log, closeLogFields(stopController, "recovery-pending"), failure);
+        } finally {
+            // The old business failure and STOP outcome stay immutable; only resource ownership changes.
+            stopController.endRecovery(released);
+        }
+    }
+
     private PaimonStopController startCloseOperation() {
         synchronized (closeCoordinationLock) {
             if (closeOperation != null) { return closeOperation; }
@@ -3533,6 +3601,7 @@ public class PaimonService implements AutoCloseable {
             setClosePhase(operation, "<service>", "CLOSE_SERVICE");
             try {
                 operation.run("close catalog", catalog::close);
+                catalogClosed = true;
                 operation.checkAction("publish catalog close proof");
                 catalog = null;
                 if (catalogScope != null) { catalogScope.completed(); catalogScope = null; }
@@ -3600,7 +3669,7 @@ public class PaimonService implements AutoCloseable {
         if (terminal.retained && terminal.timedOut) {
             PaimonStopLog.offer(log, "[paimon-stop] event=timeout-retained owner=" + serviceWriterOwner
                     + " phase=" + terminal.phase + " table=" + terminal.table + terminal.diagnostics
-                    + " message=STOP 失败返回；资源/owner保留；需要确认旧进程退出", terminal.failure);
+                    + " message=STOP 失败返回；资源/owner保留；等待安全回收", terminal.failure);
         }
         PaimonStopLog.offer(log, "[paimon-stop] event=finished outcome=" + outcome
                 + " owner=" + serviceWriterOwner + " phase=" + terminal.phase + " table=" + terminal.table
@@ -3609,7 +3678,7 @@ public class PaimonService implements AutoCloseable {
                 + terminal.diagnostics
                 + " droppedLogs=" + PaimonStopLog.droppedCount()
                 + (terminal.failure == null ? " message=正常退出" : " message=退出失败")
-                + (terminal.retained ? " resources=保留至进程退出" : ""), terminal.failure);
+                + (terminal.retained ? " resources=隔离等待安全回收" : ""), terminal.failure);
     }
 
     private void awaitSchedulerTermination(PaimonStopController operation) {
