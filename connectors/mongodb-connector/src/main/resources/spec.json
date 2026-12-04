@@ -373,11 +373,11 @@
 					"default": false,
 					"x-reactions": {
 						"dependencies": [
-							"$outputs"
+							"$inputs"
 						],
 						"fulfill": {
 							"state": {
-								"visible": "{{$deps[0].length>0}}"
+								"visible": "{{!$deps[0].length}}"
 							}
 						}
 					}, "x-index": 4
@@ -394,11 +394,11 @@
 					"default": true,
 					"x-reactions": {
 						"dependencies": [
-							"$outputs", ".enableFillingModifiedData"
+							"$inputs", ".enableFillingModifiedData"
 						],
 						"fulfill": {
 							"state": {
-								"visible": "{{$deps[0].length>0 && $deps[1]}}"
+								"visible": "{{!$deps[0].length && $deps[1]}}"
 							}
 						}
 					},
@@ -416,11 +416,11 @@
 					"x-reactions": [
 						{
 							"dependencies": [
-								"$outputs"
+								"$inputs"
 							],
 							"fulfill": {
 								"state": {
-									"visible": "{{$values.attrs.db_version !== undefined && parseInt($values.attrs.db_version.match(/\\d+/)[0]) >= 6 && $deps[0].length>0}}",
+									"visible": "{{$values.attrs.db_version !== undefined && parseInt($values.attrs.db_version.match(/\\d+/)[0]) >= 6 && !$deps[0].length}}",
 									"value": "{{$self.visible && $self.value === undefined ? true : $self.value}}"
 								}
 							}
@@ -450,11 +450,11 @@
 					},
 					"x-reactions": {
 						"dependencies": [
-							"$outputs"
+							"$inputs"
 						],
 						"fulfill": {
 							"state": {
-								"visible": "{{$deps[0].length>0}}"
+								"visible": "{{!$deps[0].length}}"
 							}
 						}
 					},
@@ -472,11 +472,11 @@
 					},
 					"x-reactions": {
 						"dependencies": [
-							"$outputs"
+							"$inputs"
 						],
 						"fulfill": {
 							"state": {
-								"visible": "{{$deps[0].length>0}}"
+								"visible": "{{!$deps[0].length}}"
 							}
 						}
 					},
