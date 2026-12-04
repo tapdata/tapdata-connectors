@@ -176,6 +176,31 @@ class PaimonDynamicBucketPreflightCleanupTest {
                     assertTrue(Files.isDirectory(Paths.get(dir)));
                 }
             }
+            if (scenario != CleanupFailure.NONE) {
+                if (scenario.error) {
+                    assertThrows(AssertionError.class, first::recoverRetainedResources);
+                } else {
+                    first.recoverRetainedResources();
+                }
+                assertThrows(InvocationTargetException.class,
+                        () -> registerMethod().invoke(second, tableKey, table));
+                org.mockito.Mockito.doNothing().when(checkers.constructed().get(0)).close();
+                doCallRealMethod().when(io).close();
+                first.recoverRetainedResources();
+                org.junit.jupiter.api.Assertions.assertNull(PaimonStopResources.retainedRoot(
+                        (PaimonStopController) field(first, "stopController")));
+                assertTrue(((PaimonStopResources) field(first, "stopResources")).isEmpty());
+                assertDoesNotThrow(() -> registerMethod().invoke(second, tableKey, table));
+                // The background reaper may also retry while the injected close failure is active.
+                verify(checkers.constructed().get(0), scenario.checker
+                        ? org.mockito.Mockito.atLeast(3) : times(1)).close();
+                for (String dir : dirs) {
+                    assertFalse(SpillTestSupport.ownerRegistered(dir));
+                    assertFalse(Files.exists(Paths.get(dir)));
+                }
+                assertTrue(persisted.keySet().stream().noneMatch(
+                        key -> key.startsWith("paimon.hash-dynamic-preflight-v1.")));
+            }
         } finally {
             // 注入的 checker 没有真实后台访问者；退出构造 mock 作用域后才允许测试回收保留的资源。
             // 不使用生产 unregister 伪造成功证明，先执行真实 IO close，再释放测试持有的 owner。

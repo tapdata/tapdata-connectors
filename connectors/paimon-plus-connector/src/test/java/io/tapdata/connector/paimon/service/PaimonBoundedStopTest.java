@@ -33,7 +33,7 @@ class PaimonBoundedStopTest {
         assertFalse(f.control().isRetained()); verify(scheduler, times(2)).shutdownAndAwait(anyLong(), any());
     }
 
-    @Test void timeoutMustLogImmutableDiagnosticsAndProcessExitInstructionOnce() throws Exception {
+    @Test void timeoutMustLogImmutableDiagnosticsAndRecoveryInstructionOnce() throws Exception {
         java.util.List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
         Log log = mock(Log.class, invocation -> {
             if (invocation.getMethod().getName().equals("info")) { events.add(invocation.getArgument(0)); }
@@ -55,7 +55,7 @@ class PaimonBoundedStopTest {
                     "executorTerminated=unknown", "prepareReturned=false", "inFlightAction="}) {
                 assertTrue(retained.contains(field), retained);
             }
-            assertTrue(retained.contains("需要确认旧进程退出"));
+            assertTrue(retained.contains("等待安全回收"));
             assertFalse(events.stream().anyMatch(e -> e.contains("正常退出")));
         } finally { release.countDown(); f.worker().join(3000); }
     }
@@ -161,10 +161,14 @@ class PaimonBoundedStopTest {
             assertSame(catalog, get(f.service, "catalog"));
             assertSame(terminal, f.control().terminal().failure);
             verify(catalog, times(1)).close();
+            f.service.recoverRetainedResources();
+            verify(catalog, times(1)).close();
+            assertNull(get(f.service, "catalog"));
+            assertNull(PaimonStopResources.retainedRoot(f.control()));
         } finally { release.countDown(); }
     }
 
-    @Test void ignoredInterruptMustKeepSpillAndNeverCloseAfterLatePhysicalExit() throws Exception {
+    @Test void ignoredInterruptMustKeepSpillUntilPhysicalExitThenAllowCleanupRecovery() throws Exception {
         Fixture f = new Fixture(10, 1, 2);
         Table t = f.table();
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
@@ -184,9 +188,12 @@ class PaimonBoundedStopTest {
             release.countDown();
             assertTrue(t.lifecycle.awaitTermination(TimeUnit.SECONDS.toNanos(3)));
             f.worker().join(3000);
-            verify(t.writer, never()).close();
+            f.service.recoverRetainedResources();
+            verify(t.writer, times(1)).close();
             verify(t.committer, never()).commit(anyLong(), anyList());
-            verify(t.io, never()).close();
+            verify(t.io, times(1)).close();
+            assertTrue(t.context.cleanupComplete());
+            assertNull(PaimonStopResources.retainedRoot(f.control()));
         } finally { release.countDown(); }
     }
 

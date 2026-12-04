@@ -45,6 +45,31 @@ import static org.mockito.Mockito.when;
 class KeyDynamicBucketWriterStrategyTest {
 
     @Test
+    void failedNativeWriterCloseMustRetryWithoutClosingAssignerTwice() throws Exception {
+        Fixture fixture = new Fixture();
+        KeyDynamicBucketWriterStrategy strategy = fixture.create();
+        IOException failure = new IOException("writer close failed");
+        doThrow(failure).doNothing().when(fixture.writer).close();
+        assertSame(failure, assertThrows(IOException.class, strategy::close));
+        strategy.close();
+        strategy.close();
+        verify(fixture.assigner, org.mockito.Mockito.times(1)).close();
+        verify(fixture.writer, org.mockito.Mockito.times(2)).close();
+    }
+
+    @Test
+    void failedAssignerCloseMustNotBecomeFalseSuccessOnRepeatedClose() throws Exception {
+        Fixture fixture = new Fixture();
+        KeyDynamicBucketWriterStrategy strategy = fixture.create();
+        IOException failure = new IOException("assigner close failed");
+        doThrow(failure).doNothing().when(fixture.assigner).close();
+        assertSame(failure, assertThrows(IOException.class, strategy::close));
+        strategy.close();
+        verify(fixture.assigner, org.mockito.Mockito.times(2)).close();
+        verify(fixture.writer, org.mockito.Mockito.times(1)).close();
+    }
+
+    @Test
     void constructionMustOpenAssignerWithExpectedSingleWriterArguments() throws Exception {
         Fixture fixture = new Fixture();
 

@@ -310,6 +310,26 @@ class PaimonServicePhysicalTableOwnerTest {
         }
     }
 
+    @Test
+    void retainedDdlCommitterMustRecoverWithoutRepeatingTruncate() throws Exception {
+        try (DdlOwnerFixture fixture = new DdlOwnerFixture()) {
+            DdlOperation.CLEAR.blockAction(fixture, new CountDownLatch(1), new CountDownLatch(0));
+            doThrow(new IOException("transient close failure")).when(fixture.truncateCommitter).close();
+            assertThrows(Exception.class, () -> fixture.first.clearTable(DdlOwnerFixture.TABLE_NAME));
+            fixture.first.recoverRetainedResources();
+            fixture.assertOwnerRejected();
+            org.mockito.Mockito.doNothing().when(fixture.truncateCommitter).close();
+            fixture.first.recoverRetainedResources();
+            PaimonStopController controller = (PaimonStopController) serviceField(fixture.first, "stopController");
+            assertNull(PaimonStopResources.retainedRoot(controller));
+            assertTrue(((PaimonStopResources) serviceField(fixture.first, "stopResources")).isEmpty());
+            assertDoesNotThrow(() -> fixture.register.invoke(fixture.second,
+                    DdlOwnerFixture.TABLE_KEY, fixture.physicalTable));
+            verify(fixture.truncateCommitter, times(1)).truncateTable();
+            verify(fixture.truncateCommitter, times(3)).close();
+        }
+    }
+
     @ParameterizedTest(name = "{0}: {1} 必须保留旧上下文及 owner")
     @CsvSource({
             "CLEAR, PREPARE_FAILURE",
