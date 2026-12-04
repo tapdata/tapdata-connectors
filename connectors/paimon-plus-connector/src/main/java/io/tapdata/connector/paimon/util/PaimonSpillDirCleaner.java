@@ -1,6 +1,7 @@
 package io.tapdata.connector.paimon.util;
 
 import io.tapdata.connector.paimon.service.PaimonStopResources;
+import io.tapdata.connector.paimon.service.PaimonCleanupPlan;
 import org.apache.paimon.disk.BufferFileReader;
 import org.apache.paimon.disk.BufferFileWriter;
 import org.apache.paimon.disk.FileIOChannel;
@@ -158,7 +159,22 @@ public final class PaimonSpillDirCleaner {
                     PaimonSpillAudit.details("owner", lease.ownerLabel(), "spillDirs", paths));
             return new IOManagerBuildResult(ioManager, paths);
         } catch (Exception | Error failure) {
-            // IOManager 已构造：按 V1.2 语义保留租约与锁，不 close、不递归删除（Spec D6）。
+            // The caller never receives this manager on failure. Keep its cleanup as a
+            // prerequisite of both preflight and writer rollback, before either can publish proof.
+            // Do not close inline: retain first and let the guarded recovery thread retry.
+            PaimonCleanupPlan cleanup = new PaimonCleanupPlan()
+                    .add(() -> scope.run("close unregistered IOManager", ioManager::close));
+            for (PaimonSpillLease.Root root : lease.roots()) {
+                cleanup.add(() -> {
+                    Throwable retireFailure = scope.call("retire unregistered spill lease", root::retire);
+                    if (retireFailure != null) {
+                        throw new IllegalStateException("Spill lease retirement incomplete", retireFailure);
+                    }
+                    scope.check("publish unregistered spill close proof");
+                    OWNERS.entrySet().removeIf(entry -> entry.getValue() == root);
+                });
+            }
+            scope.recoveryPrerequisite(cleanup::run);
             List<java.util.Map<String, Object>> state =
                     PaimonLocalDirectories.describeRoots(Arrays.asList(lease.ioRoots()));
             failure.addSuppressed(new IOException("Paimon spill directory evidence: owner="
