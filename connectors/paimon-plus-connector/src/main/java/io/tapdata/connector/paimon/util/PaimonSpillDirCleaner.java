@@ -438,7 +438,7 @@ public final class PaimonSpillDirCleaner {
                                     + ", legacyDirectories=" + result.legacyDirectories
                                     + ", budgetExhausted=" + result.budgetExhausted, null);
                     if (result.legacyDirectories > 0) {
-                        io.tapdata.connector.paimon.service.PaimonStopLog.offerWarn(log,
+                        io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
                                 "Legacy Paimon spill directories remain under " + snapshot
                                         + "; observedBytes=" + result.legacyBytes
                                         + ", sizeIncomplete=" + result.legacySizeIncomplete

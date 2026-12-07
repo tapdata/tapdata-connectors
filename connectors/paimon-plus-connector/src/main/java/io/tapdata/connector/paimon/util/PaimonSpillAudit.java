@@ -91,10 +91,10 @@ public final class PaimonSpillAudit {
         return new PaimonSpillAudit((event, fields, failure) -> {
             // Enqueue before calling the engine sink: a blocked appender cannot hide this outlet.
             if (event.severity == Severity.ERROR) {
-                io.tapdata.connector.paimon.service.PaimonStopLog.offerError(log,
+                io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
                         "Paimon spill " + event + " " + fields, failure);
             } else if (event.severity == Severity.WARN) {
-                io.tapdata.connector.paimon.service.PaimonStopLog.offerWarn(log,
+                io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
                         "Paimon spill " + event + " " + fields, failure);
             }
             engineSink.emit(event, fields, failure);
