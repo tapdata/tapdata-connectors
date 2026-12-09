@@ -293,6 +293,8 @@ public class OceanbaseConnector extends MysqlConnector {
         } finally {
             try {
                 reader.stop();
+            } catch (RuntimeException cleanupFailure) {
+                tapLogger.warn("Failed to stop OceanBase log reader", cleanupFailure);
             } finally {
                 synchronized (readerLock) {
                     if (oceanbaseReader == reader) {

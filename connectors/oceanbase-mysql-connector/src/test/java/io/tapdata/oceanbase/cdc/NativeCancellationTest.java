@@ -30,6 +30,7 @@ class NativeCancellationTest {
 
     private class Reader extends OceanbaseNativeReader {
         final AtomicBoolean alive = new AtomicBoolean(true);
+        final AtomicBoolean failLiveness = new AtomicBoolean();
         final CountDownLatch reading = new CountDownLatch(1);
         final CountDownLatch eof = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(0);
@@ -65,7 +66,10 @@ class NativeCancellationTest {
 
         Future<?> launch(ExecutorService executor) {
             return executor.submit(() -> {
-                try { start(alive::get); }
+                try { start(() -> {
+                    if (failLiveness.compareAndSet(true, false)) throw new IllegalStateException("transient liveness failure");
+                    return alive.get();
+                }); }
                 catch (Throwable failure) { throw new AssertionError(failure); }
             });
         }
@@ -117,7 +121,15 @@ class NativeCancellationTest {
                 Thread.sleep(10);
             }
             String pid = Files.readAllLines(reader.directory.resolve("helper.pid")).get(0);
-            if (ready) awaitBlockedRead(reader);
+            if (ready) {
+                awaitBlockedRead(reader);
+                reader.failLiveness.set(true);
+                long observed = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (reader.failLiveness.get()) {
+                    assertTrue(System.nanoTime() < observed);
+                    Thread.sleep(10);
+                }
+            }
             reader.alive.set(false);
             if (connectorStop) {
                 OceanbaseConnector connector = new OceanbaseConnector();
@@ -161,10 +173,21 @@ class NativeCancellationTest {
     }
 
     @Test void failedDirectoryRemovalIsRetriedAndSharedRuntimeSurvives() throws Exception {
+        checkDeletionRetry(false);
+    }
+
+    @Test void uncheckedDeletionFailureIsRetriedAndReaderCanRestart() throws Exception {
+        checkDeletionRetry(true);
+    }
+
+    private void checkDeletionRetry(boolean unchecked) throws Exception {
         AtomicBoolean failDelete = new AtomicBoolean(true);
         Reader reader = new Reader() {
             @Override void deleteDirectory(File directory) throws IOException {
-                if (failDelete.get()) throw new IOException("temporary filesystem failure");
+                if (failDelete.get()) {
+                    if (unchecked) throw new SecurityException("temporary filesystem failure");
+                    throw new IOException("temporary filesystem failure");
+                }
                 super.deleteDirectory(directory);
             }
         };
@@ -182,6 +205,18 @@ class NativeCancellationTest {
                 Thread.sleep(20);
             }
             assertTrue(Files.exists(shared));
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> restarted = reader.launch(executor);
+                awaitBlockedRead(reader);
+                reader.alive.set(false);
+                restarted.get(5, TimeUnit.SECONDS);
+                assertFalse(Files.exists(reader.directory));
+                assertTrue(Files.exists(shared));
+            } finally {
+                reader.alive.set(false);
+                executor.shutdownNow();
+            }
         } finally {
             failDelete.set(false);
             reader.stop();

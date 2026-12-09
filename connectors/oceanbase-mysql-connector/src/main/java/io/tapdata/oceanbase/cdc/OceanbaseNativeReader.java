@@ -65,7 +65,7 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
         final Process helperProcess;
         synchronized (this) {
             if (reading || process != null || workDir != null) {
-                throw new IllegalStateException("Previous obcdc helper directory is still in use: " + workDir);
+                throw new IllegalStateException("Previous obcdc-helper session has not finished: " + workDir);
             }
             if (!isAlive.get()) {
                 return;
@@ -218,6 +218,8 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
 
     @Override
     public synchronized void stop() {
+        // Terminate the helper before closing pipes: closing a pipe can wait on a blocked reader.
+        // Keep the identity check and cleanup under the same lock to protect subsequent sessions.
         if (process != null) {
             process.destroy();
             try {
@@ -247,7 +249,7 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
             try {
                 deleteDirectory(workDir);
                 workDir = null;
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 tapLogger.warn("Failed to remove obcdc helper directory {}; cleanup will retry: {}", workDir, e.getMessage());
                 retryCleanup();
             }
@@ -276,20 +278,22 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
         Thread watcher = new Thread(() -> {
             try {
                 while (!Thread.currentThread().isInterrupted()) {
-                    if (!isAlive.get()) {
-                        synchronized (this) {
-                            if (process == helperProcess) {
-                                stop();
+                    try {
+                        if (!isAlive.get()) {
+                            synchronized (this) {
+                                if (process == helperProcess) {
+                                    stop();
+                                }
                             }
+                            return;
                         }
-                        return;
+                    } catch (Exception failure) {
+                        tapLogger.warn("Failed to observe obcdc-helper cancellation; will retry: {}", failure.getMessage());
                     }
                     Thread.sleep(100);
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-            } catch (Exception failure) {
-                tapLogger.warn("Failed to observe obcdc-helper cancellation: {}", failure.getMessage());
             }
         }, "OceanBaseNativeReader-Cancellation");
         watcher.setDaemon(true);
@@ -310,7 +314,11 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                         if (cleanupRetry != Thread.currentThread()) {
                             return;
                         }
-                        stop();
+                        try {
+                            stop();
+                        } catch (RuntimeException failure) {
+                            tapLogger.warn("Failed to clean up obcdc-helper; will retry: {}", failure.getMessage());
+                        }
                     }
                 }
             } catch (InterruptedException interrupted) {
