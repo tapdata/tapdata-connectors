@@ -26,15 +26,21 @@ import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.connector.common.vo.TapHashResult;
 import io.tapdata.pdk.apis.functions.connector.common.vo.TapPartitionResult;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -44,6 +50,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -151,6 +158,69 @@ public class PostgresConnectorTest {
                 .fromTapValue(value, targetField);
 
         Assertions.assertEquals(previousValue, converted);
+    }
+
+    @Test
+    void timeWithTimeZoneJdbCRoundTrip() throws Exception {
+        String jdbcUrl = System.getenv("TAPDATA_POSTGRES_TEST_URL");
+        Assumptions.assumeTrue(jdbcUrl != null && !jdbcUrl.isBlank(),
+                "Set TAPDATA_POSTGRES_TEST_URL to run the PostgreSQL timetz round-trip test");
+
+        Properties connectionProperties = new Properties();
+        String username = System.getenv("TAPDATA_POSTGRES_TEST_USER");
+        String password = System.getenv("TAPDATA_POSTGRES_TEST_PASSWORD");
+        if (username != null && !username.isBlank()) connectionProperties.setProperty("user", username);
+        if (password != null && !password.isBlank()) connectionProperties.setProperty("password", password);
+
+        Class.forName("org.postgresql.Driver");
+        try (Connection connection = DriverManager.getConnection(jdbcUrl, connectionProperties)) {
+            boolean autoCommit = connection.getAutoCommit();
+            connection.setAutoCommit(false);
+            try {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TEMP TABLE tap12945_time_round_trip (zoned_time time with time zone, plain_time time without time zone) ON COMMIT DROP");
+                }
+
+                PostgresConnector postgresConnector = new PostgresConnector();
+                PostgresConfig config = new PostgresConfig();
+                config.setOldVersionTimezone(false);
+                config.setZoneId(ZoneOffset.UTC);
+                ReflectionTestUtils.setField(postgresConnector, "postgresConfig", config);
+                TapCodecsRegistry codecRegistry = new TapCodecsRegistry();
+                ReflectionTestUtils.invokeMethod(postgresConnector, "registerCapabilities", new ConnectorFunctions(), codecRegistry);
+
+                OffsetTime expectedZonedTime = OffsetTime.of(9, 5, 1, 123_456_000, ZoneOffset.ofHoursMinutes(5, 30));
+                DateTime source = new DateTime(LocalDateTime.of(2024, 2, 29, 9, 5, 1, 123_456_000)
+                        .atZone(expectedZonedTime.getOffset()));
+                TapTimeValue value = new TapTimeValue(source);
+                TapField zonedTarget = new TapField("zoned_time", "time with time zone")
+                        .tapType(new TapTime().withTimeZone(true));
+                TapField plainTarget = new TapField("plain_time", "time")
+                        .tapType(new TapTime().withTimeZone(false));
+                Object zonedValue = codecRegistry.getCustomFromTapValueCodecV2(TapTimeValue.class)
+                        .fromTapValue(value, zonedTarget);
+                Object plainValue = codecRegistry.getCustomFromTapValueCodecV2(TapTimeValue.class)
+                        .fromTapValue(value, plainTarget);
+
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "INSERT INTO tap12945_time_round_trip (zoned_time, plain_time) VALUES (?, ?)")) {
+                    statement.setObject(1, zonedValue);
+                    statement.setObject(2, plainValue);
+                    Assertions.assertEquals(1, statement.executeUpdate());
+                }
+                try (Statement statement = connection.createStatement();
+                     ResultSet resultSet = statement.executeQuery(
+                             "SELECT zoned_time, plain_time FROM tap12945_time_round_trip")) {
+                    Assertions.assertTrue(resultSet.next());
+                    Assertions.assertEquals(expectedZonedTime, resultSet.getObject(1, OffsetTime.class));
+                    Assertions.assertEquals(plainValue, resultSet.getObject(2, LocalTime.class));
+                    Assertions.assertFalse(resultSet.next());
+                }
+            } finally {
+                connection.rollback();
+                connection.setAutoCommit(autoCommit);
+            }
+        }
     }
 
     @Test
