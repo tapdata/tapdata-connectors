@@ -224,6 +224,14 @@ class NativeCancellationTest {
     }
 
     @Test void liveHelperIsRetriedWithoutAnotherCallerAndPipesStayOpenUntilExit() throws Exception {
+        checkHelperCleanupRetry(false);
+    }
+
+    @Test void retriesWhenDestroyThrows() throws Exception {
+        checkHelperCleanupRetry(true);
+    }
+
+    private void checkHelperCleanupRetry(boolean failFirstDestroy) throws Exception {
         Reader reader = new Reader();
         Path directory = Files.createDirectory(runtime.resolve("retained"));
         ReflectionTestUtils.setField(reader, "workDir", directory.toFile());
@@ -232,7 +240,12 @@ class NativeCancellationTest {
         when(helper.isAlive()).thenAnswer(invocation -> running.get());
         ReflectionTestUtils.setField(reader, "process", helper);
         try {
-            reader.stop();
+            if (failFirstDestroy) {
+                doThrow(new IllegalStateException("transient stop failure")).doNothing().when(helper).destroy();
+                assertThrows(IllegalStateException.class, reader::stop);
+            } else {
+                reader.stop();
+            }
             assertTrue(Files.exists(directory));
             verify(helper.getInputStream(), never()).close();
             verify(helper.getErrorStream(), never()).close();

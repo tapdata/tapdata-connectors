@@ -220,6 +220,31 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
     public synchronized void stop() {
         // Terminate the helper before closing pipes: closing a pipe can wait on a blocked reader.
         // Keep the identity check and cleanup under the same lock to protect subsequent sessions.
+        try {
+            stopHelper();
+        } catch (RuntimeException failure) {
+            retryCleanup();
+            throw failure;
+        }
+        if (process != null) {
+            return;
+        }
+        if (workDir != null) {
+            try {
+                deleteDirectory(workDir);
+                workDir = null;
+            } catch (IOException | RuntimeException e) {
+                tapLogger.warn("Failed to remove obcdc helper directory {}; cleanup will retry: {}", workDir, e.getMessage());
+                retryCleanup();
+            }
+        }
+        if (workDir == null && cleanupRetry != null) {
+            cleanupRetry.interrupt();
+            cleanupRetry = null;
+        }
+    }
+
+    private void stopHelper() {
         if (process != null) {
             process.destroy();
             try {
@@ -244,19 +269,6 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                 return;
             }
             process = null;
-        }
-        if (workDir != null) {
-            try {
-                deleteDirectory(workDir);
-                workDir = null;
-            } catch (IOException | RuntimeException e) {
-                tapLogger.warn("Failed to remove obcdc helper directory {}; cleanup will retry: {}", workDir, e.getMessage());
-                retryCleanup();
-            }
-        }
-        if (workDir == null && cleanupRetry != null) {
-            cleanupRetry.interrupt();
-            cleanupRetry = null;
         }
     }
 
