@@ -194,11 +194,13 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
             try {
                 if (!process.waitFor(30, TimeUnit.SECONDS)) {
                     tapLogger.warn("obcdc-helper did not exit within 30s, killing");
-                    process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                    process.destroyForcibly();
+                    process.waitFor(5, TimeUnit.SECONDS);
                 }
             } catch (InterruptedException e) {
                 try {
-                    process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                    process.destroyForcibly();
+                    process.waitFor(5, TimeUnit.SECONDS);
                 } catch (InterruptedException interruptedAgain) {
                     // Check liveness below before touching the directory.
                 } finally {
