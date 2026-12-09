@@ -50,6 +50,10 @@ public final class PaimonTableWriteContext implements AutoCloseable {
     private PaimonStopResources.Scope stopScope = PaimonStopResources.Scope.standalone("table-context");
     public void attachStopScope(PaimonStopResources.Scope scope) {
         this.stopScope = Objects.requireNonNull(scope);
+        scope.recovery(() -> {
+            try { closeForStop(false, phase -> {}); }
+            catch (Exception failure) { if (!cleanupComplete) { throw failure; } }
+        });
         if (compactionLifecycle != null) { compactionLifecycle.attachStopController(scope.controller()); }
     }
     private boolean gracefulCloseFinished;
@@ -69,6 +73,7 @@ public final class PaimonTableWriteContext implements AutoCloseable {
     private final Map<Long, List<CommitMessage>> pendingCommits = new LinkedHashMap<>();
 
     private long nextCommitIdentifier;
+    private boolean writerClosed, committerClosed, ioClosed;
     private volatile CloseState closeState = CloseState.ACTIVE;
     private volatile boolean failed;
 
@@ -353,7 +358,7 @@ public final class PaimonTableWriteContext implements AutoCloseable {
      */
     public synchronized StopOutcome closeForStop(boolean finalizeCompaction,
             CloseObserver progress) throws Exception {
-        if (gracefulCloseFinished) {
+        if (gracefulCloseFinished && (cleanupComplete || !stopScope.controller().isRecoveryThread())) {
             throwIfPresent(gracefulCloseFailure);
             return stopOutcome;
         }
@@ -372,7 +377,7 @@ public final class PaimonTableWriteContext implements AutoCloseable {
         List<CommitMessage> messages = null;
         boolean hasFinalCompaction = false;
         try {
-            if (finalizeCompaction) {
+            if (finalizeCompaction && !controller.isRecoveryThread()) {
                 if (failed || !pendingCommits.isEmpty()) {
                     throw new IllegalStateException("Final Compaction requires a confirmed business barrier for " + tableKey);
                 }
@@ -424,7 +429,7 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                 discarded |= attempt.cancelRequested();
             }
             observe(progress::compactionTerminated);
-            for (Throwable syncFailure : nativeWriteAccess.syncAll(stopScope)) {
+            for (Throwable syncFailure : writerClosed ? java.util.Collections.<Throwable>emptyList() : nativeWriteAccess.syncAll(stopScope)) {
                 if (attempt != null && (compactionLifecycle.isStopCancellation(syncFailure, attempt)
                         || (discarded && PaimonCompactionExecutor.isNativeCompactionFailure(syncFailure)))) {
                     discardedPhase(progress, nextCommitIdentifier, syncFailure);
@@ -460,12 +465,21 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                 throw new IllegalStateException("Compaction has not physically terminated for " + tableKey);
             }
             phase(progress, "CLOSE_WRITER");
-            stopScope.run("close writer", writerStrategy::close);
+            if (!writerClosed) {
+                stopScope.run("close writer", writerStrategy::close);
+                writerClosed = true;
+            }
             phase(progress, "CLOSE_COMMITTER");
-            stopScope.run("close committer", tableCommitter::close);
+            if (!committerClosed) {
+                stopScope.run("close committer", tableCommitter::close);
+                committerClosed = true;
+            }
             if (ioManager != null) {
                 phase(progress, "CLOSE_SPILL");
-                stopScope.run("close IOManager", ioManager::close);
+                if (!ioClosed) {
+                    stopScope.run("close IOManager", ioManager::close);
+                    ioClosed = true;
+                }
                 PaimonSpillDirCleaner.ReleaseResult release = stopScope.call("release spill owner",
                         () -> PaimonSpillDirCleaner.releaseAfterClose(spillDirs, true, controller));
                 throwIfPresent(release.failure());

@@ -134,11 +134,15 @@ public abstract class JdbcContext implements AutoCloseable {
     }
 
     public void query(String sql, ResultSetConsumer resultSetConsumer) throws SQLException {
+        query(sql, 2000, resultSetConsumer);
+    }
+
+    public void query(String sql, int fetchSize, ResultSetConsumer resultSetConsumer) throws SQLException {
         try (
                 Connection connection = getConnection();
                 Statement statement = connection.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)
         ) {
-            statement.setFetchSize(2000); //protected from OM
+            statement.setFetchSize(fetchSize);
             try (
                     ResultSet resultSet = statement.executeQuery(sql)
             ) {

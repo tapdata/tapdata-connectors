@@ -24,6 +24,14 @@
     "connection": {
       "type": "object",
       "properties": {
+        "queryAllowFullScan": {
+          "type": "boolean",
+          "title": "${queryAllowFullScan}",
+          "x-decorator": "FormItem",
+          "x-component": "Switch",
+          "default": true,
+          "x-index": 95
+        },
         "warehouse": {
           "type": "string",
           "title": "${warehouse}",
@@ -482,7 +490,6 @@
           "x-decorator": "FormItem",
           "x-component": "Input",
           "x-index": 68,
-          "x-perTable": true,
           "x-reactions": [
             {
               "dependencies": ["$inputs", ".diskOverflowWrite"],
@@ -694,6 +701,29 @@
               }
             }
           ]
+        },
+        "enableDeduplicateUpdateAfterCompletenessCheck": {
+          "type": "boolean",
+          "title": "${enableDeduplicateUpdateAfterCompletenessCheck}",
+          "x-decorator": "FormItem",
+          "x-component": "Switch",
+          "default": true,
+          "x-index": 150,
+          "x-perTable": true,
+          "x-decorator-props": {
+            "layout": "horizontal",
+            "tooltip": "${enableDeduplicateUpdateAfterCompletenessCheck_description}"
+          },
+          "x-reactions": [
+            {
+              "dependencies": ["$inputs"],
+              "fulfill": {
+                "state": {
+                  "display": "{{$deps[0].length > 0 ? \"visible\":\"hidden\"}}"
+                }
+              }
+            }
+          ]
         }
       }
     }
@@ -729,7 +759,7 @@
       "database": "Database Name",
       "database_placeholder": "Paimon database name",
       "hashKey": "Hash Key",
-      "hashKeyTip": "When enabled, if the primary key or update condition field is greater than 5, the hash field will be automatically added in the paimon table to improve write performance",
+      "hashKeyTip": "When the primary key or update condition has more than five fields, create a synthetic _hash_key. Before upgrading an existing synthetic-key table, rebuild it from the source or migrate its stored keys.",
       "partitionKey": "Partition Key",
       "partitionKeyTip": "The partition key of the table, used to partition the data. If left empty, it means not to use the partitioning function.",
       "bucketMode": "Bucket Mode",
@@ -752,6 +782,7 @@
       "batchAccumulationSize_placeholder": "Records to accumulate before commit (0=immediate, default: 100000)",
       "commitIntervalMs": "Commit Interval (ms)",
       "commitIntervalMs_placeholder": "Time interval for commits in milliseconds (default: 30000)",
+      "queryAllowFullScan": "Allow custom queries without partition or leading primary key filters",
       "enableAsyncCommit": "Enable Async Commit",
       "asyncCommitConcurrency": "Async Commit Concurrency",
       "asyncCommitConcurrency_placeholder": "Concurrent physical-table commits (1-16, default: 4)",
@@ -761,7 +792,9 @@
       "targetFileSize": "Target File Size (MB)",
       "targetFileSize_placeholder": "Target size for data files (32-1024 MB, default: 128)",
       "enablePrimaryKeyUpdate": "Enable Primary Key Update Detection",
-      "enablePrimaryKeyUpdate_description": "When enabled, automatically detects primary key changes and converts update operations to delete+insert. Requires source database to provide before-update data. If unavailable, enabling this feature will cause errors. It is recommended to keep this feature disabled by default and only enable it when primary key values are expected to change. Enabling this feature will reduce update performance."
+      "enablePrimaryKeyUpdate_description": "When enabled, automatically detects primary key changes and converts update operations to delete+insert. Requires source database to provide before-update data. If unavailable, enabling this feature will cause errors. It is recommended to keep this feature disabled by default and only enable it when primary key values are expected to change. Enabling this feature will reduce update performance.",
+      "enableDeduplicateUpdateAfterCompletenessCheck": "Validate completeness for Deduplicate tables",
+      "enableDeduplicateUpdateAfterCompletenessCheck_description": "Enabled by default. Disable only when sparse UPDATE_AFTER records should continue through the normal Paimon write path; omitted columns may be written as null or schema defaults. Other validation rules remain enabled."
     },
     "zh_CN": {
       "stopTimeoutSeconds": "STOP 总超时（秒）",
@@ -792,7 +825,7 @@
       "database": "数据库名称",
       "database_placeholder": "Paimon 数据库名称",
       "hashKey": "Hash键",
-      "hashKeyTip": "开关打开时，如果主键或更新条件字段大于5个时，会自动在paimon表中添加hash字段，用于提升写入性能",
+      "hashKeyTip": "启用后，主键或更新条件超过五列时会生成 _hash_key。升级旧版合成主键表前，请从源端重建目标表或迁移已存储的键值。",
       "partitionKey": "分区键",
       "partitionKeyTip": "表的分区键，用于对数据进行分区。如果置空，则表示不使用分区功能。",
       "bucketMode": "分桶模式",
@@ -815,6 +848,7 @@
       "batchAccumulationSize_placeholder": "提交前累积的记录数（0=立即提交，默认：100000）",
       "commitIntervalMs": "提交间隔（毫秒）",
       "commitIntervalMs_placeholder": "提交的时间间隔（毫秒，默认：30000）",
+      "queryAllowFullScan": "允许无分区或前导主键过滤的自定义查询（可能全表扫描）",
       "enableAsyncCommit": "启用异步提交",
       "asyncCommitConcurrency": "异步提交并发数",
       "asyncCommitConcurrency_placeholder": "并发提交的物理表数量（1-16，默认：4）",
@@ -824,7 +858,9 @@
       "targetFileSize": "目标文件大小（MB）",
       "targetFileSize_placeholder": "数据文件的目标大小（32-1024 MB，默认：128）",
       "enablePrimaryKeyUpdate": "是否更新主键",
-      "enablePrimaryKeyUpdate_description": "开启后，会自动检查主键变更，将更新操作改为删除+写入，要求源库可以提供更新前数据，如果无法提供，开启此功能会报错退出。建议默认关闭该功能，如果确认主键值会变更再开启，开启后，更新性能会下降。"
+      "enablePrimaryKeyUpdate_description": "开启后，会自动检查主键变更，将更新操作改为删除+写入，要求源库可以提供更新前数据，如果无法提供，开启此功能会报错退出。建议默认关闭该功能，如果确认主键值会变更再开启，开启后，更新性能会下降。",
+      "enableDeduplicateUpdateAfterCompletenessCheck": "校验 Deduplicate 表的字段完整性",
+      "enableDeduplicateUpdateAfterCompletenessCheck_description": "默认开启。仅当希望稀疏 UPDATE_AFTER 继续走 Paimon 正常写入流程时再关闭；缺失列可能写为 null 或 schema 默认值。其它校验仍然开启。"
     },
     "zh_TW": {
       "stopTimeoutSeconds": "STOP 總超時（秒）",
@@ -855,7 +891,7 @@
       "database": "數據庫名稱",
       "database_placeholder": "Paimon 數據庫名稱",
       "hashKey": "Hash 鍵",
-      "hashKeyTip": "開啟後，如果主鍵或更新條件字段大於5個時，會自動在paimon表中添加hash字段，用於提升寫入性能",
+      "hashKeyTip": "啟用後，主鍵或更新條件超過五欄時會產生 _hash_key。升級舊版合成主鍵表前，請從來源重建目標表或遷移已儲存的鍵值。",
       "partitionKey": "分區鍵",
       "partitionKeyTip": "表的分區鍵，用於對數據進行分區。如果置空，則表示不使用分區功能。",
       "bucketMode": "分桶模式",
@@ -878,6 +914,7 @@
       "batchAccumulationSize_placeholder": "提交前累積的記錄數（0=立即提交，默認：100000）",
       "commitIntervalMs": "提交間隔（毫秒）",
       "commitIntervalMs_placeholder": "提交的時間間隔（毫秒，默認：30000）",
+      "queryAllowFullScan": "允許無分區或前導主鍵過濾的自訂查詢（可能全表掃描）",
       "enableAsyncCommit": "啟用異步提交",
       "asyncCommitConcurrency": "異步提交併發數",
       "asyncCommitConcurrency_placeholder": "併發提交的物理表數量（1-16，默認：4）",
@@ -887,7 +924,9 @@
       "targetFileSize": "目標文件大小（MB）",
       "targetFileSize_placeholder": "數據文件的目標大小（32-1024 MB，默認：128）",
       "enablePrimaryKeyUpdate": "是否更新主鍵",
-      "enablePrimaryKeyUpdate_description": "開啟後，會自動檢查主鍵變更，將更新操作改為刪除+寫入，要求源庫可以提供更新前數據，如果無法提供，開啟此功能會報錯退出。建議默認關閉該功能，如果確認主鍵值會變更再開啟，開啟後，更新性能會下降。"
+      "enablePrimaryKeyUpdate_description": "開啟後，會自動檢查主鍵變更，將更新操作改為刪除+寫入，要求源庫可以提供更新前數據，如果無法提供，開啟此功能會報錯退出。建議默認關閉該功能，如果確認主鍵值會變更再開啟，開啟後，更新性能會下降。",
+      "enableDeduplicateUpdateAfterCompletenessCheck": "校驗 Deduplicate 表的字段完整性",
+      "enableDeduplicateUpdateAfterCompletenessCheck_description": "預設開啟。僅在希望稀疏 UPDATE_AFTER 繼續走 Paimon 正常寫入流程時才關閉；缺失欄位可能寫為 null 或 schema 預設值。其它校驗仍然開啟。"
     }
   },
   "dataTypes": {

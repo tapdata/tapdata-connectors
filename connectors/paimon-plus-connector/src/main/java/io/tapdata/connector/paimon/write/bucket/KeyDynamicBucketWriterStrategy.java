@@ -55,6 +55,7 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
                 // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/crosspartition/GlobalIndexAssigner.java#L276
                 stopScope.run("rollback global index assigner", assigner::close);
             } catch (Exception | Error closeError) {
+                stopScope.recoveryPrerequisite(() -> stopScope.run("retry global index assigner close", assigner::close));
                 if (closeError != e) { PaimonFailures.append(e, closeError); }
                 throw new IncompleteCleanupException(tableKey, e);
             }

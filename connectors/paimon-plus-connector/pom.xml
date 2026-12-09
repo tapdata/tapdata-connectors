@@ -23,6 +23,19 @@
         <hadoop.version>3.3.6</hadoop.version>
     </properties>
 
+    <dependencyManagement>
+        <dependencies>
+            <!-- Keep SQL inspection JSON support aligned with transitive Jackson users. -->
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>2.21.2</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <dependency>
             <groupId>io.tapdata</groupId>
@@ -223,6 +236,13 @@
                                         <exclude>**/org/slf4j/**</exclude>
                                     </excludes>
                                 </filter>
+                                <!-- Use the connector's TAP-13254 hint validation override. -->
+                                <filter>
+                                    <artifact>org.apache.paimon:paimon-core</artifact>
+                                    <excludes>
+                                        <exclude>org/apache/paimon/utils/HintFileUtils.class</exclude>
+                                    </excludes>
+                                </filter>
                                 <filter>
                                     <artifact>org.apache.paimon:paimon-api</artifact>
                                     <excludes>
@@ -292,8 +312,11 @@
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.7.0</version>
                 <configuration>
-                    <source>${java.version}</source>
-                    <target>${java.version}</target>
+                    <!-- <release> validates production code against the Java 8 API surface; source/target
+                         alone would let Java 9+ calls compile and fail only at runtime. -->
+                    <release>${java.version}</release>
+                    <!-- Existing integration tests use Java 11 APIs; production stays Java 8. -->
+                    <testRelease>11</testRelease>
                 </configuration>
             </plugin>
             <!--            <plugin>-->
@@ -348,14 +371,6 @@
                         </configuration>
                     </execution>
                 </executions>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <configuration>
-                    <source>11</source>
-                    <target>11</target>
-                </configuration>
             </plugin>
         </plugins>
     </build>

@@ -4,13 +4,42 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** 只保存已分配但未证明关闭的资源；失败根直到进程退出始终强可达，没有 TTL/reaper。 */
+/** 只保存已分配但未证明关闭的资源；失败根保持强可达，仅在取得完整关闭证明后移除。 */
 public final class PaimonStopResources {
     private static final Map<PaimonStopController, Object> RETAINED = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor REAPER =
+            new java.util.concurrent.ScheduledThreadPoolExecutor(1, task -> {
+                Thread thread = new Thread(task, "paimon-retained-resource-reaper");
+                thread.setDaemon(true);
+                thread.setContextClassLoader(null);
+                return thread;
+            });
+    private static final java.util.concurrent.atomic.AtomicBoolean REAPER_SCHEDULED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    static {
+        REAPER.setKeepAliveTime(30, java.util.concurrent.TimeUnit.SECONDS);
+        REAPER.allowCoreThreadTimeOut(true);
+    }
+    private static void scheduleRecovery() {
+        if (!REAPER_SCHEDULED.compareAndSet(false, true)) { return; }
+        REAPER.schedule(() -> {
+            try {
+                for (Object root : RETAINED.values()) {
+                    if (root instanceof PaimonService) { ((PaimonService) root).requestRetainedRecovery(); }
+                }
+            } finally {
+                REAPER_SCHEDULED.set(false);
+                if (RETAINED.values().stream().anyMatch(root -> root instanceof PaimonService)) {
+                    scheduleRecovery();
+                }
+            }
+        }, 5, java.util.concurrent.TimeUnit.SECONDS);
+    }
     private final Map<Slot, Object> allocated = new IdentityHashMap<>();
     private static final Object CONSTRUCTING = new Object();
 
-    static void retain(PaimonStopController controller, Object root) { RETAINED.putIfAbsent(controller, root); }
+    static void retain(PaimonStopController controller, Object root) { RETAINED.putIfAbsent(controller, root); if (root instanceof PaimonService) { scheduleRecovery(); } }
+    static void release(PaimonStopController controller) { RETAINED.remove(controller); }
     static Object retainedRoot(PaimonStopController controller) { return RETAINED.get(controller); }
     public static int retainedCount() { return RETAINED.size(); }
 
@@ -21,6 +50,17 @@ public final class PaimonStopResources {
     }
     public synchronized boolean isEmpty() { return allocated.isEmpty(); }
     public synchronized int size() { return allocated.size(); }
+
+    /** No IO under the ledger monitor. Unknown/incomplete allocations remain fenced. */
+    public void recoverExcept(Scope excluded) throws Exception {
+        java.util.List<Object> roots;
+        synchronized (this) { roots = new java.util.ArrayList<>(allocated.values()); }
+        for (Object root : roots) {
+            if (root == excluded) { continue; }
+            if (!(root instanceof Scope)) { throw new IllegalStateException("Unfinished resource allocation"); }
+            ((Scope) root).recover();
+        }
+    }
 
     public Scope scope(String name, PaimonStopController controller) {
         Slot slot = reserve(name);
@@ -33,6 +73,26 @@ public final class PaimonStopResources {
         private final PaimonStopController controller;
         private final PaimonStopResources handles = new PaimonStopResources();
         private volatile boolean completed;
+        private final java.util.List<PaimonStopController.CheckedRunnable> prerequisites = new java.util.ArrayList<>();
+        private PaimonStopController.CheckedRunnable recovery;
+        private boolean unpublishedAllocation;
+        boolean hasUnpublishedAllocation() { return unpublishedAllocation; }
+        public void recovery(PaimonStopController.CheckedRunnable action) { recovery = action; }
+        public void recoveryPrerequisite(PaimonStopController.CheckedRunnable action) { prerequisites.add(action); }
+        public void recoverPrerequisites() throws Exception {
+            while (!prerequisites.isEmpty()) {
+                prerequisites.get(0).run();
+                prerequisites.remove(0);
+            }
+        }
+        private void recover() throws Exception {
+            if (completed) { return; }
+            if (handles.isEmpty()) { completed(); return; }
+            if (unpublishedAllocation || recovery == null) {
+                throw new IllegalStateException("No complete cleanup plan for resource scope");
+            }
+            recovery.run();
+        }
         public boolean hasResources() { return !completed && !handles.isEmpty(); }
         private Scope(Slot registration, PaimonStopController controller) {
             this.registration = registration;
@@ -51,7 +111,8 @@ public final class PaimonStopResources {
                 T result = controller.call(name, factory);
                 slot.bind(result); // 即使超时已发布，迟到资源也必须绑定，不能先检查 frozen。
                 bound = true;
-                controller.checkAction("publish " + name);
+                try { controller.checkAction("publish " + name); }
+                catch (RuntimeException failure) { unpublishedAllocation = true; throw failure; }
                 return result;
             } finally {
                 if (!bound) { slot.released(); }

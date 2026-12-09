@@ -49,17 +49,23 @@ public class DbKit {
      * @return Map
      */
     public static DataMap getRowFromResultSet(ResultSet resultSet, Collection<String> columnNames) throws SQLException {
-        DataMap map = DataMap.create();
         if (EmptyKit.isNotNull(resultSet) && resultSet.getRow() > 0) {
-            int index = 1;
-            for (String col : columnNames) {
-                try {
-                    map.put(col, resultSet.getObject(index));
-                } catch (Exception e) {
-                    map.put(col, resultSet.getString(index));
-                }
-                index++;
+            return getPositionedRowFromResultSet(resultSet, columnNames);
+        }
+        return DataMap.create();
+    }
+
+    /** Read the current row after a successful next(), including on streaming cursors. */
+    public static DataMap getPositionedRowFromResultSet(ResultSet resultSet, Collection<String> columnNames) throws SQLException {
+        DataMap map = DataMap.create();
+        int index = 1;
+        for (String col : columnNames) {
+            try {
+                map.put(col, resultSet.getObject(index));
+            } catch (Exception e) {
+                map.put(col, resultSet.getString(index));
             }
+            index++;
         }
         return map;
     }

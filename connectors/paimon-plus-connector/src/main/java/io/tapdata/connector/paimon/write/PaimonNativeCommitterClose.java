@@ -13,6 +13,7 @@ public final class PaimonNativeCommitterClose implements AutoCloseable {
     private final PaimonStopResources.Scope scope;
     private final ExecutorService executor;
     private boolean attempted;
+    private boolean delegateClosed;
     private Throwable failure;
 
     public PaimonNativeCommitterClose(AutoCloseable delegate, PaimonStopResources.Scope scope) {
@@ -27,7 +28,8 @@ public final class PaimonNativeCommitterClose implements AutoCloseable {
 
     @Override
     public synchronized void close() throws Exception {
-        if (!attempted) {
+        if (!attempted || (failure != null && scope.controller().isRecoveryThread())) {
+            failure = null;
             attempted = true;
             try {
                 // 1.3.2 的 close 先关闭底层 commit，再 shutdownNow，且不等待维护线程退出。
@@ -40,14 +42,17 @@ public final class PaimonNativeCommitterClose implements AutoCloseable {
                     executor.awaitTermination(Math.min(TimeUnit.MILLISECONDS.toNanos(50),
                             scope.controller().remainingNanos()), TimeUnit.NANOSECONDS);
                 }
-                scope.run("close native committer after maintenance", delegate::close);
+                if (!delegateClosed) {
+                    scope.run("close native committer after maintenance", delegate::close);
+                    delegateClosed = true;
+                }
                 scope.check("publish native committer close proof");
             } catch (Exception | Error caught) {
                 failure = caught;
                 if (caught instanceof InterruptedException) { Thread.currentThread().interrupt(); }
             }
         }
-        // 首次失败永久保留，重复 close 不重试原生操作，也不能伪造成功。
+        // Only the isolated recovery worker may retry a failed native close.
         if (failure instanceof Error) { throw (Error) failure; }
         if (failure != null) { throw (Exception) failure; }
     }

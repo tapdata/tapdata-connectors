@@ -15,6 +15,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.StreamTableWrite;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.SnapshotManager;
@@ -42,6 +43,31 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class KeyDynamicBucketWriterStrategyTest {
+
+    @Test
+    void failedNativeWriterCloseMustRetryWithoutClosingAssignerTwice() throws Exception {
+        Fixture fixture = new Fixture();
+        KeyDynamicBucketWriterStrategy strategy = fixture.create();
+        IOException failure = new IOException("writer close failed");
+        doThrow(failure).doNothing().when(fixture.writer).close();
+        assertSame(failure, assertThrows(IOException.class, strategy::close));
+        strategy.close();
+        strategy.close();
+        verify(fixture.assigner, org.mockito.Mockito.times(1)).close();
+        verify(fixture.writer, org.mockito.Mockito.times(2)).close();
+    }
+
+    @Test
+    void failedAssignerCloseMustNotBecomeFalseSuccessOnRepeatedClose() throws Exception {
+        Fixture fixture = new Fixture();
+        KeyDynamicBucketWriterStrategy strategy = fixture.create();
+        IOException failure = new IOException("assigner close failed");
+        doThrow(failure).doNothing().when(fixture.assigner).close();
+        assertSame(failure, assertThrows(IOException.class, strategy::close));
+        strategy.close();
+        verify(fixture.assigner, org.mockito.Mockito.times(2)).close();
+        verify(fixture.writer, org.mockito.Mockito.times(1)).close();
+    }
 
     @Test
     void constructionMustOpenAssignerWithExpectedSingleWriterArguments() throws Exception {
@@ -189,7 +215,8 @@ class KeyDynamicBucketWriterStrategyTest {
                         MergeEngine.DEDUPLICATE,
                         ChangelogProducer.NONE,
                         false,
-                        Arrays.asList("pt", "id", "rk"),
+                        RowType.builder().field("pt", DataTypes.INT()).field("id", DataTypes.INT())
+                                .field("rk", DataTypes.STRING()).build(),
                         Collections.singleton("id"),
                         Collections.emptySet(),
                         Collections.singleton("id"),

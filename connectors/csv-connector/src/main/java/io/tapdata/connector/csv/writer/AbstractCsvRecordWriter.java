@@ -2,7 +2,6 @@ package io.tapdata.connector.csv.writer;
 
 import com.opencsv.CSVReader;
 import com.opencsv.CSVReaderBuilder;
-import com.opencsv.CustomCsvParser;
 import io.tapdata.common.AbstractFileRecordWriter;
 import io.tapdata.connector.csv.config.CsvConfig;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
@@ -110,18 +109,12 @@ public abstract class AbstractCsvRecordWriter extends AbstractFileRecordWriter {
                 if (storage.supportAppendData()) {
                     csvFileWriter.init();
                 } else {
-                    csvFileWriter = new CsvFileWriter(storage, getNewCacheFileName(csvFileWriter.getPath()), fileConfig.getFileEncoding());
-                    csvFileWriter.setRule(csvConfig.getSeparator().replaceAll("\\[", "").replaceAll("]", "").charAt(0),
-                            EmptyKit.isBlank(csvConfig.getQuoteChar()) ? '\0' : csvConfig.getQuoteChar().charAt(0), csvConfig.getLineEnd());
-                    csvFileWriter.init();
+                    csvFileWriter = createCsvFileWriter(getNewCacheFileName(csvFileWriter.getPath()), csvConfig);
                     fileWriterMap.put(uniquePath, csvFileWriter);
                 }
             }
         } else {
-            csvFileWriter = new CsvFileWriter(storage, uniquePath, fileConfig.getFileEncoding());
-            csvFileWriter.setRule(csvConfig.getSeparator().replaceAll("\\[", "").replaceAll("]", "").charAt(0),
-                    EmptyKit.isBlank(csvConfig.getQuoteChar()) ? '\0' : csvConfig.getQuoteChar().charAt(0), csvConfig.getLineEnd());
-            csvFileWriter.init();
+            csvFileWriter = createCsvFileWriter(uniquePath, csvConfig);
             fileWriterMap.put(uniquePath, csvFileWriter);
         }
         if (!lastWriteMap.containsKey(skipPoints(uniquePath)) || EmptyKit.isNull(lastWriteMap.get(skipPoints(uniquePath)))) {
@@ -136,6 +129,20 @@ public abstract class AbstractCsvRecordWriter extends AbstractFileRecordWriter {
             lastWriteMap.put(skipPoints(uniquePath), System.currentTimeMillis());
         }
         return csvFileWriter;
+    }
+
+    private CsvFileWriter createCsvFileWriter(String path, CsvConfig config) throws Exception {
+        CsvFileWriter csvFileWriter = new CsvFileWriter(storage, path, fileConfig.getFileEncoding());
+        boolean configured = false;
+        try {
+            csvFileWriter.setRule(config.getSeparator(), config.getQuoteCharacter(), config.getLineEnd());
+            configured = true;
+            return csvFileWriter;
+        } finally {
+            if (!configured) {
+                csvFileWriter.close();
+            }
+        }
     }
 
     private String getNewCacheFileName(String path) {
@@ -159,11 +166,14 @@ public abstract class AbstractCsvRecordWriter extends AbstractFileRecordWriter {
         try (
                 CsvFileWriter localCsvFileWriter = new CsvFileWriter(localStorage, coreLocalFilePath, fileConfig.getFileEncoding())
         ) {
+            CsvConfig csvConfig = (CsvConfig) fileConfig;
+            localCsvFileWriter.setRule(csvConfig.getSeparator(),
+                    csvConfig.getQuoteCharacter(), csvConfig.getLineEnd());
             for (TapFile file : cacheFilesPath) {
                 storage.readFile(file.getPath(), inputStream -> {
                     try (
                             Reader reader = new InputStreamReader(inputStream, fileConfig.getFileEncoding());
-                            CSVReader csvReader = new CSVReaderBuilder(reader).withCSVParser(new CustomCsvParser(((CsvConfig) fileConfig).getSeparator().charAt(0))).build()
+                            CSVReader csvReader = new CSVReaderBuilder(reader).withCSVParser(csvConfig.createParser()).build()
                     ) {
                         String[] data;
                         while ((data = csvReader.readNext()) != null) {

@@ -30,6 +30,7 @@ import org.bson.types.Code;
 import org.bson.types.Decimal128;
 import org.bson.types.ObjectId;
 import org.bson.types.Symbol;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Tag;
@@ -70,6 +71,40 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
     private MongoClient directClient;
     private DbForgeLeaseProvider dbForgeLeaseProvider;
     private DataMap dbForgeConnectionConfig;
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    @UnderTest(value = "batchRead", requiresVerifier = true)
+    void should_preserve_report_high_precision_numbers_at_both_connector_boundaries() throws Throwable {
+        String finite = "12345678901234567890.12345678901234";
+        collection().insertOne(new Document("_id", "seed").append("V", Decimal128.parse(finite)));
+        TapTable table = discoverTable();
+        registerTable(table);
+        Map<String, Object> wrapped = wrapRow(rowById(batchReadAll(table), "seed"), table);
+        Object number = ((io.tapdata.entity.schema.value.TapNumberValue) wrapped.get("V")).numberValue();
+        assertEquals(0, new java.math.BigDecimal(finite).compareTo(new java.math.BigDecimal(number.toString())),
+                "reading Decimal128 must not pass through double");
+        Object unwrapped = unwrapRow(wrapped).get("V");
+        assertTrue(unwrapped instanceof java.math.BigDecimal, "the exact numeric carrier must unwrap as a portable decimal");
+        assertEquals(0, new java.math.BigDecimal(finite).compareTo((java.math.BigDecimal) unwrapped));
+        List<Number> values = Arrays.asList(new java.math.BigDecimal(finite),
+                new java.math.BigDecimal("12345678901234567890123456789012345678"),
+                new java.math.BigInteger("12345678901234567890123456789012345678"),
+                new java.math.BigDecimal("1E+7000"), new java.math.BigDecimal("1E-7000"));
+        for (int i = 0; i < values.size(); i++) {
+            Number value = values.get(i);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("_id", "exact-" + i); row.put("V", value);
+            assertEquals(1, writeInsertEvents(Collections.singletonList(row), table));
+            Document document = collection().find(eq("_id", "exact-" + i)).first();
+            assertNotNull(document);
+            Object actual = document.get("V");
+            assertNotNull(actual);
+            if (i > 0) assertTrue(actual instanceof String, "numbers outside Decimal128 use exact decimal text");
+            assertEquals(0, new java.math.BigDecimal(value.toString()).compareTo(new java.math.BigDecimal(actual.toString())),
+                    "target must retain every source digit and exponent");
+        }
+    }
 
     @Test
     @DisplayName("真实MongoDB统计：普通、空、capped及不存在集合保持原字段契约")
@@ -224,6 +259,147 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
             waitForMutationEvents(capture, "mutation-1");
         } finally {
             capture.stop();
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    @DisplayName("MongoDB 6+: missing preImage with enableFillingModifiedData=false emits full DELETE before with business key; explicit preImage=false keeps it off")
+    void should_default_enable_pre_image_on_mongo6_delete_when_missing_in_node_config() throws Throwable {
+        String dbName = context.getConfig().getString("database");
+        try (MongoClient probe = client()) {
+            int majorVersion = MongodbUtil.getVersion(probe, dbName);
+            Assumptions.assumeTrue(majorVersion >= 6,
+                    () -> "changeStreamPreAndPostImages requires MongoDB 6.0+, current major=" + majorVersion);
+        }
+
+        long suffix = System.nanoTime();
+        String defaultColl = "tap_it_preimage_default_" + suffix;
+        String explicitFalseColl = "tap_it_preimage_explicit_false_" + suffix;
+
+        DataMap missingPreImageNodeConfig = new DataMap();
+        missingPreImageNodeConfig.put("writeConcern", "w1");
+        missingPreImageNodeConfig.put("enableFillingModifiedData", false);
+
+        TapDeleteRecordEvent defaultDelete = captureSingleDeleteWithNodeConfig(
+                defaultColl, missingPreImageNodeConfig, "preimage-default-1", "TX-PREIMAGE-DEFAULT-1");
+        assertNotNull(defaultDelete.getBefore(), "DELETE event must carry before image");
+        assertEquals("preimage-default-1", stringId(defaultDelete.getBefore()));
+        assertEquals("TX-PREIMAGE-DEFAULT-1", defaultDelete.getBefore().get("TransID"),
+                "MongoDB 6+ with missing preImage and enableFillingModifiedData=false must default-enable preImage and include non-_id key TransID");
+
+        DataMap explicitFalseNodeConfig = new DataMap();
+        explicitFalseNodeConfig.put("writeConcern", "w1");
+        explicitFalseNodeConfig.put("enableFillingModifiedData", false);
+        explicitFalseNodeConfig.put("preImage", false);
+
+        TapDeleteRecordEvent explicitFalseDelete = captureSingleDeleteWithNodeConfig(
+                explicitFalseColl, explicitFalseNodeConfig, "preimage-explicit-false-1", "TX-PREIMAGE-OFF-1");
+        assertNotNull(explicitFalseDelete.getBefore(), "DELETE event must carry before with _id");
+        assertEquals("preimage-explicit-false-1", stringId(explicitFalseDelete.getBefore()));
+        assertFalse(explicitFalseDelete.getBefore().containsKey("TransID"),
+                "Explicit preImage=false must be respected and must not emit TransID in DELETE before");
+    }
+
+    private TapDeleteRecordEvent captureSingleDeleteWithNodeConfig(
+            String collectionName, DataMap nodeConfig, String docId, String transId) throws Throwable {
+        String dbName = context.getConfig().getString("database");
+        MongodbConnector isolatedConnector = new MongodbConnector();
+        DataMap connConfig = DataMap.create();
+        connConfig.putAll(context.getConfig());
+        TapLog log = new TapLog();
+        TapConnectorContext isolatedContext = new TapConnectorContext(
+                loadSpecification("spec.json"), connConfig, nodeConfig, log);
+        isolatedContext.setStateMap(new TestStateMap());
+        isolatedContext.setGlobalStateMap(new TestStateMap());
+        ConnectorFunctions isolatedFunctions = new ConnectorFunctions();
+        isolatedConnector.registerCapabilities(isolatedFunctions, TapCodecsRegistry.create());
+
+        Capture capture = null;
+        try (MongoClient direct = client()) {
+            MongoCollection<Document> coll = direct.getDatabase(dbName).getCollection(collectionName);
+            coll.drop();
+            coll.insertOne(new Document("_id", "seed-" + docId).append("TransID", "SEED"));
+
+            isolatedConnector.onStart(isolatedContext);
+            Object offset = isolatedFunctions.getTimestampToStreamOffsetFunction()
+                    .timestampToStreamOffset(isolatedContext, System.currentTimeMillis());
+
+            capture = new Capture();
+            final Capture activeCapture = capture;
+            activeCapture.consumer = StreamReadConsumer.create((events, callbackOffset) -> {
+                if (events != null) {
+                    activeCapture.events.addAll(events);
+                    for (TapEvent event : events) {
+                        Map<String, Object> row = eventRow(event);
+                        if (row != null) {
+                            activeCapture.rows.add(row);
+                            String id = stringId(row);
+                            if (id != null) {
+                                activeCapture.ids.add(id);
+                            }
+                        }
+                    }
+                }
+                activeCapture.lastOffset.set(callbackOffset);
+            });
+            activeCapture.thread = new Thread(() -> {
+                try {
+                    isolatedFunctions.getStreamReadFunction().streamRead(
+                            isolatedContext, Collections.singletonList(collectionName), offset, 100, activeCapture.consumer);
+                } catch (Throwable throwable) {
+                    activeCapture.error.set(throwable);
+                }
+            }, "tap-it-mongo-preimage-" + docId);
+            activeCapture.thread.setDaemon(true);
+            activeCapture.thread.start();
+
+            long startDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (activeCapture.consumer.getState() != StreamReadConsumer.STATE_STREAM_READ_STARTED
+                    && activeCapture.error.get() == null && System.nanoTime() < startDeadline) {
+                Thread.sleep(50L);
+            }
+            assertNull(activeCapture.error.get(), () -> "Isolated MongoDB stream failed to start: " + activeCapture.error.get());
+            assertTrue(activeCapture.thread.isAlive(), "Isolated MongoDB stream thread should remain active");
+
+            coll.insertOne(new Document("_id", docId).append("TransID", transId));
+            waitForIds(activeCapture, docId);
+            coll.deleteOne(eq("_id", docId));
+
+            long deleteDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            TapDeleteRecordEvent matchedDelete = null;
+            while (activeCapture.error.get() == null && System.nanoTime() < deleteDeadline) {
+                synchronized (activeCapture.events) {
+                    for (TapEvent event : activeCapture.events) {
+                        if (event instanceof TapDeleteRecordEvent
+                                && docId.equals(stringId(((TapDeleteRecordEvent) event).getBefore()))) {
+                            matchedDelete = (TapDeleteRecordEvent) event;
+                            break;
+                        }
+                    }
+                }
+                if (matchedDelete != null) {
+                    break;
+                }
+                Thread.sleep(100L);
+            }
+            assertNull(activeCapture.error.get(), () -> "Isolated MongoDB stream failed: " + activeCapture.error.get());
+            assertNotNull(matchedDelete, "Expected TapDeleteRecordEvent for " + docId);
+            return matchedDelete;
+        } finally {
+            if (capture != null) {
+                capture.stop();
+            }
+            try {
+                isolatedConnector.onStop(isolatedContext);
+            } catch (Throwable ignored) {
+                // Best-effort cleanup of isolated connector instance.
+            }
+            try (MongoClient cleanup = client()) {
+                cleanup.getDatabase(dbName).getCollection(collectionName).drop();
+            } catch (Exception ignored) {
+                // Best-effort cleanup of temporary collection.
+            }
         }
     }
 

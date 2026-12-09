@@ -2,7 +2,6 @@ package io.tapdata.connector.csv;
 
 import com.opencsv.CSVReader;
 import com.opencsv.CSVReaderBuilder;
-import com.opencsv.CustomCsvParser;
 import io.tapdata.common.FileSchema;
 import io.tapdata.connector.csv.config.CsvConfig;
 import io.tapdata.entity.logger.TapLogger;
@@ -19,12 +18,13 @@ import java.util.stream.Collectors;
 
 public class CsvSchema extends FileSchema {
 
-    private final static String TAG = CsvSchema.class.getSimpleName();
+    private static final String TAG = CsvSchema.class.getSimpleName();
 
     public CsvSchema(CsvConfig csvConfig, TapFileStorage storage) {
         super(csvConfig, storage);
     }
 
+    @Override
     public Map<String, Object> sampleFixedFileData(Map<String, TapFile> csvFileMap) throws Exception {
         Map<String, Object> sampleResult = new LinkedHashMap<>();
         String[] headers = fileConfig.getHeader().split(",");
@@ -36,7 +36,7 @@ public class CsvSchema extends FileSchema {
                 storage.readFile(path, is -> {
                     try (
                             Reader reader = new InputStreamReader(is, fileConfig.getFileEncoding());
-                            CSVReader csvReader = new CSVReaderBuilder(reader).withCSVParser(new CustomCsvParser(((CsvConfig) fileConfig).getSeparator().charAt(0))).build()
+                            CSVReader csvReader = new CSVReaderBuilder(reader).withCSVParser(((CsvConfig) fileConfig).createParser()).build()
                     ) {
                         csvReader.skip(fileConfig.getDataStartLine() - 1);
                         String[] data = csvReader.readNext();
@@ -61,7 +61,7 @@ public class CsvSchema extends FileSchema {
         storage.readFile(tapFile.getPath(), is -> {
             try (
                     Reader reader = new InputStreamReader(is, fileConfig.getFileEncoding());
-                    CSVReader csvReader = new CSVReaderBuilder(reader).withCSVParser(new CustomCsvParser(((CsvConfig) fileConfig).getSeparator().charAt(0))).build()
+                    CSVReader csvReader = new CSVReaderBuilder(reader).withCSVParser(((CsvConfig) fileConfig).createParser()).build()
             ) {
                 if (fileConfig.getHeaderLine() > 0) {
                     csvReader.skip(fileConfig.getHeaderLine() - 1);

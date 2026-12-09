@@ -1,6 +1,7 @@
 package io.tapdata.connector.csv;
 
 import io.tapdata.connector.it.FileITSupport;
+import io.tapdata.common.FileOffset;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
@@ -17,6 +18,9 @@ import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.Arguments;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -132,11 +136,96 @@ public class CsvConnectorIT {
 
         session.functions.getBatchReadFunction().batchRead(session.nodeContext, csvTable(), null, 10, capture::accept);
 
-        assertEquals(3, capture.events().size());
-        Map<String, Object> shortRow = ((TapInsertRecordEvent) capture.events().get(1)).getAfter();
+        assertEquals(2, capture.events().size());
+        Map<String, Object> shortRow = ((TapInsertRecordEvent) capture.events().get(0)).getAfter();
         assertEquals("Short", shortRow.get("Name"));
         assertTrue(shortRow.containsKey("Age"));
         assertNull(shortRow.get("Age"));
+    }
+
+    static Stream<Arguments> readPositions() {
+        return Stream.of(false, true).flatMap(offStandard -> Stream.of(
+                Arguments.of(offStandard, 0, 1, false),
+                Arguments.of(offStandard, 0, 3, false),
+                Arguments.of(offStandard, 0, 1, true),
+                Arguments.of(offStandard, 0, 3, true),
+                Arguments.of(offStandard, 1, 2, false),
+                Arguments.of(offStandard, 1, 4, false),
+                Arguments.of(offStandard, 3, 4, false)));
+    }
+
+    @ParameterizedTest(name = "offStandard={0}, headerLine={1}, dataStartLine={2}, explicitHeader={3}")
+    @MethodSource("readPositions")
+    @DisplayName("reads from the configured record and resumes without lost or repeated rows")
+    void shouldReadFromConfiguredPosition(boolean offStandard, int headerLine,
+                                          int dataStartLine, boolean explicitHeader) throws Throwable {
+        FileITSupport.Fixture fixture = FileITSupport.fixture("csv", "1.csv");
+        resources.add(fixture);
+        StringBuilder contents = new StringBuilder();
+        for (int line = 1; line < headerLine; line++) contents.append("ignored\n");
+        if (headerLine > 0) contents.append("\"ID\",\"Name\",\"Age\"\n");
+        for (int id = 1; id <= 3; id++) {
+            // Standard CSV positions count records, even when a quoted value spans lines.
+            contents.append("\"").append(id).append("\",\"")
+                    .append(offStandard ? "Name" : "Name\ncontinued")
+                    .append("\",\"35\"\n");
+        }
+        Files.write(fixture.directory().resolve("1.csv"), contents.toString().getBytes(StandardCharsets.UTF_8));
+        DataMap config = FileITSupport.config(fixture.directory(), "csv_it")
+                .kv("headerLine", headerLine).kv("dataStartLine", dataStartLine)
+                .kv("offStandard", offStandard).kv("lineExpression", "\"([^\"]*)\"");
+        if (explicitHeader) config.kv("header", "ID,Name,Age");
+        CsvConnector connector = new CsvConnector();
+        FileITSupport.Session session = FileITSupport.open(connector, "csv", config);
+        resources.add(session);
+        boolean inferred = headerLine == 0 && !explicitHeader;
+        TapTable table = inferred ? new TapTable("csv_it")
+                .add(new TapField("column1", "INTEGER"))
+                .add(new TapField("column2", "STRING"))
+                .add(new TapField("column3", "INTEGER")) : csvTable();
+        String idField = inferred ? "column1" : "ID";
+        List<Integer> expected = new ArrayList<>();
+        for (int id = Math.max(1, dataStartLine - headerLine); id <= 3; id++) expected.add(id);
+        List<Integer> actual = new ArrayList<>();
+        List<FileOffset> offsets = new ArrayList<>();
+        session.functions.getBatchReadFunction().batchRead(session.nodeContext, table, null, 1, (batch, offset) -> {
+            batch.forEach(event -> actual.add(((Number) ((TapInsertRecordEvent) event).getAfter().get(idField)).intValue()));
+            FileOffset current = (FileOffset) offset;
+            offsets.add(new FileOffset(current.getPath(), current.getDataLine()));
+        });
+        assertEquals(expected, actual);
+        assertEquals(dataStartLine + 1, offsets.get(0).getDataLine());
+        FileITSupport.Events resumed = new FileITSupport.Events();
+        session.functions.getBatchReadFunction().batchRead(session.nodeContext, table, offsets.get(0), 10, resumed::accept);
+        List<Integer> resumedIds = new ArrayList<>();
+        resumed.events().forEach(event -> resumedIds.add(((Number) ((TapInsertRecordEvent) event).getAfter().get(idField)).intValue()));
+        assertEquals(expected.subList(1, expected.size()), resumedIds);
+        FileITSupport.Events atEnd = new FileITSupport.Events();
+        session.functions.getBatchReadFunction().batchRead(session.nodeContext, table,
+                offsets.get(offsets.size() - 1), 10, atEnd::accept);
+        assertTrue(atEnd.events().isEmpty());
+    }
+
+    @ParameterizedTest
+    @MethodSource("emptyFileModes")
+    @DisplayName("returns no records when headerless column inference reaches EOF")
+    void shouldReadEmptyHeaderlessFile(boolean offStandard) throws Throwable {
+        FileITSupport.Fixture fixture = FileITSupport.fixture("csv", "1.csv");
+        resources.add(fixture);
+        Files.write(fixture.directory().resolve("1.csv"), new byte[0]);
+        CsvConnector connector = new CsvConnector();
+        FileITSupport.Session session = FileITSupport.open(connector, "csv",
+                FileITSupport.config(fixture.directory(), "csv_it").kv("headerLine", 0)
+                        .kv("dataStartLine", 1).kv("offStandard", offStandard)
+                        .kv("lineExpression", "\"([^\"]*)\""));
+        resources.add(session);
+        FileITSupport.Events capture = new FileITSupport.Events();
+        session.functions.getBatchReadFunction().batchRead(session.nodeContext, csvTable(), null, 10, capture::accept);
+        assertTrue(capture.events().isEmpty());
+    }
+
+    static Stream<Boolean> emptyFileModes() {
+        return Stream.of(false, true);
     }
 
     @Test
@@ -175,6 +264,106 @@ public class CsvConnectorIT {
         assertEquals(2, capture.events().size());
         assertEquals("Tab Alice", ((TapInsertRecordEvent) capture.events().get(0)).getAfter().get("Name"));
         assertEquals(35, ((Number) ((TapInsertRecordEvent) capture.events().get(0)).getAfter().get("Age")).intValue());
+    }
+
+    static Stream<String> quoteCharacters() {
+        return Stream.of("\"", "'", "", null, " ");
+    }
+
+    static Stream<Arguments> quoteConfigurations() {
+        return quoteCharacters()
+                .flatMap(quote -> Stream.of(false, true)
+                        .map(explicitHeader -> Arguments.of(quote, explicitHeader)));
+    }
+
+    @ParameterizedTest(name = "quote={0}, explicitHeader={1}")
+    @MethodSource("quoteConfigurations")
+    @DisplayName("uses configured quotes for source reads and both schema sampling paths")
+    void shouldReadAndSampleConfiguredQuotes(String quote, boolean explicitHeader) throws Throwable {
+        FileITSupport.Fixture fixture = FileITSupport.fixture("csv", "1.csv");
+        resources.add(fixture);
+        boolean quotesEnabled = quote != null && !quote.trim().isEmpty();
+        String name = quotesEnabled ? "Alice || guest\n'hi' \"there\" \\ end" : "\"35\"";
+        String encodedName = quotesEnabled
+                ? quote + name.replace("\\", "\\\\").replace(quote, quote + quote) + quote : name;
+        String header = quotesEnabled ? "ID||" + quote + "Name" + quote + "||Age" : "ID||Name||Age";
+        Files.write(fixture.directory().resolve("1.csv"),
+                ((explicitHeader ? "" : header + "\n") + "1||" + encodedName + "||35\n").getBytes(StandardCharsets.UTF_8));
+        DataMap config = FileITSupport.config(fixture.directory(), "csv_it")
+                .kv("separatorType", "custom").kv("separator", "||").kv("quoteChar", quote);
+        if (explicitHeader) config.kv("header", "ID,Name,Age").kv("headerLine", 0).kv("dataStartLine", 1);
+        CsvConnector connector = new CsvConnector();
+        FileITSupport.Session session = FileITSupport.open(connector, "csv", config);
+        resources.add(session);
+        List<TapTable> discovered = new ArrayList<>();
+        connector.discoverSchema(session.nodeContext, Collections.singletonList("csv_it"), 10, discovered::addAll);
+        assertEquals(1, discovered.size());
+        TapTable table = discovered.get(0);
+        assertEquals(3, table.getNameFieldMap().size());
+        assertNotNull(table.getNameFieldMap().get("Name"));
+        assertEquals("STRING", table.getNameFieldMap().get("Name").getDataType());
+        assertEquals("INTEGER", table.getNameFieldMap().get("Age").getDataType());
+        FileITSupport.Events capture = new FileITSupport.Events();
+        session.functions.getBatchReadFunction().batchRead(session.nodeContext, table, null, 10, capture::accept);
+        assertEquals(1, capture.events().size());
+        Map<String, Object> row = ((TapInsertRecordEvent) capture.events().get(0)).getAfter();
+        assertEquals(name, row.get("Name"));
+        assertEquals(35, ((Number) row.get("Age")).intValue());
+    }
+
+    @ParameterizedTest(name = "quote={0}")
+    @MethodSource("quoteCharacters")
+    @DisplayName("reads and writes records with a custom multi-character separator")
+    void shouldRoundTripCustomMultiCharacterSeparator(String quote) throws Throwable {
+        FileITSupport.Fixture source = FileITSupport.fixture("csv", "1.csv");
+        resources.add(source);
+        boolean quotesEnabled = quote != null && !quote.trim().isEmpty();
+        String name = quotesEnabled ? "Alice || guest" : "\"35\"";
+        String encodedName = quotesEnabled ? quote + name + quote : name;
+        Files.write(source.directory().resolve("1.csv"),
+                ("ID||Name||Age\n1||" + encodedName + "||35\n").getBytes(StandardCharsets.UTF_8));
+        DataMap sourceConfig = FileITSupport.config(source.directory(), "csv_it")
+                .kv("separatorType", "custom")
+                .kv("separator", "||").kv("quoteChar", quote);
+        CsvConnector sourceConnector = new CsvConnector();
+        FileITSupport.Session sourceSession = FileITSupport.open(sourceConnector, "csv", sourceConfig);
+        resources.add(sourceSession);
+        FileITSupport.Events sourceEvents = new FileITSupport.Events();
+        TapTable table = csvTable();
+
+        sourceSession.functions.getBatchReadFunction().batchRead(sourceSession.nodeContext, table, null, 10, sourceEvents::accept);
+
+        assertEquals(1, sourceEvents.events().size());
+        Map<String, Object> sourceRow = ((TapInsertRecordEvent) sourceEvents.events().get(0)).getAfter();
+        assertEquals(name, sourceRow.get("Name"));
+
+        Path output = Files.createTempDirectory("csv-connector-it-custom-write-");
+        resources.add(cleanup(output));
+        DataMap writeConfig = FileITSupport.config(source.directory(), "csv_it")
+                .kv("separatorType", "custom")
+                .kv("separator", "||").kv("quoteChar", quote)
+                .kv("writeFilePath", output.toAbsolutePath().toString())
+                .kv("fileNameExpression", "roundtrip.csv");
+        CsvConnector writeConnector = new CsvConnector();
+        FileITSupport.Session writeSession = FileITSupport.open(writeConnector, "csv", writeConfig);
+        resources.add(writeSession);
+        AtomicReference<WriteListResult<TapRecordEvent>> writeResult = new AtomicReference<>();
+        writeSession.functions.getWriteRecordFunction().writeRecord(writeSession.nodeContext,
+                Collections.singletonList(new TapInsertRecordEvent().init().table(table.getId()).after(sourceRow)),
+                table, writeResult::set);
+        assertEquals(1L, writeResult.get().getInsertedCount());
+
+        DataMap roundTripConfig = FileITSupport.config(output, "csv_it")
+                .kv("separatorType", "custom")
+                .kv("separator", "||").kv("quoteChar", quote);
+        CsvConnector roundTripConnector = new CsvConnector();
+        FileITSupport.Session roundTripSession = FileITSupport.open(roundTripConnector, "csv", roundTripConfig);
+        resources.add(roundTripSession);
+        FileITSupport.Events roundTripEvents = new FileITSupport.Events();
+        roundTripSession.functions.getBatchReadFunction().batchRead(roundTripSession.nodeContext, table, null, 10, roundTripEvents::accept);
+
+        assertEquals(1, roundTripEvents.events().size());
+        assertEquals(name, ((TapInsertRecordEvent) roundTripEvents.events().get(0)).getAfter().get("Name"));
     }
 
     @Test

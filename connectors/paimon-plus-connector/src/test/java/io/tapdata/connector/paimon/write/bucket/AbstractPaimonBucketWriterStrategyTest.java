@@ -149,9 +149,10 @@ class AbstractPaimonBucketWriterStrategyTest {
         order.verify(fixture.lifecycle).closeModeResources();
         order.verify(fixture.writer).close();
 
-        strategy.close();
-        verify(fixture.lifecycle).closeModeResources();
-        verify(fixture.writer).close();
+        assertSame(modeFailure, assertThrows(Exception.class, strategy::close));
+        assertEquals(1, modeFailure.getSuppressed().length);
+        verify(fixture.lifecycle, org.mockito.Mockito.times(2)).closeModeResources();
+        verify(fixture.writer, org.mockito.Mockito.times(2)).close();
     }
 
     @org.junit.jupiter.params.ParameterizedTest(name = "mode close Error 后 delegateCloseFails={0}")
@@ -173,9 +174,9 @@ class AbstractPaimonBucketWriterStrategyTest {
         InOrder order = inOrder(fixture.lifecycle, fixture.writer);
         order.verify(fixture.lifecycle).closeModeResources();
         order.verify(fixture.writer).close();
-        strategy.close();
-        verify(fixture.lifecycle, org.mockito.Mockito.times(1)).closeModeResources();
-        verify(fixture.writer, org.mockito.Mockito.times(1)).close();
+        assertSame(modeError, assertThrows(AssertionError.class, strategy::close));
+        verify(fixture.lifecycle, org.mockito.Mockito.times(2)).closeModeResources();
+        verify(fixture.writer, org.mockito.Mockito.times(delegateCloseFails ? 2 : 1)).close();
     }
 
     @Test

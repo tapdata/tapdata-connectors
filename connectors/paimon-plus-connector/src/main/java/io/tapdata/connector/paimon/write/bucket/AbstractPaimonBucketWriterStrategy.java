@@ -29,6 +29,7 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
     private final BucketMode expectedMode;
     private final Map<String, Integer> requiredRoutingFieldIndexes;
     private boolean closed;
+    private boolean modeClosed, delegateClosed;
 
     AbstractPaimonBucketWriterStrategy(
             PaimonBucketWriterStrategyContext context,
@@ -135,19 +136,25 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
 
     @Override
     public final void close() throws Exception {
-        if (closed) {
+        if (modeClosed && delegateClosed) {
             return;
         }
         closed = true;
 
         Throwable failure = null;
         try {
-            stopScope.run("close bucket runtime", this::closeModeResources);
+            if (!modeClosed) {
+                stopScope.run("close bucket runtime", this::closeModeResources);
+                modeClosed = true;
+            }
         } catch (Exception | Error e) {
             failure = e;
         }
         try {
-            stopScope.run("close native table writer", delegate::close);
+            if (!delegateClosed) {
+                stopScope.run("close native table writer", delegate::close);
+                delegateClosed = true;
+            }
         } catch (Exception | Error e) {
             if (failure == null) {
                 failure = e;
