@@ -60,7 +60,6 @@ public class OceanbaseReaderV2 {
     private final Map<String, String> dataFormatMap = new ConcurrentHashMap<>();
     protected final String connectorId;
     private ObReadLogServerGrpc.ObReadLogServerBlockingStub blockingStub;
-    private final AtomicBoolean stopRequested = new AtomicBoolean();
     protected final AtomicBoolean ddlStop = new AtomicBoolean(false);
     private DDLParserType ddlParserType = DDLParserType.MYSQL_CCJ_SQL_PARSER;
     private static final DDLWrapperConfig DDL_WRAPPER_CONFIG = CCJBaseDDLWrapper.CCJDDLWrapperConfig.create().split("`");
@@ -309,8 +308,8 @@ public class OceanbaseReaderV2 {
     }
 
     public void stop() {
-        if (blockingStub != null && stopRequested.compareAndSet(false, true)) {
-            blockingStub.withDeadlineAfter(5, TimeUnit.SECONDS).stopReadLog(StopReadLogRequest.newBuilder().setTaskId(connectorId).build());
+        if (blockingStub != null) {
+            blockingStub.stopReadLog(StopReadLogRequest.newBuilder().setTaskId(connectorId).build());
         }
     }
 

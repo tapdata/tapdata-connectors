@@ -57,7 +57,7 @@ import java.util.stream.Collectors;
 @TapConnectorClass("oceanbase-spec.json")
 public class OceanbaseConnector extends MysqlConnector {
 
-    private OceanbaseReaderV2 oceanbaseReader;
+    private OceanbaseNativeReader oceanbaseReader;
     private final Object readerLock = new Object();
     private String connectionTimezone;
     private ArrayList<String> prepareSqlBeforeQuery;
@@ -237,7 +237,7 @@ public class OceanbaseConnector extends MysqlConnector {
 
     @Override
     public void onStop(TapConnectionContext connectionContext) {
-        OceanbaseReaderV2 reader;
+        OceanbaseNativeReader reader;
         synchronized (readerLock) {
             reader = oceanbaseReader;
             oceanbaseReader = null;
@@ -272,12 +272,13 @@ public class OceanbaseConnector extends MysqlConnector {
 
     private void oceanbaseStreamRead(TapConnectorContext nodeContext, List<String> tableList, Object offsetState, int recordSize, StreamReadConsumer consumer) throws Throwable {
         OceanbaseConfig oceanbaseConfig = (OceanbaseConfig) mysqlConfig;
-        OceanbaseReaderV2 reader;
-        if (Boolean.TRUE.equals(oceanbaseConfig.getUseNativeCdc())) {
-            reader = new OceanbaseNativeReader(oceanbaseConfig, firstConnectorId, tapLogger);
-        } else {
-            reader = new OceanbaseReaderV2(oceanbaseConfig, firstConnectorId);
+        if (!Boolean.TRUE.equals(oceanbaseConfig.getUseNativeCdc())) {
+            OceanbaseReaderV2 reader = new OceanbaseReaderV2(oceanbaseConfig, firstConnectorId);
+            reader.init(tableList, nodeContext.getTableMap(), offsetState, recordSize, consumer);
+            reader.start(this::isAlive);
+            return;
         }
+        OceanbaseNativeReader reader = new OceanbaseNativeReader(oceanbaseConfig, firstConnectorId, tapLogger);
         synchronized (readerLock) {
             if (!isAlive()) {
                 return;
