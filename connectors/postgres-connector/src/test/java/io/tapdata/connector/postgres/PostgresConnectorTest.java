@@ -10,6 +10,9 @@ import io.tapdata.connector.postgres.partition.TableType;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.logger.Log;
 import io.tapdata.entity.error.CoreException;
+import io.tapdata.entity.schema.type.TapTime;
+import io.tapdata.entity.schema.value.DateTime;
+import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.partition.TapPartition;
@@ -31,6 +34,9 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.sql.SQLException;
 import java.sql.ResultSet;
+import java.time.LocalDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -58,6 +64,93 @@ public class PostgresConnectorTest {
         TapCodecsRegistry codecRegistry = new TapCodecsRegistry();
         ReflectionTestUtils.invokeMethod(postgresConnector,"registerCapabilities",connectorFunctions,codecRegistry);
         Assertions.assertTrue(connectorFunctions.getQueryHashByAdvanceFilterFunction()!=null);
+    }
+
+    @Test
+    void timeWithTimeZoneCodecPreservesClockAndSourceOffset() {
+        PostgresConnector postgresConnector = new PostgresConnector();
+        PostgresConfig config = new PostgresConfig();
+        config.setOldVersionTimezone(false);
+        config.setZoneId(ZoneOffset.UTC);
+        ReflectionTestUtils.setField(postgresConnector, "postgresConfig", config);
+        TapCodecsRegistry codecRegistry = new TapCodecsRegistry();
+        ReflectionTestUtils.invokeMethod(postgresConnector, "registerCapabilities", new ConnectorFunctions(), codecRegistry);
+
+        DateTime source = new DateTime(LocalDateTime.of(2024, 2, 29, 9, 5, 1, 123_456_000)
+                .atZone(ZoneOffset.ofHoursMinutes(5, 30)));
+        TapTimeValue value = new TapTimeValue(source);
+        TapField targetField = new TapField("time", "time with time zone")
+                .tapType(new TapTime().withTimeZone(true));
+
+        Object converted = codecRegistry.getCustomFromTapValueCodecV2(TapTimeValue.class)
+                .fromTapValue(value, targetField);
+
+        Assertions.assertEquals(OffsetTime.of(9, 5, 1, 123_456_000, ZoneOffset.ofHoursMinutes(5, 30)), converted);
+    }
+
+    @Test
+    void timeWithTimeZoneCodecUsesConfiguredOffsetWhenSourceHasNone() {
+        PostgresConnector postgresConnector = new PostgresConnector();
+        PostgresConfig config = new PostgresConfig();
+        config.setOldVersionTimezone(false);
+        config.setZoneId(ZoneOffset.ofHoursMinutes(5, 30));
+        ReflectionTestUtils.setField(postgresConnector, "postgresConfig", config);
+        TapCodecsRegistry codecRegistry = new TapCodecsRegistry();
+        ReflectionTestUtils.invokeMethod(postgresConnector, "registerCapabilities", new ConnectorFunctions(), codecRegistry);
+
+        DateTime source = new DateTime(LocalDateTime.of(1970, 1, 1, 9, 5, 1, 123_456_000));
+        TapTimeValue value = new TapTimeValue(source);
+        TapField targetField = new TapField("time", "time with time zone")
+                .tapType(new TapTime().withTimeZone(true));
+
+        Object converted = codecRegistry.getCustomFromTapValueCodecV2(TapTimeValue.class)
+                .fromTapValue(value, targetField);
+
+        Assertions.assertEquals(OffsetTime.of(9, 5, 1, 123_456_000, ZoneOffset.ofHoursMinutes(5, 30)), converted);
+    }
+
+    @Test
+    void ordinaryTimeCodecKeepsExistingConversion() {
+        PostgresConnector postgresConnector = new PostgresConnector();
+        PostgresConfig config = new PostgresConfig();
+        config.setOldVersionTimezone(false);
+        config.setZoneId(ZoneOffset.UTC);
+        ReflectionTestUtils.setField(postgresConnector, "postgresConfig", config);
+        TapCodecsRegistry codecRegistry = new TapCodecsRegistry();
+        ReflectionTestUtils.invokeMethod(postgresConnector, "registerCapabilities", new ConnectorFunctions(), codecRegistry);
+
+        DateTime source = new DateTime(LocalDateTime.of(2024, 2, 29, 9, 5, 1, 123_456_000)
+                .atZone(ZoneOffset.ofHoursMinutes(5, 30)));
+        TapTimeValue value = new TapTimeValue(source);
+        TapField targetField = new TapField("time", "time").tapType(new TapTime().withTimeZone(false));
+        Object previousValue = codecRegistry.getCustomFromTapValueCodec(TapTimeValue.class).fromTapValue(value);
+
+        Object converted = codecRegistry.getCustomFromTapValueCodecV2(TapTimeValue.class)
+                .fromTapValue(value, targetField);
+
+        Assertions.assertEquals(previousValue, converted);
+    }
+
+    @Test
+    void oldTimezoneModeKeepsExistingConversionForZonedTimeTarget() {
+        PostgresConnector postgresConnector = new PostgresConnector();
+        PostgresConfig config = new PostgresConfig();
+        config.setOldVersionTimezone(true);
+        ReflectionTestUtils.setField(postgresConnector, "postgresConfig", config);
+        TapCodecsRegistry codecRegistry = new TapCodecsRegistry();
+        ReflectionTestUtils.invokeMethod(postgresConnector, "registerCapabilities", new ConnectorFunctions(), codecRegistry);
+
+        DateTime source = new DateTime(LocalDateTime.of(2024, 2, 29, 9, 5, 1)
+                .atZone(ZoneOffset.ofHoursMinutes(5, 30)));
+        TapTimeValue value = new TapTimeValue(source);
+        TapField targetField = new TapField("time", "time with time zone")
+                .tapType(new TapTime().withTimeZone(true));
+        Object previousValue = codecRegistry.getCustomFromTapValueCodec(TapTimeValue.class).fromTapValue(value);
+
+        Object converted = codecRegistry.getCustomFromTapValueCodecV2(TapTimeValue.class)
+                .fromTapValue(value, targetField);
+
+        Assertions.assertEquals(previousValue, converted);
     }
 
     @Test

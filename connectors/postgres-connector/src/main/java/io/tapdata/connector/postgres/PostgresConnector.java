@@ -32,6 +32,7 @@ import io.tapdata.entity.event.ddl.index.TapDeleteIndexEvent;
 import io.tapdata.entity.event.ddl.table.*;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.*;
+import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.*;
 import io.tapdata.entity.simplify.TapSimplify;
@@ -304,14 +305,14 @@ public class PostgresConnector extends CommonDbConnector {
             return new TapStringValue(interval);
         });
         //TapTimeValue, TapDateTimeValue and TapDateValue's value is DateTime, need convert into Date object.
-        codecRegistry.registerFromTapValue(TapTimeValue.class, tapTimeValue -> {
-            if (postgresConfig.getOldVersionTimezone()) {
-                return tapTimeValue.getValue().toTime();
-            } else if (EmptyKit.isNotNull(tapTimeValue.getValue().getTimeZone())) {
-                return tapTimeValue.getValue().toInstant().atZone(ZoneId.systemDefault()).toLocalTime();
-            } else {
-                return tapTimeValue.getValue().toInstant().atZone(postgresConfig.getZoneId()).toLocalTime();
+        codecRegistry.registerFromTapValue(TapTimeValue.class, this::fromTapTimeValue);
+        codecRegistry.registerFromTapValueV2(TapTimeValue.class, (tapTimeValue, targetField) -> {
+            if (targetField != null && targetField.getTapType() instanceof TapTime targetTime
+                    && Boolean.TRUE.equals(targetTime.getWithTimeZone())
+                    && !Boolean.TRUE.equals(postgresConfig.getOldVersionTimezone())) {
+                return fromTapTimeValueWithTimeZone(tapTimeValue);
             }
+            return fromTapTimeValue(tapTimeValue);
         });
         codecRegistry.registerFromTapValue(TapDateTimeValue.class, tapDateTimeValue -> {
             if (postgresConfig.getOldVersionTimezone() || EmptyKit.isNotNull(tapDateTimeValue.getValue().getTimeZone())) {
@@ -331,6 +332,31 @@ public class PostgresConnector extends CommonDbConnector {
         connectorFunctions.supportStreamReadMultiConnectionFunction(this::streamReadMultiConnection);
         connectorFunctions.supportExportEventSqlFunction(this::exportEventSql);
 
+    }
+
+    private Object fromTapTimeValue(TapTimeValue tapTimeValue) {
+        if (postgresConfig.getOldVersionTimezone()) {
+            return tapTimeValue.getValue().toTime();
+        } else if (EmptyKit.isNotNull(tapTimeValue.getValue().getTimeZone())) {
+            return tapTimeValue.getValue().toInstant().atZone(ZoneId.systemDefault()).toLocalTime();
+        } else {
+            return tapTimeValue.getValue().toInstant().atZone(postgresConfig.getZoneId()).toLocalTime();
+        }
+    }
+
+    private Object fromTapTimeValueWithTimeZone(TapTimeValue tapTimeValue) {
+        DateTime dateTime = tapTimeValue == null ? null : tapTimeValue.getValue();
+        if (dateTime == null) return null;
+        if (dateTime.isContainsIllegal()) return dateTime.getIllegalDate();
+
+        ZoneOffset offset;
+        if (dateTime.getTimeZone() != null) {
+            offset = dateTime.zoneOffset();
+        } else {
+            ZoneId zoneId = postgresConfig.getZoneId();
+            offset = zoneId == null ? ZoneOffset.UTC : zoneId.getRules().getOffset(dateTime.toInstant());
+        }
+        return OffsetTime.of(dateTime.toLocalDateTime().toLocalTime(), offset);
     }
 
     //clear resource outer and jdbc context
