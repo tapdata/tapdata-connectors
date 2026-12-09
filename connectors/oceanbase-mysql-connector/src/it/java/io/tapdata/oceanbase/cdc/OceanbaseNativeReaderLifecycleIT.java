@@ -29,6 +29,7 @@ class OceanbaseNativeReaderLifecycleIT {
     private class Reader extends OceanbaseNativeReader {
         final CountDownLatch reading = new CountDownLatch(1);
         final CountDownLatch releaseConsumer = new CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
         volatile Path directory;
         boolean failExtraction;
         boolean missingExecutable;
@@ -66,7 +67,7 @@ class OceanbaseNativeReaderLifecycleIT {
         Future<?> launch(ExecutorService executor) {
             return executor.submit(() -> {
                 try {
-                    start(() -> false);
+                    start(alive::get);
                 } catch (Throwable error) {
                     throw new AssertionError(error);
                 }
@@ -112,6 +113,7 @@ class OceanbaseNativeReaderLifecycleIT {
                     assertTrue(reader.reading.await(10, TimeUnit.SECONDS));
                     String pid = Files.readAllLines(reader.directory.resolve("helper.pid")).get(0);
                     assertEquals(0, new ProcessBuilder("kill", "-0", pid).start().waitFor());
+                    reader.alive.set(false);
                     reader.stop();
                     assertNotEquals(0, new ProcessBuilder("kill", "-0", pid).start().waitFor());
                     reader.releaseConsumer.countDown();
@@ -126,6 +128,7 @@ class OceanbaseNativeReaderLifecycleIT {
                     reader.stop();
                 }
             }
+            other.alive.set(false);
             other.stop();
             other.releaseConsumer.countDown();
             active.get(10, TimeUnit.SECONDS);

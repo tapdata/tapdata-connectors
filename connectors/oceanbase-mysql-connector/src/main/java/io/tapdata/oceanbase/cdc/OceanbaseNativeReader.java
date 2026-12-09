@@ -5,7 +5,6 @@ import io.tapdata.data.ob.ReadLogPayload;
 import io.tapdata.entity.logger.Log;
 import io.tapdata.oceanbase.bean.OceanbaseConfig;
 import io.tapdata.oceanbase.runtime.OceanbaseCdcRuntime;
-import org.apache.commons.io.FileUtils;
 
 import java.io.BufferedReader;
 import java.io.DataInputStream;
@@ -20,6 +19,9 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.stream.Stream;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Iterator;
@@ -43,7 +45,9 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
 
     private final Log tapLogger;
     private Process process;
+    private boolean reading;
     private File workDir;
+    private Thread cleanupRetry;
 
     public OceanbaseNativeReader(OceanbaseConfig oceanbaseConfig, String connectorId, Log tapLogger) {
         super(oceanbaseConfig, connectorId);
@@ -60,8 +64,11 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
         final File directory;
         final Process helperProcess;
         synchronized (this) {
-            if (workDir != null) {
-                throw new IllegalStateException("Previous obcdc helper directory is still in use: " + workDir);
+            if (reading || process != null || workDir != null) {
+                throw new IllegalStateException("Previous obcdc-helper session has not finished: " + workDir);
+            }
+            if (!isAlive.get()) {
+                return;
             }
             directory = Files.createTempDirectory("obcdc-" + connectorId).toFile();
             workDir = directory;
@@ -69,17 +76,24 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                 File helper = extractHelper(directory);
                 helperProcess = new ProcessBuilder(helper.getAbsolutePath()).directory(directory).start();
                 process = helperProcess;
+                reading = true;
             } catch (Throwable failure) {
                 stop();
                 throw failure;
             }
         }
+        Thread cancellation = watchCancellation(isAlive, helperProcess);
         try {
             readHelper(isAlive, directory, helperProcess);
         } finally {
+            cancellation.interrupt();
             synchronized (this) {
-                if (workDir == directory) {
-                    stop();
+                try {
+                    if (workDir == directory) {
+                        stop();
+                    }
+                } finally {
+                    reading = false;
                 }
             }
         }
@@ -120,16 +134,31 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                     .map(table -> oceanbaseConfig.getTenant() + "." + oceanbaseConfig.getDatabase() + "." + table)
                     .collect(Collectors.joining("|")));
         } catch (IOException e) {
+            if (!isAlive.get()) {
+                return;
+            }
             throw helperEarlyExit(helperProcess, e);
         }
 
-        if (!ready.await(HELPER_READY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            dumpNativeLogTail(directory);
-            throw new IllegalStateException("obcdc-helper did not become ready within "
-                    + HELPER_READY_TIMEOUT_SECONDS + " seconds; see preceding [obcdc-helper] and [libobcdc] log lines");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HELPER_READY_TIMEOUT_SECONDS);
+        while (!ready.await(100, TimeUnit.MILLISECONDS)) {
+            if (!isAlive.get()) {
+                return;
+            }
+            if (!helperProcess.isAlive()) {
+                throw helperEarlyExit(helperProcess, null);
+            }
+            if (System.nanoTime() >= deadline) {
+                dumpNativeLogTail(directory);
+                throw new IllegalStateException("obcdc-helper did not become ready within "
+                        + HELPER_READY_TIMEOUT_SECONDS + " seconds; see preceding [obcdc-helper] and [libobcdc] log lines");
+            }
+        }
+        if (!isAlive.get()) {
+            return;
         }
         DataInputStream dataIn = new DataInputStream(helperProcess.getInputStream());
-        run(new FrameIterator(dataIn), isAlive);
+        run(new FrameIterator(dataIn, isAlive), isAlive);
         checkUnexpectedExit(isAlive, helperProcess);
     }
 
@@ -189,6 +218,33 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
 
     @Override
     public synchronized void stop() {
+        // Terminate the helper before closing pipes: closing a pipe can wait on a blocked reader.
+        // Keep the identity check and cleanup under the same lock to protect subsequent sessions.
+        try {
+            stopHelper();
+        } catch (RuntimeException failure) {
+            retryCleanup();
+            throw failure;
+        }
+        if (process != null) {
+            return;
+        }
+        if (workDir != null) {
+            try {
+                deleteDirectory(workDir);
+                workDir = null;
+            } catch (IOException | RuntimeException e) {
+                tapLogger.warn("Failed to remove obcdc helper directory {}; cleanup will retry: {}", workDir, e.getMessage());
+                retryCleanup();
+            }
+        }
+        if (workDir == null && cleanupRetry != null) {
+            cleanupRetry.interrupt();
+            cleanupRetry = null;
+        }
+    }
+
+    private void stopHelper() {
         if (process != null) {
             process.destroy();
             try {
@@ -208,20 +264,88 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                 }
             }
             if (process.isAlive()) {
-                tapLogger.warn("obcdc-helper is still alive; retaining its directory {}", workDir);
+                tapLogger.warn("obcdc-helper is still alive; retaining and retrying cleanup of {}", workDir);
+                retryCleanup();
                 return;
             }
             process = null;
         }
-        if (workDir != null) {
-            try {
-                // The obcdc symlink points to a shared runtime owned by other readers too.
-                FileUtils.deleteDirectory(workDir);
-                workDir = null;
-            } catch (IOException e) {
-                tapLogger.warn("Failed to remove obcdc helper directory {}: {}", workDir, e.getMessage());
+    }
+
+    void deleteDirectory(File directory) throws IOException {
+        // Do not follow the obcdc symlink: other readers own the shared runtime too.
+        try (Stream<Path> paths = Files.walk(directory.toPath())) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).collect(Collectors.toList())) {
+                Files.deleteIfExists(path);
+            }
+        } catch (java.nio.file.NoSuchFileException missing) {
+            if (Files.exists(directory.toPath())) {
+                throw missing;
             }
         }
+    }
+
+    /** Stop a silent helper even when the engine only changes its liveness flag. */
+    private Thread watchCancellation(BooleanSupplier isAlive, Process helperProcess) {
+        Thread watcher = new Thread(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        if (!isAlive.get()) {
+                            synchronized (this) {
+                                if (process == helperProcess) {
+                                    stop();
+                                }
+                            }
+                            return;
+                        }
+                    } catch (Exception failure) {
+                        tapLogger.warn("Failed to observe obcdc-helper cancellation; will retry: {}", failure.getMessage());
+                    }
+                    Thread.sleep(100);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }, "OceanBaseNativeReader-Cancellation");
+        watcher.setDaemon(true);
+        watcher.start();
+        return watcher;
+    }
+
+    /** Keep ownership after the connector drops its reader, until cleanup really completes. */
+    private synchronized void retryCleanup() {
+        if (cleanupRetry != null) {
+            return;
+        }
+        Thread retry = new Thread(() -> {
+            try {
+                while (true) {
+                    Thread.sleep(1000);
+                    synchronized (this) {
+                        if (cleanupRetry != Thread.currentThread()) {
+                            return;
+                        }
+                        try {
+                            stop();
+                        } catch (RuntimeException failure) {
+                            tapLogger.warn("Failed to clean up obcdc-helper; will retry: {}", failure.getMessage());
+                        }
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                synchronized (this) {
+                    if (cleanupRetry == Thread.currentThread()) {
+                        cleanupRetry = null;
+                    }
+                }
+            }
+        }, "OceanBaseNativeReader-Cleanup");
+        cleanupRetry = retry;
+        retry.setDaemon(true);
+        retry.start();
     }
 
     private static void writeConf(Writer writer, String key, String value) throws IOException {
@@ -265,11 +389,17 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
      */
     private static class FrameIterator implements Iterator<ReadLogPayload> {
         private final DataInputStream in;
+        private final BooleanSupplier isAlive;
         private ReadLogPayload next;
         private boolean eof;
 
         FrameIterator(DataInputStream in) {
+            this(in, () -> true);
+        }
+
+        FrameIterator(DataInputStream in, BooleanSupplier isAlive) {
             this.in = in;
+            this.isAlive = isAlive;
         }
 
         @Override
@@ -294,6 +424,13 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                 return false;
             } catch (IOException e) {
                 eof = true;
+                try {
+                    if (!isAlive.get()) {
+                        return false; // Process.destroy may close the pipe instead of delivering EOF.
+                    }
+                } catch (Exception failure) {
+                    e.addSuppressed(failure);
+                }
                 throw new RuntimeException("failed to read frame from obcdc-helper", e);
             }
         }
