@@ -59,8 +59,17 @@ public class PaimonConnector extends ConnectorBase {
                     + "(?:[Tt]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?"
                     + "(?:[Zz]|[+-]\\d{2}:\\d{2}(?::\\d{2})?)?)?)");
     
-    private PaimonConfig paimonConfig;
-    private PaimonService paimonService;
+    private static final class StartAttempt {
+        boolean stopped;
+        PaimonService service;
+    }
+
+    private final Object lifecycleLock = new Object();
+    private volatile PaimonConfig paimonConfig;
+    private volatile PaimonService paimonService;
+    private final java.util.Deque<StartAttempt> activeStarts = new java.util.ArrayDeque<>();
+    private int failedStartsAwaitingStop;
+    private int unmatchedStopCount;
 
     /**
      * Initialize connection when connector starts
@@ -70,25 +79,86 @@ public class PaimonConnector extends ConnectorBase {
      */
     @Override
     public void onStart(TapConnectionContext connectionContext) throws Throwable {
+        final StartAttempt attempt;
+        synchronized (lifecycleLock) {
+            if (this.unmatchedStopCount > 0) {
+                this.unmatchedStopCount--;
+                throw new IllegalStateException("Paimon connector stopped while initialization was in progress");
+            }
+            attempt = new StartAttempt();
+            this.activeStarts.addLast(attempt);
+        }
+        PaimonService service = null;
+        boolean published = false;
+        boolean stoppedBeforeInit = false;
+        try {
+            PaimonConfig loadedConfig = loadPaimonConfig(connectionContext);
+            // Required #5 (Round 2) + Required #1 (Round 3): Give every start attempt its own
+            // identity so overlapping init()/stop() sequences never clear another attempt's stop
+            // flag or publish a stopped service after STOP has returned.
+            service = createService(loadedConfig, connectionContext.getLog());
+            service.setFlushOffsetCallback(connectionContext.getFlushOffsetCallback());
+            synchronized (lifecycleLock) {
+                if (attempt.stopped) {
+                    this.activeStarts.remove(attempt);
+                    stoppedBeforeInit = true;
+                } else {
+                    attempt.service = service;
+                }
+            }
+            if (stoppedBeforeInit) {
+                service.close();
+                throw new IllegalStateException("Paimon connector stopped while initialization was in progress");
+            }
+            service.init();
+            synchronized (lifecycleLock) {
+                this.activeStarts.remove(attempt);
+                attempt.service = null;
+                if (!attempt.stopped) {
+                    this.paimonConfig = loadedConfig;
+                    this.paimonService = service;
+                    published = true;
+                }
+            }
+        } catch (Throwable initFailure) {
+            synchronized (lifecycleLock) {
+                boolean removed = this.activeStarts.remove(attempt);
+                attempt.service = null;
+                if (removed && !attempt.stopped) {
+                    this.failedStartsAwaitingStop++;
+                }
+            }
+            throw initFailure;
+        }
+        if (!published) {
+            service.close();
+            throw new IllegalStateException("Paimon connector stopped while initialization was in progress");
+        }
+
+        connectionContext.getLog().info("Paimon connector started successfully");
+    }
+
+    private PaimonConfig loadPaimonConfig(TapConnectionContext connectionContext) {
         DataMap connectionConfig = connectionContext.getConnectionConfig();
         DataMap nodeConfig = connectionContext.getNodeConfig();
         if (MapUtils.isEmpty(connectionConfig)) {
             throw new RuntimeException("Connection config cannot be empty");
         }
-        
-        // Load configuration
-        paimonConfig = new PaimonConfig().load(connectionConfig);
+
+        // Load configuration without mutating caller-owned nodeConfig (H6)
+        PaimonConfig loadedConfig = new PaimonConfig().load(connectionConfig);
         if (MapUtils.isNotEmpty(nodeConfig)) {
-            nodeConfig.remove("database");
-            paimonConfig.load(nodeConfig);
-            paimonConfig.setTableConfig(connectionContext.getTableNodeConfig());
+            DataMap nodeConfigCopy = new DataMap();
+            nodeConfigCopy.putAll(nodeConfig);
+            nodeConfigCopy.remove("database");
+            loadedConfig.load(nodeConfigCopy);
+            loadedConfig.setTableConfig(connectionContext.getTableNodeConfig());
         }
-        // Initialize Paimon service
-        paimonService = new PaimonService(paimonConfig, connectionContext.getLog());
-        paimonService.setFlushOffsetCallback(connectionContext.getFlushOffsetCallback());
-        paimonService.init();
-        
-        connectionContext.getLog().info("Paimon connector started successfully");
+        return loadedConfig;
+    }
+
+    PaimonService createService(PaimonConfig loadedConfig, io.tapdata.entity.logger.Log log) {
+        return new PaimonService(loadedConfig, log);
     }
 
     /**
@@ -98,18 +168,47 @@ public class PaimonConnector extends ConnectorBase {
     */
     @Override
     public void onStop(TapConnectionContext connectionContext) throws Throwable {
-        if (paimonService != null) {
+        List<PaimonService> servicesToClose = new ArrayList<>();
+        synchronized (lifecycleLock) {
+            if (this.paimonService != null) {
+                servicesToClose.add(this.paimonService);
+                this.paimonService = null;
+            }
+            boolean matchedUnstoppedStart = false;
+            for (StartAttempt attempt : this.activeStarts) {
+                if (!attempt.stopped) {
+                    attempt.stopped = true;
+                    matchedUnstoppedStart = true;
+                }
+                if (attempt.service != null) {
+                    servicesToClose.add(attempt.service);
+                    attempt.service = null;
+                }
+            }
+            if (servicesToClose.isEmpty() && !matchedUnstoppedStart) {
+                if (this.failedStartsAwaitingStop > 0) {
+                    this.failedStartsAwaitingStop--;
+                } else {
+                    this.unmatchedStopCount++;
+                }
+            }
+        }
+        Throwable closeFailure = null;
+        for (PaimonService service : servicesToClose) {
             try {
-                paimonService.close();
-            } catch (Exception e) {
+                service.close();
+            } catch (Throwable e) {
                 io.tapdata.connector.paimon.service.PaimonStopLog.offer(connectionContext.getLog(),
                         "[paimon-stop] event=connector-stop-failed", e);
                 // A close failure can mean buffered rows were not committed. Propagate it through
                 // the PDK stop-failure channel so shutdown is never reported as successful.
-                throw e;
-            } finally {
-                paimonService = null;
+                closeFailure = closeFailure == null
+                        ? e
+                        : io.tapdata.connector.paimon.util.PaimonFailures.append(closeFailure, e);
             }
+        }
+        if (closeFailure != null) {
+            throw closeFailure;
         }
     }
 
@@ -124,11 +223,15 @@ public class PaimonConnector extends ConnectorBase {
     @Override
     public ConnectionOptions connectionTest(TapConnectionContext connectionContext, Consumer<TestItem> consumer) throws Throwable {
         ConnectionOptions connectionOptions = ConnectionOptions.create();
+        Throwable primaryFailure = null;
+        PaimonService testService = null;
         try {
-            onStart(connectionContext);
-            connectionOptions.connectionString(paimonConfig.getConnectionString());
+            PaimonConfig loadedConfig = loadPaimonConfig(connectionContext);
+            testService = new PaimonService(loadedConfig, connectionContext.getLog());
+            testService.init();
+            connectionOptions.connectionString(loadedConfig.getConnectionString());
             // Test warehouse accessibility
-            boolean warehouseAccessible = paimonService.testWarehouseAccess();
+            boolean warehouseAccessible = testService.testWarehouseAccess();
             if (warehouseAccessible) {
                 consumer.accept(testItem(TestItem.ITEM_CONNECTION, TestItem.RESULT_SUCCESSFULLY, 
                     "Warehouse is accessible"));
@@ -139,7 +242,7 @@ public class PaimonConnector extends ConnectorBase {
             }
             
             // Test write permission
-            boolean canWrite = paimonService.testWritePermission();
+            boolean canWrite = testService.testWritePermission();
             if (canWrite) {
                 consumer.accept(testItem(TestItem.ITEM_WRITE, TestItem.RESULT_SUCCESSFULLY, 
                     "Write permission verified"));
@@ -149,11 +252,22 @@ public class PaimonConnector extends ConnectorBase {
             }
             
         } catch (Throwable throwable) {
+            primaryFailure = throwable;
             consumer.accept(testItem(TestItem.ITEM_CONNECTION, TestItem.RESULT_FAILED, 
                 "Connection test failed: " + throwable.getMessage()));
             throw throwable;
         } finally {
-            onStop(connectionContext);
+            if (testService != null) {
+                try {
+                    testService.close();
+                } catch (Throwable stopFailure) {
+                    if (primaryFailure != null) {
+                        io.tapdata.connector.paimon.util.PaimonFailures.append(primaryFailure, stopFailure);
+                    } else {
+                        throw stopFailure;
+                    }
+                }
+            }
         }
         
         return connectionOptions;

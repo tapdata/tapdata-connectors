@@ -47,8 +47,8 @@ public final class PaimonTableWriteContext implements AutoCloseable {
     private final List<String> spillDirs;
     private final PaimonCompactionLifecycle compactionLifecycle;
     private final PaimonNativeWriteAccess nativeWriteAccess;
-    private PaimonStopResources.Scope stopScope = PaimonStopResources.Scope.standalone("table-context");
-    public void attachStopScope(PaimonStopResources.Scope scope) {
+    private volatile PaimonStopResources.Scope stopScope = PaimonStopResources.Scope.standalone("table-context");
+    public synchronized void attachStopScope(PaimonStopResources.Scope scope) {
         this.stopScope = Objects.requireNonNull(scope);
         scope.recovery(() -> {
             try { closeForStop(false, phase -> {}); }
@@ -60,6 +60,9 @@ public final class PaimonTableWriteContext implements AutoCloseable {
     private Throwable gracefulCloseFailure;
     private volatile boolean cleanupComplete;
     private StopOutcome stopOutcome = StopOutcome.SUCCESS;
+    private final java.util.concurrent.atomic.AtomicReference<Object> preCancelledToken =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private volatile boolean preCancelledAny;
     // Keep the exact identifier/message pair before the first commit I/O and across every
     // ambiguous retry. Paimon's filter is a latest-same-user identifier threshold (<= latest), not
     // an exact message lookup, so recovery must reuse the original user/id/messages. Safety
@@ -288,6 +291,9 @@ public final class PaimonTableWriteContext implements AutoCloseable {
             // apache/paimon@5c59e6cb01ed0b29563371f56e14fcade4597a2e.
             stopScope.run("snapshot commit", () -> tableCommitter.commit(identifier, messages));
         } catch (RuntimeException directFailure) {
+            if (directFailure instanceof PaimonStopController.FrozenException) {
+                throw directFailure;
+            }
             try {
                 return confirmPendingCommit();
             } catch (Exception recoveryFailure) {
@@ -353,112 +359,148 @@ public final class PaimonTableWriteContext implements AutoCloseable {
     }
 
     /**
-     * Service 已取得准入归零及业务确认屏障后调用；DDL 和硬失败清理传 false。
-     * 终态异常与资源清理证明独立，重复调用复用同一次结果。
+     * Marks this table context poisoned after a mid-batch ingress failure (for example, row
+     * conversion/validation throwing after earlier rows of the same batch were already written into
+     * Paimon's native write buffer), ensuring STOP drain never commits a half-written batch (C1).
      */
-    public synchronized StopOutcome closeForStop(boolean finalizeCompaction,
+    public synchronized void markFailed() {
+        this.failed = true;
+    }
+
+    /**
+     * Required #5: Non-blocking compaction cancellation request that does NOT acquire this
+     * context's monitor, allowing STOP supervision or multi-table teardown to broadcast
+     * cancellation across all tables in parallel even if a table is currently blocked inside
+     * {@code prepareCommit(false)}.
+     */
+    public boolean requestStopCompactionCancellation(Object cancelToken) {
+        Objects.requireNonNull(cancelToken, "cancelToken");
+        if (compactionLifecycle == null) {
+            return false;
+        }
+        preCancelledToken.compareAndSet(null, cancelToken);
+        boolean cancelled = compactionLifecycle.cancelForStop(preCancelledToken.get());
+        if (cancelled) {
+            preCancelledAny = true;
+        }
+        return cancelled;
+    }
+
+    /**
+     * 安全关闭单表写上下文：
+     * <ul>
+     *   <li><b>取消停机期强制 Compaction</b>：业务数据与位点已在 DRAIN 阶段完成确认，STOP 不再执行额外
+     *       {@code prepareFinalCommit(waitCompaction=true)} 阻塞等待或停机专有压缩提交。</li>
+     *   <li><b>全路径统一受控取消（F5）</b>：无论是正常停机、DDL 排空还是故障清理，均立即通过统一取消令牌
+     *       受控取消排队与在途 Compaction，在有界预算内取得物理线程终止证明。</li>
+     *   <li><b>fail-closed 资源收尾</b>：严格按 writer → committer → IOManager/Spill 顺序关闭，
+     *       仅当全部资源取得正向关闭证明时发布 {@code cleanupComplete = true}。</li>
+     * </ul>
+     *
+     * @param businessBarrierConfirmed {@code true} 表示业务 DRAIN 屏障已成功确认（允许丢弃原生 Compaction
+     *                                 普通失败并按正常停机返回）；{@code false} 表示 DDL/故障/独立关闭。
+     */
+    public synchronized StopOutcome closeForStop(boolean businessBarrierConfirmed,
             CloseObserver progress) throws Exception {
         if (gracefulCloseFinished && (cleanupComplete || !stopScope.controller().isRecoveryThread())) {
             throwIfPresent(gracefulCloseFailure);
             return stopOutcome;
         }
         if (compactionLifecycle == null) {
-            IllegalStateException missing = new IllegalStateException("Paimon spill barrier is missing for table " + tableKey);
+            IllegalStateException missing =
+                    new IllegalStateException("Paimon spill barrier is missing for table " + tableKey);
             stopScope.retain(missing);
+            gracefulCloseFailure = missing;
+            stopOutcome = StopOutcome.FAILED_RETAINED;
+            gracefulCloseFinished = true;
+            closeState = CloseState.CLOSED;
             throw missing;
         }
         PaimonStopController controller = stopScope.controller();
-        stopScope.check("close table");
+        try {
+            stopScope.check("close table");
+        } catch (Exception | Error rejected) {
+            stopScope.retain(rejected);
+            gracefulCloseFailure = rejected;
+            stopOutcome = StopOutcome.FAILED_RETAINED;
+            gracefulCloseFinished = true;
+            closeState = CloseState.CLOSED;
+            throwIfPresent(rejected);
+        }
         closeState = CloseState.CLOSING;
         Throwable failure = null;
-        boolean discarded = false;
+        boolean discarded = preCancelledAny;
         boolean interrupted = false;
-        PaimonStopController.FinalAttempt attempt = null;
-        List<CommitMessage> messages = null;
-        boolean hasFinalCompaction = false;
-        try {
-            if (finalizeCompaction && !controller.isRecoveryThread()) {
-                if (failed || !pendingCommits.isEmpty()) {
-                    throw new IllegalStateException("Final Compaction requires a confirmed business barrier for " + tableKey);
-                }
-                if (!controller.isStarted()) { controller.start(); }
-                attempt = controller.beginFinal(tableKey, nextCommitIdentifier, compactionLifecycle);
-                phase(progress, "FINAL_PREPARE");
-                if (attempt.permitsPrepare()) {
-                    try {
-                        PaimonStopController.FinalAttempt preparing = attempt;
-                        messages = Objects.requireNonNull(stopScope.call("final prepare", () -> {
-                            try { return writerStrategy.prepareFinalCommit(nextCommitIdentifier); }
-                            finally { preparing.markPrepareReturned(); }
-                        }));
-                        hasFinalCompaction = PaimonNativeWriteAccess.hasFinalCompaction(messages);
-                    } catch (Exception | Error caught) {
-                        if (compactionLifecycle.isStopCancellation(caught, attempt)
-                                || PaimonCompactionExecutor.isNativeCompactionFailure(caught)) {
-                            discarded = true;
-                            discardedPhase(progress, nextCommitIdentifier, caught);
-                        } else { failure = caught; interrupted |= caught instanceof InterruptedException; }
-                    }
-                } else {
-                    PaimonStopController.FinalAttempt cancelled = controller.pollCancellation();
-                    if (cancelled != null) { observe(progress::compactionCancellationRequested); cancelled.requestCancellation(); }
-                    discarded = true;
-                }
-                // 取消桥接让 CompactFutureManager 的 get 抛 ExecutionException，防止空结果触发
-                // AbstractFileStoreWrite.prepareCommit 内联 writer.close；外层才能先取得真实退出证明。
-                // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L238-L254
-                compactionLifecycle.sealFinalPrepare();
-            }
-        } catch (Exception | Error caught) {
-            interrupted |= caught instanceof InterruptedException;
-            failure = appendFailure(failure, caught);
+        final Object localCancelToken = new Object();
+        if (businessBarrierConfirmed && (failed || !pendingCommits.isEmpty())) {
+            failure = new IllegalStateException(
+                    "STOP clean close requires a confirmed business barrier for " + tableKey);
         }
 
         try {
             phase(progress, "WAIT_COMPACTION");
-            stopScope.run("shutdown compaction submissions", compactionLifecycle::shutdown);
+            // 取消停机期强制 Compaction（不再执行额外 prepareFinalCommit(true) 阻塞停机等待与提交）。
+            // 只要处于 STOP 停机路径（businessBarrierConfirmed=true 或 controller.isStarted()，修复 F5），
+            // 立即受控取消排队与在途 Compaction；独立非 STOP close() 保持优雅排空不主动打断。
+            boolean cancelledLocally = false;
+            boolean shouldCancelCompaction = businessBarrierConfirmed || controller.isStarted() || preCancelledToken.get() != null;
+            if (shouldCancelCompaction) {
+                preCancelledToken.compareAndSet(null, localCancelToken);
+                Object effectiveToken = preCancelledToken.get();
+                boolean cancelledAny = stopScope.call("cancel compaction for stop",
+                        () -> compactionLifecycle.cancelForStop(effectiveToken));
+                cancelledLocally = true;
+                if (cancelledAny || preCancelledAny) {
+                    discarded = true;
+                    observe(progress::compactionCancellationRequested);
+                }
+            } else {
+                stopScope.run("shutdown compaction submissions", compactionLifecycle::shutdown);
+            }
             while (!compactionLifecycle.isTerminated()) {
                 stopScope.check("await compaction termination");
-                PaimonStopController.FinalAttempt cancelled = controller.pollCancellation();
-                if (cancelled != null) { observe(progress::compactionCancellationRequested); cancelled.requestCancellation(); }
+                // Required #1 (Round 2): If STOP starts while a detached DDL close is already
+                // waiting in WAIT_COMPACTION, escalate immediately from graceful shutdown to
+                // controlled cancellation instead of waiting passively until STOP timeout.
+                if (!cancelledLocally && (controller.isStarted() || preCancelledToken.get() != null)) {
+                    preCancelledToken.compareAndSet(null, localCancelToken);
+                    Object dynamicToken = preCancelledToken.get();
+                    boolean cancelledAny = stopScope.call("cancel compaction for stop",
+                            () -> compactionLifecycle.cancelForStop(dynamicToken));
+                    shouldCancelCompaction = true;
+                    cancelledLocally = true;
+                    if (cancelledAny || preCancelledAny) {
+                        discarded = true;
+                        observe(progress::compactionCancellationRequested);
+                    }
+                }
                 compactionLifecycle.awaitTermination(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50));
             }
             stopScope.check("consume terminated compaction");
-            if (attempt != null) {
-                controller.finalTerminated(attempt); // prepare 已返回 + 实际 executor terminated 两项证明。
-                discarded |= attempt.cancelRequested();
-            }
             observe(progress::compactionTerminated);
-            for (Throwable syncFailure : writerClosed ? java.util.Collections.<Throwable>emptyList() : nativeWriteAccess.syncAll(stopScope)) {
-                if (attempt != null && (compactionLifecycle.isStopCancellation(syncFailure, attempt)
-                        || (discarded && PaimonCompactionExecutor.isNativeCompactionFailure(syncFailure)))) {
-                    discardedPhase(progress, nextCommitIdentifier, syncFailure);
-                } else { failure = appendFailure(failure, syncFailure); }
+            Object finalToken = preCancelledToken.get();
+            if (finalToken != null) {
+                shouldCancelCompaction = true;
             }
-            compactionLifecycle.auditControlFailure();
-            if (attempt != null && failure == null && !discarded && hasFinalCompaction) {
-                if (controller.admitFinalCommit(attempt)) {
-                    if (nextCommitIdentifier == Long.MAX_VALUE) {
-                        throw new IllegalStateException("Paimon commit identifier is exhausted for " + tableKey);
-                    }
-                    phase(progress, "FINAL_COMMIT");
-                    final List<CommitMessage> prepared = messages;
-                    controller.publish("retain final pending", () -> {
-                        pendingCommits.put(nextCommitIdentifier, prepared); return null;
-                    });
-                    commitPrepared(nextCommitIdentifier, messages);
-                } else {
-                    observe(progress::compactionCancellationRequested);
-                    attempt.requestCancellation();
+            for (Throwable syncFailure : writerClosed ? java.util.Collections.<Throwable>emptyList() : nativeWriteAccess.syncAll(stopScope)) {
+                interrupted |= syncFailure instanceof InterruptedException;
+                boolean discardable = (shouldCancelCompaction && compactionLifecycle.isStopCancellation(syncFailure, finalToken))
+                        || (businessBarrierConfirmed && failure == null && PaimonCompactionExecutor.isNativeCompactionFailure(syncFailure));
+                if (discardable) {
                     discarded = true;
+                    discardedPhase(progress, nextCommitIdentifier, syncFailure);
+                } else {
+                    failure = appendFailure(failure, syncFailure);
                 }
             }
+            compactionLifecycle.auditControlFailure();
         } catch (Exception | Error caught) {
             interrupted |= caught instanceof InterruptedException;
             failure = appendFailure(failure, caught);
         }
 
         // shutdown/cancel/isDone 都不是删除证据；冻结后每个新清理动作都会被短门禁拒绝。
+        // 严格 fail-closed 顺序：writer -> committer -> IOManager/Spill，任一资源关闭失败立即保留后续资源。
         // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L304-L317
         try {
             if (!compactionLifecycle.isTerminated()) {
@@ -483,7 +525,9 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                 PaimonSpillDirCleaner.ReleaseResult release = stopScope.call("release spill owner",
                         () -> PaimonSpillDirCleaner.releaseAfterClose(spillDirs, true, controller));
                 throwIfPresent(release.failure());
-                if (!release.complete()) { throw new IllegalStateException("Spill owner release incomplete"); }
+                if (!release.complete()) {
+                    throw new IllegalStateException("Spill owner release incomplete");
+                }
                 observe(progress::spillClosed);
             }
             stopScope.check("publish table cleanup proof");
@@ -494,7 +538,9 @@ public final class PaimonTableWriteContext implements AutoCloseable {
             failure = appendFailure(failure, caught);
         }
         if (!cleanupComplete) {
-            if (failure == null) { failure = new IllegalStateException("Missing table cleanup proof " + tableKey); }
+            if (failure == null) {
+                failure = new IllegalStateException("Missing table cleanup proof " + tableKey);
+            }
             stopScope.retain(failure);
         }
         gracefulCloseFailure = failure;
@@ -502,7 +548,9 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                 : discarded ? StopOutcome.SUCCESS_COMPACTION_DISCARDED : StopOutcome.SUCCESS;
         gracefulCloseFinished = true;
         closeState = CloseState.CLOSED;
-        if (interrupted) { Thread.currentThread().interrupt(); }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
         throwIfPresent(failure);
         return stopOutcome;
     }
@@ -542,7 +590,7 @@ public final class PaimonTableWriteContext implements AutoCloseable {
         if (failure != null) { throw (Exception) failure; }
     }
 
-    public void write(InternalRow row) throws Exception {
+    public synchronized void write(InternalRow row) throws Exception {
         ensureWritable();
         try {
             // 原生 assigner 与 TableWriteImpl.write 各自准入，Context 不重复登记整行。

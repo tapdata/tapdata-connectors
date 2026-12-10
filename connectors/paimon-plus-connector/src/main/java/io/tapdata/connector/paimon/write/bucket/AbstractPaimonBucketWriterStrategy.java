@@ -135,7 +135,7 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
     }
 
     @Override
-    public final void close() throws Exception {
+    public final synchronized void close() throws Exception {
         if (modeClosed && delegateClosed) {
             return;
         }

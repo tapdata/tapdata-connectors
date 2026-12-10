@@ -40,6 +40,18 @@ final class PaimonSpillReclaimer {
             "io.tapdata.connector.paimon.spill.v2.reclaimer.open-close".intern();
 
     static final int DEFAULT_BUDGET = 64;
+    private static final int MAX_CONTINUATION_CURSORS = 1024;
+    /**
+     * Required #3 (Round 2): Composite continuation cursor per canonical root tracking BOTH
+     * (namespaceName, entryName) so exhausting the inspection budget at the exact end of one
+     * namespace (or across roots) resumes cleanly at the next namespace instead of repeating the
+     * first namespace forever.
+     */
+    private static final java.util.Map<String, RootCursor> ROOT_CURSORS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Required #3 (Round 3): Fair per-root-set rotation so unrelated startup scans cannot starve a root. */
+    private static final java.util.Map<List<Path>, java.util.concurrent.atomic.AtomicInteger> ROOT_SET_ROTATIONS =
+            new java.util.concurrent.ConcurrentHashMap<>();
     static final Set<String> SUPPORTED_FILE_STORE_TYPES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "tmpfs", "overlay", "apfs")));
     private static final String LEGACY_PREFIX = "paimon-io-";
@@ -103,16 +115,41 @@ final class PaimonSpillReclaimer {
                     PaimonSpillAudit.details("reason", "identity-malformed"));
             return result;
         }
+        java.util.Map<Path, Path> uniqueRoots = new java.util.LinkedHashMap<>();
         for (String configured : roots) {
+            Path path = Paths.get(configured);
+            Path dedupKey;
+            try {
+                dedupKey = Files.exists(path) ? path.toRealPath() : path.toAbsolutePath().normalize();
+            } catch (IOException fallback) {
+                dedupKey = path.toAbsolutePath().normalize();
+            }
+            uniqueRoots.putIfAbsent(dedupKey, path);
+        }
+        int maxInspections = budget <= 0 ? 0 : (budget > Integer.MAX_VALUE / 4 ? Integer.MAX_VALUE : budget * 4);
+        List<Path> rootList = new ArrayList<>(uniqueRoots.values());
+        int rootCount = rootList.size();
+        int startIndex = 0;
+        if (rootCount > 1) {
+            List<Path> rootSetKey = new ArrayList<>(uniqueRoots.keySet());
+            if (ROOT_SET_ROTATIONS.size() >= MAX_CONTINUATION_CURSORS
+                    && !ROOT_SET_ROTATIONS.containsKey(rootSetKey)) {
+                ROOT_SET_ROTATIONS.clear();
+            }
+            java.util.concurrent.atomic.AtomicInteger rotation = ROOT_SET_ROTATIONS.computeIfAbsent(
+                    rootSetKey, ignored -> new java.util.concurrent.atomic.AtomicInteger());
+            startIndex = Math.floorMod(rotation.getAndIncrement(), rootCount);
+        }
+        for (int offset = 0; offset < rootCount; offset++) {
             if (result.budgetExhausted) {
                 break;
             }
-            reclaimRoot(Paths.get(configured), self, result);
+            reclaimRoot(rootList.get((startIndex + offset) % rootCount), self, result, maxInspections);
         }
         return result;
     }
 
-    private void reclaimRoot(Path root, String self, Result result) {
+    private void reclaimRoot(Path root, String self, Result result, int maxInspections) {
         reportLegacyLayout(root, result);
         Path subroot = root.resolve(PaimonSpillLease.SUBROOT);
         if (!Files.isDirectory(subroot, LinkOption.NOFOLLOW_LINKS)) {
@@ -121,27 +158,128 @@ final class PaimonSpillReclaimer {
         if (!admitted(root, subroot)) {
             return;
         }
-        for (Path namespace : list(subroot)) {
-            String name = namespace.getFileName().toString();
-            if (name.equals(self)) {
-                continue;
-            }
-            if (!PaimonJvmIdentity.isNamespaceName(name) || !Files.isDirectory(namespace, LinkOption.NOFOLLOW_LINKS)) {
-                continue;
-            }
-            for (Path lease : list(namespace)) {
-                if (result.reclaimed.size() >= budget) {
+        String rootKey = subroot.toAbsolutePath().normalize().toString();
+        RootCursor cursor = ROOT_CURSORS.get(rootKey);
+        if (scanSubroot(root, subroot, self, result, maxInspections, cursor, rootKey)) {
+            return;
+        }
+        // If the saved cursor namespace disappeared externally before we matched it, wrap around once.
+        if (cursor != null) {
+            ROOT_CURSORS.remove(rootKey);
+            scanSubroot(root, subroot, self, result, maxInspections, null, rootKey);
+        }
+    }
+
+    /**
+     * Streams foreign namespaces and lease entries lazily via {@link DirectoryStream} (zero
+     * unbounded list materialization) and persists a composite {@link RootCursor} across both
+     * namespaces and entries whenever the budget is hit.
+     *
+     * @return {@code true} if traversal made progress (or hit budget) and requires no wrap-around retry
+     */
+    private boolean scanSubroot(Path root, Path subroot, String self, Result result,
+            int maxInspections, RootCursor cursor, String rootKey) {
+        boolean skippingNamespaces = (cursor != null);
+        boolean matchedCursorNamespace = false;
+
+        try (DirectoryStream<Path> namespaces = Files.newDirectoryStream(subroot)) {
+            for (Path namespace : namespaces) {
+                String nsName = namespace.getFileName().toString();
+                if (skippingNamespaces) {
+                    if (!nsName.equals(cursor.namespaceName)) {
+                        continue;
+                    }
+                    skippingNamespaces = false;
+                    matchedCursorNamespace = true;
+                }
+                if (nsName.equals(self)
+                        || !PaimonJvmIdentity.isNamespaceName(nsName)
+                        || !Files.isDirectory(namespace, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                if (result.reclaimed.size() >= budget || result.inspected >= maxInspections) {
                     result.budgetExhausted = true;
+                    saveRootCursor(rootKey, new RootCursor(nsName, null));
                     audit.record(PaimonSpillAudit.Event.RECLAIM_BUDGET_EXHAUSTED, PaimonSpillAudit.details(
-                            "root", root, "budget", budget));
-                    return;
+                            "root", root, "budget", budget, "inspected", result.inspected));
+                    return true;
                 }
-                if (PaimonSpillLease.LEASE_NAME.matcher(lease.getFileName().toString()).matches()
-                        && Files.isDirectory(lease, LinkOption.NOFOLLOW_LINKS)) {
-                    reclaimLease(root, lease, result);
+                String entryResumeAfter = (matchedCursorNamespace && cursor != null
+                        && nsName.equals(cursor.namespaceName)) ? cursor.entryName : null;
+                boolean hitBudget = reclaimNamespaceBounded(root, namespace, nsName, result,
+                        maxInspections, entryResumeAfter, rootKey);
+                if (hitBudget) {
+                    return true;
+                }
+                PaimonSpillFiles.removeEmptyDirectory(namespace);
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            audit.recordRateLimited(PaimonSpillAudit.Event.NAMESPACE_LIST_FAILED, subroot.toString(),
+                    PaimonSpillAudit.details("directory", subroot), unreadable);
+            return true;
+        }
+        if (skippingNamespaces) {
+            return false;
+        }
+        ROOT_CURSORS.remove(rootKey);
+        return true;
+    }
+
+    private boolean reclaimNamespaceBounded(Path root, Path namespace, String nsName, Result result,
+            int maxInspections, String resumeAfterEntry, String rootKey) {
+        boolean skipping = (resumeAfterEntry != null);
+        String lastSeen = null;
+        boolean inspectedAny = false;
+
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(namespace)) {
+            for (Path entry : stream) {
+                String entryName = entry.getFileName().toString();
+                if (skipping) {
+                    if (entryName.equals(resumeAfterEntry)) {
+                        skipping = false;
+                    }
+                    continue;
+                }
+                if (result.reclaimed.size() >= budget || result.inspected >= maxInspections) {
+                    result.budgetExhausted = true;
+                    saveRootCursor(rootKey, new RootCursor(nsName, lastSeen != null ? lastSeen : resumeAfterEntry));
+                    audit.record(PaimonSpillAudit.Event.RECLAIM_BUDGET_EXHAUSTED, PaimonSpillAudit.details(
+                            "root", root, "budget", budget, "inspected", result.inspected));
+                    return true;
+                }
+                lastSeen = entryName;
+                inspectedAny = true;
+                if (PaimonSpillLease.isReclaimableEntryName(entryName)
+                        && Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
+                    result.inspected++;
+                    reclaimLease(root, entry, result);
                 }
             }
-            PaimonSpillFiles.removeEmptyDirectory(namespace);
+        } catch (IOException | RuntimeException unreadable) {
+            audit.recordRateLimited(PaimonSpillAudit.Event.NAMESPACE_LIST_FAILED, namespace.toString(),
+                    PaimonSpillAudit.details("directory", namespace), unreadable);
+            return false;
+        }
+        if (skipping && !inspectedAny) {
+            return reclaimNamespaceBounded(root, namespace, nsName, result, maxInspections, null, rootKey);
+        }
+        return false;
+    }
+
+    private static void saveRootCursor(String rootKey, RootCursor cursor) {
+        if (ROOT_CURSORS.size() >= MAX_CONTINUATION_CURSORS && !ROOT_CURSORS.containsKey(rootKey)) {
+            ROOT_CURSORS.clear();
+        }
+        ROOT_CURSORS.put(rootKey, cursor);
+    }
+
+    private static final class RootCursor {
+        final String namespaceName;
+        final String entryName;
+
+        RootCursor(String namespaceName, String entryName) {
+            this.namespaceName = namespaceName;
+            this.entryName = entryName;
         }
     }
 
@@ -164,49 +302,11 @@ final class PaimonSpillReclaimer {
     }
 
     private void reclaimLease(Path root, Path lease, Result result) {
-        synchronized (RECLAIM_MONITOR) {
-            reclaimLeaseExclusively(root, lease, result);
-        }
-    }
-
-    private void reclaimLeaseExclusively(Path root, Path lease, Result result) {
-        Path lockFile = lease.resolve(PaimonSpillLease.LOCK_FILE);
-        BasicFileAttributes before;
-        try {
-            before = Files.readAttributes(lockFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        } catch (NoSuchFileException noLock) {
-            // PROVISIONING 或 owner 退役中途崩溃：只允许 rmdir 空目录（Spec §4.3）。
-            PaimonSpillFiles.removeEmptyDirectory(lease);
-            return;
-        } catch (IOException | RuntimeException failure) {
-            inspectionFailed(root, lease, "lock-attributes-unreadable", failure, result);
-            return;
-        }
-        if (!before.isRegularFile() || before.fileKey() == null) {
-            skip(root, lease, "lock-file-unsupported", result);
-            return;
-        }
-        FileChannel channel;
-        try {
-            channel = opener.open(lockFile);
-        } catch (NoSuchFileException retiredMeanwhile) {
-            return;
-        } catch (IOException | RuntimeException failure) {
-            inspectionFailed(root, lease, "lock-open-failed", failure, result);
-            return;
-        }
         Outcome outcome;
-        try {
-            outcome = reclaimLocked(lease, lockFile, before, channel);
-        } finally {
-            try {
-                // JVM-wide monitor prevents another reclaimer from opening/closing this inode until here.
-                channel.close();
-            } catch (IOException ignored) {
-                // 关闭失败不改变已完成的删除，也不会影响 owner。
-            }
+        synchronized (RECLAIM_MONITOR) {
+            outcome = reclaimLeaseExclusively(lease);
         }
-        // 审计与回调都在 channel 关闭之后执行（Spec §4.5 第 6 步）。
+        // F11: 全部审计日志与目录收尾都在 JVM 级 RECLAIM_MONITOR 锁外执行，避免慢 SLF4J appender 阻塞其他 ClassLoader。
         switch (outcome.kind) {
             case RECLAIMED:
                 if (PaimonSpillFiles.removeEmptyDirectory(lease) == PaimonSpillFiles.EmptyDirectoryRemoval.KEPT) {
@@ -222,12 +322,58 @@ final class PaimonSpillReclaimer {
                 audit.record(PaimonSpillAudit.Event.RECLAIM_FAILED,
                         PaimonSpillAudit.details("root", root, "lease", lease), outcome.failure);
                 break;
+            case INSPECTION_FAILED:
+                inspectionFailed(root, lease, outcome.reason, outcome.failure, result);
+                break;
+            case NO_LOCK_KEPT:
+                audit.recordRateLimited(PaimonSpillAudit.Event.LEASE_RESIDUE, lease.toString(),
+                        PaimonSpillAudit.details("root", root, "lease", lease, "reason", "lockless-non-empty-lease"));
+                break;
+            case NO_LOCK_REMOVED:
+                break;
             case LIVE:
                 result.live++;
                 break;
             default:
-                skip(root, lease, outcome.kind.name().toLowerCase(Locale.ROOT), result);
+                skip(root, lease, outcome.reason != null ? outcome.reason
+                        : outcome.kind.name().toLowerCase(Locale.ROOT), result);
                 break;
+        }
+    }
+
+    private Outcome reclaimLeaseExclusively(Path lease) {
+        Path lockFile = lease.resolve(PaimonSpillLease.LOCK_FILE);
+        BasicFileAttributes before;
+        try {
+            before = Files.readAttributes(lockFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException noLock) {
+            // PROVISIONING 或 owner 退役中途崩溃：只允许 rmdir 空目录（Spec §4.3）。
+            return PaimonSpillFiles.removeEmptyDirectory(lease) == PaimonSpillFiles.EmptyDirectoryRemoval.KEPT
+                    ? Outcome.of(Kind.NO_LOCK_KEPT)
+                    : Outcome.of(Kind.NO_LOCK_REMOVED);
+        } catch (IOException | RuntimeException failure) {
+            return Outcome.inspectionFailed("lock-attributes-unreadable", failure);
+        }
+        if (!before.isRegularFile() || before.fileKey() == null) {
+            return Outcome.skipped("lock-file-unsupported");
+        }
+        FileChannel channel;
+        try {
+            channel = opener.open(lockFile);
+        } catch (NoSuchFileException retiredMeanwhile) {
+            return Outcome.of(Kind.NO_LOCK_REMOVED);
+        } catch (IOException | RuntimeException failure) {
+            return Outcome.inspectionFailed("lock-open-failed", failure);
+        }
+        try {
+            return reclaimLocked(lease, lockFile, before, channel);
+        } finally {
+            try {
+                // JVM-wide monitor prevents another reclaimer from opening/closing this inode until here.
+                channel.close();
+            } catch (IOException ignored) {
+                // 关闭失败不改变已完成的删除，也不会影响 owner。
+            }
         }
     }
 
@@ -309,44 +455,42 @@ final class PaimonSpillReclaimer {
         }
     }
 
-    /** 先完整列出再处理，避免在遍历目录的同时修改它。列举失败不静默：该命名空间本次启动不可见。 */
-    private List<Path> list(Path directory) {
-        List<Path> entries = new ArrayList<>();
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
-            for (Path entry : stream) {
-                entries.add(entry);
-            }
-        } catch (IOException | RuntimeException unreadable) {
-            audit.recordRateLimited(PaimonSpillAudit.Event.NAMESPACE_LIST_FAILED, directory.toString(),
-                    PaimonSpillAudit.details("directory", directory), unreadable);
-            return Collections.emptyList();
-        }
-        return entries;
+    private enum Kind {
+        RECLAIMED, FAILED, INSPECTION_FAILED, LIVE, OVERLAPPING, RETIRED, REPLACED,
+        SKIPPED, NO_LOCK_REMOVED, NO_LOCK_KEPT
     }
-
-    private enum Kind { RECLAIMED, FAILED, LIVE, OVERLAPPING, RETIRED, REPLACED }
 
     private static final class Outcome {
         final Kind kind;
         final long bytes;
+        final String reason;
         final Throwable failure;
 
-        private Outcome(Kind kind, long bytes, Throwable failure) {
+        private Outcome(Kind kind, long bytes, String reason, Throwable failure) {
             this.kind = kind;
             this.bytes = bytes;
+            this.reason = reason;
             this.failure = failure;
         }
 
         static Outcome of(Kind kind) {
-            return new Outcome(kind, 0L, null);
+            return new Outcome(kind, 0L, null, null);
+        }
+
+        static Outcome skipped(String reason) {
+            return new Outcome(Kind.SKIPPED, 0L, reason, null);
         }
 
         static Outcome reclaimed(long bytes) {
-            return new Outcome(Kind.RECLAIMED, bytes, null);
+            return new Outcome(Kind.RECLAIMED, bytes, null, null);
         }
 
         static Outcome failed(Throwable failure) {
-            return new Outcome(Kind.FAILED, 0L, failure);
+            return new Outcome(Kind.FAILED, 0L, null, failure);
+        }
+
+        static Outcome inspectionFailed(String reason, Throwable failure) {
+            return new Outcome(Kind.INSPECTION_FAILED, 0L, reason, failure);
         }
     }
 
@@ -362,6 +506,7 @@ final class PaimonSpillReclaimer {
 
     static final class Result {
         final List<Reclaimed> reclaimed = new ArrayList<>();
+        int inspected;
         int live;
         int skipped;
         int failed;

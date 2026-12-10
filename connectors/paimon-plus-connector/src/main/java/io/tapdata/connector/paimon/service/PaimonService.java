@@ -99,7 +99,12 @@ public class PaimonService implements AutoCloseable {
      * 新 Engine 开始写入前，宿主必须证明旧实例已停止提交，或提供真正的分布式 fencing。
      * Spill 目录锁只保护本地删除，不能作为远端表写入的租约。
      */
-    private static final Map<String, String> ACTIVE_PHYSICAL_TABLE_OWNERS = new ConcurrentHashMap<>();
+    /**
+     * CL 脑裂修复：委托给 JVM 级跨 ClassLoader 物理表注册表（仅存储 JDK 引导类），
+     * 防止同 JVM 新旧 JAR 共存的两个 DependencyURLClassLoader 同时持有同一物理表写入权。
+     */
+    private static final Map<String, String> ACTIVE_PHYSICAL_TABLE_OWNERS =
+            PaimonJvmPhysicalTableRegistry.activeOwners();
     /** 启用 hashKey 时，原始主键数量超过该阈值才改用合成 _hash_key，避免主键列过多。 */
     private static final int HASH_KEY_PRIMARY_KEY_THRESHOLD = 5;
     /** 合成 _hash_key 列的宽度（MD5 摘要的十六进制长度）。 */
@@ -114,10 +119,6 @@ public class PaimonService implements AutoCloseable {
     private static final int BATCH_READ_EVENT_POLL_TIMEOUT_MILLIS = 100;
     /** stream read 无新数据时的回退等待。 */
     private static final int STREAM_READ_IDLE_WAIT_MILLIS = 1000;
-    /** stream read 完成监控循环的检查间隔。 */
-    private static final int STREAM_READ_MONITOR_INTERVAL_MILLIS = 1000;
-    /** stream read 执行器关闭时的终止等待超时。 */
-    private static final int STREAM_READ_EXECUTOR_TERMINATION_TIMEOUT_SECONDS = 30;
     /** 查询未显式指定批大小时的默认值。 */
     private static final int DEFAULT_QUERY_BATCH_SIZE = 1000;
     /** Key 为表名，Value 表示该表写入时是否需要计算 {@link #HASH_KEY} 合成主键。 */
@@ -127,7 +128,7 @@ public class PaimonService implements AutoCloseable {
     /** 当前连接解析后的 Paimon 配置，提供仓库、Catalog、写入和提交相关参数。 */
     private final PaimonConfig config;
     /** Paimon Catalog 实例，负责数据库、表元数据和 FileStoreTable 的访问。 */
-    private Catalog catalog;
+    private volatile Catalog catalog;
     private boolean catalogClosed;
 
     /**
@@ -142,6 +143,8 @@ public class PaimonService implements AutoCloseable {
      * {@code apache/paimon@5c59e6cb01ed0b29563371f56e14fcade4597a2e}.
      */
     private final Map<String, PaimonTableWriteContext> tableWriteContexts = new ConcurrentHashMap<>();
+    /** Required #1 (Round 2): Contexts detached by in-progress DDL stay visible to STOP cancellation broadcast. */
+    private final Set<PaimonTableWriteContext> closingContexts = ConcurrentHashMap.newKeySet();
     /** 资源清理证明尚未成立的物理表；不启动后台回收者或定时放行。 */
     private final Set<String> unsafeResourceOwners = ConcurrentHashMap.newKeySet();
     /** Key 为逻辑表标识，Value 为其物理表路径摘要，用于释放 JVM 内的物理表 owner。 */
@@ -173,15 +176,18 @@ public class PaimonService implements AutoCloseable {
     private final Object closeCoordinationLock = new Object();
     /** 第一次 close 创建后永久复用，保证并发、重复关闭只执行一次清理。 */
     private volatile PaimonStopController closeOperation;
+    private final Object serviceStopCancelToken = new Object();
+    private final java.util.concurrent.atomic.AtomicBoolean stopCompactionBroadcasted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private final PaimonStopController stopController;
     private final PaimonStopResources stopResources = new PaimonStopResources();
-    private PaimonStopResources.Scope catalogScope;
+    private volatile PaimonStopResources.Scope catalogScope;
     private final Object callbackExecutionLock = new Object();
     private final Object bindLock = new Object();
     private final AtomicReference<InterruptedException> cleanupInterruption =
             new AtomicReference<>();
     /** Connector 注入的 offset 回调；只允许在 NEW 状态绑定，运行后不可替换。 */
-    private Consumer<Object> flushOffsetCallback;
+    private volatile Consumer<Object> flushOffsetCallback;
     /** 最近一次执行写入的任务上下文，供兼容的异步线程取得任务日志；跨线程读取需要 volatile。 */
     private volatile TapConnectorContext activeConnectorContext;
     /**
@@ -268,10 +274,18 @@ public class PaimonService implements AutoCloseable {
      * @throws Exception if initialization fails
      */
     public void init() throws Exception {
+        // H5: Calling init() on an already-RUNNING/STOPPING/CLOSED service must reject cleanly
+        // without poisoning stickyWriteFailure or closing the live service.
+        PaimonServiceLifecycle.State currentState = lifecycle.state();
+        if (currentState != PaimonServiceLifecycle.State.NEW) {
+            throw new IllegalStateException(
+                    "Paimon service cannot initialize while lifecycle is " + currentState);
+        }
         try { initializeCatalog(); }
         catch (Throwable failure) {
             recordStickyFailure(failure);
-            if (catalogScope != null && !catalogScope.hasResources()) { catalogScope.completed(); catalogScope = null; }
+            PaimonStopResources.Scope scope = catalogScope;
+            if (scope != null && !scope.hasResources()) { scope.completed(); catalogScope = null; }
             cleanupAfterInitializationFailure(failure);
             rethrow(failure);
         }
@@ -334,15 +348,24 @@ public class PaimonService implements AutoCloseable {
         }
     }
 
-    /** Splits one configured tmp-dir list (comma / path-separator) into canonical scan roots. */
+    /**
+     * Splits one configured tmp-dir list (comma / path-separator) into canonical scan roots.
+     * Follows symlinked configured roots via {@code toRealPath()} to stay consistent with
+     * {@code PaimonSpillLease#normalizeRoots} (e.g., macOS {@code /tmp -> /private/tmp} or
+     * symlinked scratch mounts), while protocol subdirectories ({@code tapdata-paimon-v2},
+     * {@code <jvmId>}, lease dirs) remain strictly guarded by {@code NOFOLLOW_LINKS}.
+     */
     private void collectTmpDirRoots(String configuredTmpDirs, Set<String> roots) {
         for (String root : PaimonSpillDirCleaner.splitTmpDirRoots(
                 PaimonSpillDirCleaner.resolveTmpDirs(configuredTmpDirs))) {
-            java.io.File directory = new java.io.File(root);
-            // canonicalize 不能把 cleaner 拒绝的符号链接根转换成可清理的真实目录。
-            if (java.nio.file.Files.isSymbolicLink(directory.toPath())) { continue; }
-            try { roots.add(directory.getCanonicalPath()); }
-            catch (java.io.IOException failure) {
+            java.nio.file.Path path = java.nio.file.Paths.get(root);
+            try {
+                if (java.nio.file.Files.exists(path)) {
+                    roots.add(path.toRealPath().toString());
+                } else {
+                    roots.add(path.toAbsolutePath().normalize().toString());
+                }
+            } catch (java.io.IOException failure) {
                 log.warn("Cannot canonicalize Paimon spill root {}: {}", root, failure.getMessage());
             }
         }
@@ -615,8 +638,9 @@ public class PaimonService implements AutoCloseable {
             return tables;
         }
 
-        // Get all tables in database
-        List<String> allTables = stopController.call("catalog listTables", () -> catalog.listTables(database));
+        // Get all tables in database (M9: copy to mutable list before filtering)
+        List<String> rawTables = stopController.call("catalog listTables", () -> catalog.listTables(database));
+        List<String> allTables = rawTables == null ? new ArrayList<>() : new ArrayList<>(rawTables);
 
         // Filter tables if specific names provided
         if (tableNames != null && !tableNames.isEmpty()) {
@@ -805,7 +829,8 @@ public class PaimonService implements AutoCloseable {
             schemaBuilder.option("write-buffer-size", config.getWriteBufferSize() + "mb");
         }
 
-        if (Boolean.TRUE.equals(config.getDiskOverflowWrite())) {
+        if (Boolean.TRUE.equals(config.getDiskOverflowWrite())
+                && config.getDiskMaxSize() != null && config.getDiskMaxSize() > 0) {
             schemaBuilder.option("write-buffer-spill.max-disk-size", config.getDiskMaxSize() + "gb");
         }
 
@@ -823,8 +848,10 @@ public class PaimonService implements AutoCloseable {
                 // Enable full compaction for better query performance
                 final Integer compactionIntervalMinutes =
                         config.getCompactionIntervalMinutes(tableName);
-                schemaBuilder.option(
-                        "compaction.optimization-interval", compactionIntervalMinutes + "min");
+                if (compactionIntervalMinutes != null && compactionIntervalMinutes > 0) {
+                    schemaBuilder.option(
+                            "compaction.optimization-interval", compactionIntervalMinutes + "min");
+                }
 
                 // Compact small files more aggressively
                 schemaBuilder.option("num-sorted-run.compaction-trigger", "30");
@@ -857,7 +884,7 @@ public class PaimonService implements AutoCloseable {
                 if (StringUtils.isEmpty(v.get("propKey"))
                     || StringUtils.isEmpty(v.get("propValue"))
                 ) {
-                    log.warn("tapdata paimon config error", "key or value exists null in tableProperties");
+                    log.warn("tapdata paimon config error: {}", "key or value exists null in tableProperties");
                 } else {
                     schemaBuilder.option(v.get("propKey"), v.get("propValue"));
                 }
@@ -1018,20 +1045,34 @@ public class PaimonService implements AutoCloseable {
                         Table ddlTable;
                         try { ddlTable = stopController.call("catalog getTable", () -> catalog.getTable(Identifier.create(config.getDatabase(), tableName))); }
                         catch (Catalog.TableNotExistException absent) { return; }
+                        if (!(ddlTable instanceof FileStoreTable)) {
+                            throw new IllegalArgumentException(
+                                    "Only FileStoreTable supports DDL for " + tableKey);
+                        }
                         // drop 不创建 committer；truncate 在 action 内校验原生选项后再创建。
                         registerPhysicalTableOwner(tableKey, (FileStoreTable) ddlTable);
                         releasePhysicalOwner = true;
                     } else {
+                        // Required #1 (Round 2): Track detached DDL context until close finishes so
+                        // a concurrent STOP broadcast can cancel its in-flight compaction immediately.
+                        closingContexts.add(detachedContext);
+                        if (stopCompactionBroadcasted.get() || stopController.isStarted()) {
+                            detachedContext.requestStopCompactionCancellation(serviceStopCancelToken);
+                        }
                         try {
                             detachedContext.close();
                         } finally {
+                            closingContexts.remove(detachedContext);
                             releasePhysicalOwner = detachedContext.cleanupComplete();
                             if (!releasePhysicalOwner) {
                                 unsafeResourceOwners.add(tableKey);
                                 tableWriteContexts.put(tableKey, detachedContext);
                             }
                         }
-
+                        if (!releasePhysicalOwner) {
+                            throw new IllegalStateException(
+                                    "Paimon writer cleanup incomplete before DDL for " + tableKey);
+                        }
                     }
                     stopController.run("DDL action", action::run);
                 } catch (Exception | Error failure) {
@@ -1039,14 +1080,31 @@ public class PaimonService implements AutoCloseable {
                     recordStickyFailure(failure);
                 } finally {
                     invalidateTableDerivedCaches(tableName);
-                    if (releasePhysicalOwner && !unsafeResourceOwners.contains(tableKey)
-                            && !stopController.isRetained() && !stopController.expired()) {
-                        unregisterPhysicalTableOwner(tableKey);
+                    try {
+                        if (releasePhysicalOwner && !unsafeResourceOwners.contains(tableKey)
+                                && !stopController.isRetained() && !stopController.expired()) {
+                            unregisterPhysicalTableOwner(tableKey);
+                        }
+                    } catch (Exception | Error cleanupFailure) {
+                        ddlFailure = appendFailure(ddlFailure, cleanupFailure);
                     }
-                    if (drainSucceeded && !stopController.isRetained() && !stopController.expired()) {
-                        microBatchCoordinator.clearWriterDerivedStateAfterDdl(tableKey);
+                    try {
+                        if (drainSucceeded && !stopController.isRetained() && !stopController.expired()) {
+                            microBatchCoordinator.clearWriterDerivedStateAfterDdl(tableKey);
+                        }
+                    } catch (Exception | Error cleanupFailure) {
+                        ddlFailure = appendFailure(ddlFailure, cleanupFailure);
                     }
-                    dynamicSourceIngressGuards.remove(tableKey);
+                    // H2: Only remove DynamicIngressGuard when no writer is currently active on it.
+                    DynamicIngressGuard existingGuard = dynamicSourceIngressGuards.get(tableKey);
+                    if (existingGuard != null) {
+                        synchronized (existingGuard) {
+                            if (!existingGuard.active) {
+                                dynamicSourceIngressGuards.remove(tableKey, existingGuard);
+                            }
+                        }
+                    }
+                    // H4: Always release drainingTables even if stopController expired mid-finally.
                     drainingTables.remove(tableKey);
                 }
             }
@@ -1186,6 +1244,7 @@ public class PaimonService implements AutoCloseable {
             DynamicIngressGuard ingressGuard = dynamicSourceIngressGuard(tableKey, tableName);
             beginSourceIngress(ingressGuard, "afterInitialSync", tableKey);
             boolean successful = false;
+            List<PaimonMicroBatchCoordinator.CallbackReservation> readyCallbacks = new ArrayList<>();
             try {
                 bindTaskState(connectorContext);
                 Identifier identifier = Identifier.create(database, tableName);
@@ -1195,13 +1254,15 @@ public class PaimonService implements AutoCloseable {
                     PaimonTableWriteContext writeContext =
                             getOrCreateTableWriteContext(tableKey, tableName, identifier, connectorContext);
                     if (writeContext.hasPendingCommit()) {
-                        confirmPendingCommitLocked(writeContext, tableKey, "initial-pending");
+                        readyCallbacks.addAll(confirmPendingCommitLocked(writeContext, tableKey, "initial-pending"));
                     } else {
                         // afterInitialSync is a per-table completion boundary. Preserve the
                         // existing forced commit even when this table received no rows.
-                        commitTableLocked(writeContext, tableKey, "initial");
+                        readyCallbacks.addAll(commitTableLocked(writeContext, tableKey, "initial"));
                     }
                 }
+                // H3: Execute any heartbeat callbacks reserved by the initial-sync commit so source lanes never stall.
+                executeCallbacks(readyCallbacks, false);
                 successful = true;
             } catch (Exception | Error failure) {
                 recordStickyFailure(failure);
@@ -1237,16 +1298,23 @@ public class PaimonService implements AutoCloseable {
         WriteListResult<TapRecordEvent> result = new WriteListResult<>();
         Identifier identifier = Identifier.create(database, tableName);
         List<PaimonMicroBatchCoordinator.CallbackReservation> readyCallbacks = new ArrayList<>();
-        boolean writerIngressStarted = false;
-        try {
-            Object lock = commitLocks.computeIfAbsent(tableKey, k -> new Object());
-            synchronized (lock) {
+        Throwable lockedFailure = null;
+        Object lock = commitLocks.computeIfAbsent(tableKey, k -> new Object());
+        synchronized (lock) {
+            boolean writerIngressStarted = false;
+            PaimonTableWriteContext activeWriteContext = null;
+            try {
+                // Re-check sticky fence after acquiring the per-table lock so a concurrent failure
+                // cannot be bypassed while waiting for the lock.
+                throwIfStickyWriteFailure();
                 PaimonTableWriteContext writeContext = tableWriteContexts.get(tableKey);
                 if (writeContext != null && writeContext.hasPendingCommit()) {
                     readyCallbacks.addAll(confirmPendingCommitLocked(
                             writeContext, tableKey, "pending-retry"));
                 }
                 cacheSourceDerivedState(tableName, table);
+                // Critical #3: Load Table under commitLock (table-generation boundary) so a
+                // concurrent drop/recreate can never hand a dropped Table generation to writer creation.
                 DmlBatchPreflight preflight =
                         resolveAndValidateDmlBatch(tableKey, identifier, table, recordEvents);
                 if (writeContext == null) {
@@ -1258,45 +1326,79 @@ public class PaimonService implements AutoCloseable {
                             preflight.fileStoreTable,
                             preflight.writeSemanticContract);
                 }
+                activeWriteContext = writeContext;
                 writerIngressStarted = true;
+                PaimonWriteSemanticContract contract = writeContext.writeSemanticContract();
+                boolean useHashKey = Boolean.TRUE.equals(computeHashKey.get(tableName));
+                Collection<String> hashKeyCols = useHashKey ? primaryKeyMap.get(tableName) : null;
+                Boolean enablePkUpdate = config.getEnablePrimaryKeyUpdate(tableName);
+                int writtenEvents = 0;
                 for (TapRecordEvent event : recordEvents) {
                     if (event instanceof TapInsertRecordEvent) {
-                        handleStreamInsert((TapInsertRecordEvent) event, writeContext, table, currentLog);
+                        handleStreamInsert((TapInsertRecordEvent) event, writeContext, contract,
+                                useHashKey, hashKeyCols, table, currentLog);
                         result.incrementInserted(1);
+                        writtenEvents++;
                     } else if (event instanceof TapUpdateRecordEvent) {
-                        handleStreamUpdate((TapUpdateRecordEvent) event, writeContext, table, currentLog);
+                        handleStreamUpdate((TapUpdateRecordEvent) event, writeContext, contract,
+                                useHashKey, hashKeyCols, enablePkUpdate, table, currentLog);
                         result.incrementModified(1);
+                        writtenEvents++;
                     } else if (event instanceof TapDeleteRecordEvent) {
-                        handleStreamDelete((TapDeleteRecordEvent) event, writeContext, table, currentLog);
+                        handleStreamDelete((TapDeleteRecordEvent) event, writeContext, contract,
+                                useHashKey, hashKeyCols, table, currentLog);
                         result.incrementRemove(1);
+                        writtenEvents++;
                     }
                 }
 
-                if (metadata.cdc) {
-                    PaimonMicroBatchCoordinator.BatchDecision decision =
-                            microBatchCoordinator.acceptCdc(
+                if (writtenEvents > 0) {
+                    if (metadata.cdc) {
+                        PaimonMicroBatchCoordinator.BatchDecision decision =
+                                microBatchCoordinator.acceptCdc(
+                                        tableKey,
+                                        writtenEvents,
+                                        metadata.sourceLanes,
+                                        clock.getAsLong());
+                        if (decision.shouldCommit()) {
+                            readyCallbacks.addAll(commitTableLocked(
+                                    writeContext,
                                     tableKey,
-                                    recordEvents.size(),
-                                    metadata.sourceLanes,
-                                    clock.getAsLong());
-                    if (decision.shouldCommit()) {
-                        readyCallbacks.addAll(commitTableLocked(
-                                writeContext,
-                                tableKey,
-                                decision.shouldCommitBySize() ? "size" : "time"));
+                                    decision.shouldCommitBySize() ? "size" : "time"));
+                        }
+                    } else {
+                        microBatchCoordinator.acceptInitial(tableKey, writtenEvents);
                     }
-                } else {
-                    microBatchCoordinator.acceptInitial(tableKey, recordEvents.size());
+                }
+            } catch (Exception | Error failure) {
+                // Critical #4: Poison activeWriteContext and publish stickyWriteFailure INSIDE
+                // synchronized(lock) BEFORE releasing the table lock so a waiting scheduler task
+                // can never acquire the lock in between and commit a half-written batch!
+                if (writerIngressStarted && activeWriteContext != null) {
+                    activeWriteContext.markFailed();
+                }
+                if (failure instanceof PaimonDynamicBucketPollutedException
+                        || failure instanceof PaimonFatalWriteException
+                        || failure instanceof Error
+                        || writerIngressStarted) {
+                    recordStickyFailure(failure);
+                }
+                lockedFailure = failure;
+            }
+        }
+        if (lockedFailure != null) {
+            if (!readyCallbacks.isEmpty() && stickyWriteFailure.get() == null) {
+                // H3: Pending commit succeeded before DML preflight rejected the new batch; execute outside lock.
+                try {
+                    executeCallbacks(readyCallbacks, false);
+                } catch (Throwable callbackFailure) {
+                    PaimonFailures.append(lockedFailure, callbackFailure);
                 }
             }
-        } catch (Exception | Error failure) {
-            if (failure instanceof PaimonDynamicBucketPollutedException
-                    || failure instanceof PaimonFatalWriteException
-                    || failure instanceof Error
-                    || writerIngressStarted) {
-                recordStickyFailure(failure);
+            if (lockedFailure instanceof Error) {
+                throw (Error) lockedFailure;
             }
-            throw failure;
+            throw (Exception) lockedFailure;
         }
 
         executeCallbacks(readyCallbacks, false);
@@ -1486,8 +1588,8 @@ public class PaimonService implements AutoCloseable {
             microBatchCoordinator.markPendingCommit(target);
             int retry = 1;
             while (retry <= COMMIT_RETRY_LIMIT) {
-                stopController.checkAction("commit retry");
                 try {
+                    stopController.checkAction("commit retry");
                     while (true) {
                         try {
                             stopController.run("commit retry wait", retryWaiter::awaitRetry);
@@ -1514,7 +1616,16 @@ public class PaimonService implements AutoCloseable {
                     }
                     writeContext.retryPendingCommit();
                     return publishSuccessfulCommit(target, trigger + "-retry-" + retry, startedAt);
+                } catch (PaimonStopController.FrozenException frozen) {
+                    PaimonFailures.append(frozen, firstFailure);
+                    recordStickyFailure(frozen);
+                    throw frozen;
                 } catch (InterruptedException interrupted) {
+                    if (!uninterruptibleCleanup) {
+                        Thread.currentThread().interrupt();
+                    }
+                    PaimonFailures.append(interrupted, firstFailure);
+                    recordStickyFailure(interrupted);
                     throw interrupted;
                 } catch (Error retryFailure) {
                     PaimonFailures.append(retryFailure, firstFailure);
@@ -1598,21 +1709,16 @@ public class PaimonService implements AutoCloseable {
                         Collections.emptyList();
                 Object lock = commitLocks.computeIfAbsent(tableKey, key -> new Object());
                 synchronized (lock) {
+                    throwIfStickyWriteFailure();
                     if (microBatchCoordinator.isDue(tableKey, clock.getAsLong())) {
                         ready = flushTableLocked(tableKey, "scheduler", false);
                     }
                 }
                 executeCallbacks(ready, false);
             }
-        } catch (IllegalStateException rejection) {
-            PaimonServiceLifecycle.State state = lifecycle.state();
-            if (state == PaimonServiceLifecycle.State.STOPPING
-                    || state == PaimonServiceLifecycle.State.CLOSED) {
-                // close won the lifecycle race after this scheduler task was dispatched.
-                // Stop drain owns any remaining buffer, so this is normal cancellation.
-                return;
-            }
-            throw rejection;
+        } catch (ServiceStoppingException stopping) {
+            // C2: Only ignore normal shutdown ingress rejection; never swallow real IllegalStateException.
+            return;
         }
     }
 
@@ -1748,26 +1854,55 @@ public class PaimonService implements AutoCloseable {
                     tableKey, PaimonWriteOptions.spillValue(config), config.getDiskTmpDir());
             // Contract resolution must precede commit-state binding and the HASH_DYNAMIC
             // RocksDB pollution preflight, not merely raw writer construction.
+            // PaimonWriteOptions.runtimeWriteTable only toggles write-buffer-spillable and never
+            // alters schema, bucketMode, mergeEngine, changelogProducer, or rowKindField; compare
+            // against `target` rather than the copied `fileStoreTable` to avoid redundant resolution.
             PaimonWriteSemanticContract writeSemanticContract =
-                    preResolvedContract == null || fileStoreTable != preResolvedTable
+                    preResolvedContract == null || target != preResolvedTable
                             ? PaimonWriteSemanticContractResolver.resolve(
                                     tableKey, fileStoreTable, log)
                             : preResolvedContract;
-            registerPhysicalTableOwner(tableKey, fileStoreTable);
+            registerPhysicalTableOwner(tableKey, target);
             PaimonStopResources.Scope construction = stopResources.scope("writer " + tableKey, stopController);
             try {
+                // Critical #2 (Round 2) + Critical #1 (Round 3): Bypass/invalidate Paimon 1.3.2's
+                // default CachingCatalog AFTER acquiring JVM-wide physical ownership so another
+                // Service dropping/recreating the table at the same location cannot hide behind
+                // Service A's stale table cache.
+                if (catalog != null) {
+                    Table liveAfterOwner = stopController.call("revalidate table generation",
+                            () -> getUncachedTable(identifier));
+                    if (!(liveAfterOwner instanceof FileStoreTable)) {
+                        throw new IllegalArgumentException(
+                                "Only FileStoreTable supports connector writes for " + tableKey);
+                    }
+                    FileStoreTable liveTarget = requireWriteTable(identifier, liveAfterOwner);
+                    if (!samePhysicalTableGeneration(target, liveTarget)) {
+                        throw new IllegalStateException(
+                                "Paimon table generation changed while acquiring physical table owner for " + tableKey);
+                    }
+                }
                 PaimonCommitStateStore.Binding binding = PaimonCommitStateStore.bind(
                         boundTaskStateMap,
                         config.getFullWarehousePath(),
                         fileStoreTable, stopController);
                 if (fileStoreTable.bucketMode() == BucketMode.HASH_DYNAMIC) {
-                    PaimonDynamicBucketPreflight.ensureHashDynamicValidated(
-                            boundTaskStateMap,
-                            config.getFullWarehousePath(),
-                            tableKey,
-                            fileStoreTable,
-                            config.getDiskTmpDir(),
-                            stopResources.scope("preflight " + tableKey, stopController));
+                    PaimonStopResources.Scope preflightScope =
+                            stopResources.scope("preflight " + tableKey, stopController);
+                    try {
+                        PaimonDynamicBucketPreflight.ensureHashDynamicValidated(
+                                boundTaskStateMap,
+                                config.getFullWarehousePath(),
+                                tableKey,
+                                fileStoreTable,
+                                config.getDiskTmpDir(),
+                                preflightScope);
+                    } catch (Exception | Error preflightFailure) {
+                        if (!preflightScope.hasResources() && !stopController.isRetained()) {
+                            preflightScope.completed();
+                        }
+                        throw preflightFailure;
+                    }
                 }
                 if (fileStoreTable.bucketMode() == BucketMode.KEY_DYNAMIC
                         && fileStoreTable.options().containsKey("cross-partition-upsert.index-ttl")) {
@@ -1791,6 +1926,9 @@ public class PaimonService implements AutoCloseable {
                     tableWriteContexts.put(tableKey, writeContext);
                     return null;
                 });
+                if (stopCompactionBroadcasted.get()) {
+                    writeContext.requestStopCompactionCancellation(serviceStopCancelToken);
+                }
                 return writeContext;
             } catch (Exception | Error e) {
                 // Task-log outlet as well as the engine audit; preserve lifecycle decisions even
@@ -1806,8 +1944,15 @@ public class PaimonService implements AutoCloseable {
                     recordStickyFailure(e);
                 } else {
                     construction.completed();
-                    stopController.checkAction("release construction physical owner");
-                    unregisterPhysicalTableOwner(tableKey);
+                    try {
+                        stopController.checkAction("release construction physical owner");
+                        unregisterPhysicalTableOwner(tableKey);
+                    } catch (Exception | Error releaseFailure) {
+                        unsafeResourceOwners.add(tableKey);
+                        retainClose(stopController, releaseFailure);
+                        recordStickyFailure(releaseFailure);
+                        PaimonFailures.append(e, releaseFailure);
+                    }
                 }
                 throw e;
             }
@@ -1884,34 +2029,86 @@ public class PaimonService implements AutoCloseable {
         return (FileStoreTable) table;
     }
 
-    private void registerPhysicalTableOwner(String tableKey, FileStoreTable table) {
+    private Table getUncachedTable(Identifier identifier) throws Catalog.TableNotExistException {
+        Catalog current = catalog;
+        while (current instanceof org.apache.paimon.catalog.DelegateCatalog) {
+            if (current instanceof org.apache.paimon.catalog.CachingCatalog) {
+                ((org.apache.paimon.catalog.CachingCatalog) current).invalidateTable(identifier);
+            }
+            current = ((org.apache.paimon.catalog.DelegateCatalog) current).wrapped();
+        }
+        return current.getTable(identifier);
+    }
+
+    private static boolean samePhysicalTableGeneration(FileStoreTable expected, FileStoreTable live) {
+        if (expected == live) {
+            return true;
+        }
+        if (!Objects.equals(expected.uuid(), live.uuid())
+                || !Objects.equals(expected.location(), live.location())) {
+            return false;
+        }
+        org.apache.paimon.schema.TableSchema expectedSchema = expected.schema();
+        org.apache.paimon.schema.TableSchema liveSchema = live.schema();
+        if (expectedSchema == liveSchema) {
+            return true;
+        }
+        return expectedSchema != null
+                && liveSchema != null
+                && expectedSchema.id() == liveSchema.id()
+                && Objects.equals(expectedSchema, liveSchema);
+    }
+
+    private void registerPhysicalTableOwner(String tableKey, FileStoreTable table) throws Exception {
         if (unsafeResourceOwners.contains(tableKey)) {
             throw new IllegalStateException("Paimon resources are not completely closed for " + tableKey);
         }
-        // Paimon 1.3.2 的 HASH_DYNAMIC 不支持并发 writer，KEY_DYNAMIC 在本地维护全主键索引。
-        // 此处仅做同 JVM 互斥；A -> B 或重新调度回 A 都必须满足旧实例不再提交的宿主交接条件。
-        // commitUser/identifier 是重试身份，不是能拒绝旧 Engine 提交的 fencing token。
-        // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-common/src/main/java/org/apache/paimon/table/BucketMode.java#L40
+        // Critical #1 (Round 2): Execute JMX MBeanServer registration OUTSIDE stopController.publish()
+        // (outside stopController.gate!) via stopController.call() so a slow synchronous JMX listener
+        // can NEVER block STOP from starting, checking its deadline, or publishing timeout retention.
         String physicalHash = PaimonCommitStateStore.physicalTableHash(
                 table.location().toUri().toString());
         String owner = serviceWriterOwner + ':' + tableKey;
-        stopController.publish("register physical owner", () -> {
-            String existing = ACTIVE_PHYSICAL_TABLE_OWNERS.putIfAbsent(physicalHash, owner);
-            if (existing != null && !existing.equals(owner)) {
-                throw new IllegalStateException("Another Paimon writer context already owns the target physical table");
+        String existing = stopController.call("register physical owner",
+                () -> ACTIVE_PHYSICAL_TABLE_OWNERS.putIfAbsent(physicalHash, owner));
+        if (existing != null && !existing.equals(owner)) {
+            throw new IllegalStateException("Another Paimon writer context already owns the target physical table");
+        }
+        try {
+            stopController.publish("publish physical owner", () -> {
+                physicalTableByLogicalTable.put(tableKey, physicalHash);
+                return null;
+            });
+        } catch (RuntimeException | Error publishRejected) {
+            if (existing == null) {
+                try {
+                    ACTIVE_PHYSICAL_TABLE_OWNERS.remove(physicalHash, owner);
+                } catch (RuntimeException | Error rollbackFailure) {
+                    PaimonFailures.append(publishRejected, rollbackFailure);
+                }
             }
-            physicalTableByLogicalTable.put(tableKey, physicalHash);
-            return null;
-        });
+            throw publishRejected;
+        }
     }
 
-    private void unregisterPhysicalTableOwner(String tableKey) {
-        if (!physicalTableByLogicalTable.containsKey(tableKey) && !unsafeResourceOwners.contains(tableKey)) { return; }
-        stopController.publish("release physical owner", () -> {
+    private void unregisterPhysicalTableOwner(String tableKey) throws Exception {
+        if (!physicalTableByLogicalTable.containsKey(tableKey) && !unsafeResourceOwners.contains(tableKey)) {
+            return;
+        }
+        String physicalHash = physicalTableByLogicalTable.get(tableKey);
+        String owner = serviceWriterOwner + ':' + tableKey;
+        // Critical #1 (Round 2): Execute JMX MBeanServer unregistration OUTSIDE stopController.gate
+        // and retain local bookkeeping until removal is confirmed.
+        if (physicalHash != null) {
+            stopController.run("release physical owner",
+                    () -> ACTIVE_PHYSICAL_TABLE_OWNERS.remove(physicalHash, owner));
+        }
+        stopController.publish("publish release physical owner", () -> {
             unsafeResourceOwners.remove(tableKey);
-            String physicalHash = physicalTableByLogicalTable.remove(tableKey);
             if (physicalHash != null) {
-                ACTIVE_PHYSICAL_TABLE_OWNERS.remove(physicalHash, serviceWriterOwner + ':' + tableKey);
+                physicalTableByLogicalTable.remove(tableKey, physicalHash);
+            } else {
+                physicalTableByLogicalTable.remove(tableKey);
             }
             return null;
         });
@@ -1926,10 +2123,19 @@ public class PaimonService implements AutoCloseable {
      * @param table  table definition
      * @throws Exception if insert fails
      */
+    /** Reflection-accessible overload retained for write-error diagnostic unit tests. */
     private void handleStreamInsert(TapInsertRecordEvent event, PaimonTableWriteContext writeContext, TapTable table, Log currentLog) throws Exception {
-        Map<String, Object> after = event.getAfter();
         PaimonWriteSemanticContract contract = writeContext.writeSemanticContract();
-        GenericRow row = convertToGenericRow(after, table, contract.rowType());
+        boolean useHashKey = Boolean.TRUE.equals(computeHashKey.get(table.getName()));
+        handleStreamInsert(event, writeContext, contract, useHashKey,
+                useHashKey ? primaryKeyMap.get(table.getName()) : null, table, currentLog);
+    }
+
+    private void handleStreamInsert(TapInsertRecordEvent event, PaimonTableWriteContext writeContext,
+                                    PaimonWriteSemanticContract contract, boolean useHashKey,
+                                    Collection<String> hashKeyCols, TapTable table, Log currentLog) throws Exception {
+        Map<String, Object> after = event.getAfter();
+        GenericRow row = convertToGenericRow(after, contract, useHashKey, hashKeyCols);
         PaimonRowKindField.apply(contract, row, RowKind.INSERT);
         writeContext.validateRoutingRow(row, "INSERT");
         writeRow(writeContext, event, row, table, after, currentLog);
@@ -1938,26 +2144,31 @@ public class PaimonService implements AutoCloseable {
     /**
      * Handle update event with stream writer
      * Uses RowKind.UPDATE_BEFORE (U-) and RowKind.UPDATE_AFTER (U+) to implement update
-     *
-     * @param event  update event
-     * @param writeContext connector table write context
-     * @param table  table definition
-     * @throws Exception if update fails
      */
+    /** Reflection-accessible overload retained for write-error diagnostic unit tests. */
     private void handleStreamUpdate(TapUpdateRecordEvent event, PaimonTableWriteContext writeContext, TapTable table, Log currentLog) throws Exception {
+        PaimonWriteSemanticContract contract = writeContext.writeSemanticContract();
+        boolean useHashKey = Boolean.TRUE.equals(computeHashKey.get(table.getName()));
+        handleStreamUpdate(event, writeContext, contract, useHashKey,
+                useHashKey ? primaryKeyMap.get(table.getName()) : null,
+                config.getEnablePrimaryKeyUpdate(table.getName()), table, currentLog);
+    }
+
+    private void handleStreamUpdate(TapUpdateRecordEvent event, PaimonTableWriteContext writeContext,
+                                    PaimonWriteSemanticContract contract, boolean useHashKey,
+                                    Collection<String> hashKeyCols, Boolean enablePkUpdate,
+                                    TapTable table, Log currentLog) throws Exception {
         Map<String, Object> before = event.getBefore();
         Map<String, Object> after = event.getAfter();
-        PaimonWriteSemanticContract contract = writeContext.writeSemanticContract();
 
         // Convert before and after data to GenericRow first to avoid duplicate conversion
         GenericRow beforeRow = null;
         if (before != null && !before.isEmpty()) {
-            beforeRow = convertToGenericRow(before, table, contract.rowType());
+            beforeRow = convertToGenericRow(before, contract, useHashKey, hashKeyCols);
         }
-        GenericRow afterRow = convertToGenericRow(after, table, contract.rowType());
+        GenericRow afterRow = convertToGenericRow(after, contract, useHashKey, hashKeyCols);
 
         // Check if primary key update detection is enabled
-        Boolean enablePkUpdate = config.getEnablePrimaryKeyUpdate(table.getName());
         if (enablePkUpdate != null && enablePkUpdate) {
             // Validate that before data is available when primary key update detection is enabled
             if (beforeRow == null) {
@@ -2039,10 +2250,19 @@ public class PaimonService implements AutoCloseable {
      * @param table  table definition
      * @throws Exception if delete fails
      */
+    /** Reflection-accessible overload retained for write-error diagnostic unit tests. */
     private void handleStreamDelete(TapDeleteRecordEvent event, PaimonTableWriteContext writeContext, TapTable table, Log currentLog) throws Exception {
-        Map<String, Object> before = event.getBefore();
         PaimonWriteSemanticContract contract = writeContext.writeSemanticContract();
-        GenericRow row = convertToGenericRow(before, table, contract.rowType());
+        boolean useHashKey = Boolean.TRUE.equals(computeHashKey.get(table.getName()));
+        handleStreamDelete(event, writeContext, contract, useHashKey,
+                useHashKey ? primaryKeyMap.get(table.getName()) : null, table, currentLog);
+    }
+
+    private void handleStreamDelete(TapDeleteRecordEvent event, PaimonTableWriteContext writeContext,
+                                    PaimonWriteSemanticContract contract, boolean useHashKey,
+                                    Collection<String> hashKeyCols, TapTable table, Log currentLog) throws Exception {
+        Map<String, Object> before = event.getBefore();
+        GenericRow row = convertToGenericRow(before, contract, useHashKey, hashKeyCols);
         PaimonRowKindField.apply(contract, row, RowKind.DELETE);
         writeContext.validateRoutingRow(row, "DELETE");
         writeRow(writeContext, event, row, table, before, currentLog);
@@ -2195,32 +2415,40 @@ public class PaimonService implements AutoCloseable {
     }
 
     /**
-     * Convert map to GenericRow
-     *
-     * @param data       data map
-     * @param table      table definition
-     * @param rowType layout used by the active writer
-     * @return GenericRow
+     * Hot-path row conversion using pre-compiled field arrays on {@link PaimonWriteSemanticContract}
+     * (zero per-row {@code rowType.getFields()} allocation, zero per-row ConcurrentHashMap lookups,
+     * zero per-field {@code _hash_key} string comparisons).
      */
+    private GenericRow convertToGenericRow(
+            Map<String, Object> data,
+            PaimonWriteSemanticContract contract,
+            boolean useHashKey,
+            Collection<String> hashKeyCols) {
+        int fieldCount = contract.fieldCount();
+        GenericRow genericRow = new GenericRow(fieldCount);
+        int hashKeyIndex = useHashKey ? contract.syntheticHashKeyIndex() : -1;
+        for (int i = 0; i < fieldCount; i++) {
+            String fieldName = contract.fieldName(i);
+            Object value = (i == hashKeyIndex) ? toHash(hashKeyCols, data) : data.get(fieldName);
+            genericRow.setField(i, PaimonDataTypeConverter.toInternalValue(fieldName, value, contract.fieldType(i)));
+        }
+        return genericRow;
+    }
+
+    /** Reflection-accessible overload retained for direct schema-conversion unit tests. */
     private GenericRow convertToGenericRow(Map<String, Object> data, TapTable table, RowType rowType) {
         List<DataField> paimonFields = rowType.getFields();
         GenericRow genericRow = new GenericRow(paimonFields.size());
         boolean useHashKey = Boolean.TRUE.equals(computeHashKey.get(table.getName()));
+        Collection<String> hashKeyCols = useHashKey ? primaryKeyMap.get(table.getName()) : null;
         for (int i = 0; i < paimonFields.size(); i++) {
             DataField dataField = paimonFields.get(i);
             String fieldName = dataField.name();
-            Object value;
-            if (useHashKey && HASH_KEY.equals(fieldName)) {
-                value = toHash(primaryKeyMap.get(table.getName()), data);
-            } else {
-                value = data.get(fieldName);
-            }
-
-            DataType paimonType = dataField.type();
-
-            genericRow.setField(i, convertValueToPaimonType(fieldName, value, paimonType));
+            Object value = (useHashKey && HASH_KEY.equals(fieldName))
+                    ? toHash(hashKeyCols, data)
+                    : data.get(fieldName);
+            genericRow.setField(i, convertValueToPaimonType(fieldName, value, dataField.type()));
         }
-
         return genericRow;
     }
 
@@ -2393,9 +2621,14 @@ public class PaimonService implements AutoCloseable {
                 Snapshot snapshot = stopController.call("lookup snapshot timestamp", () -> snapshotManager.earlierOrEqualTimeMills(timestamp));
 
                 if (snapshot != null) {
-                    long snapshotId = snapshot.id();
-                    offsetMap.put(tableName, snapshotId);
-                    log.info("Table {} - found snapshot {} at timestamp {}", tableName, snapshotId, snapshot.timeMillis());
+                    // Required #4 (Round 3): streamRead restores nextSnapshotId directly without +1
+                    // so persisted streamScan.checkpoint() resumes never skip a snapshot. Emit
+                    // snapshot.id() + 1 here so timestamp/current-time CDC starts strictly AFTER
+                    // the snapshot at or before timestamp without replaying it.
+                    long nextSnapshotId = snapshot.id() + 1L;
+                    offsetMap.put(tableName, nextSnapshotId);
+                    log.info("Table {} - found snapshot {} at timestamp {}, next snapshot offset={}",
+                            tableName, snapshot.id(), snapshot.timeMillis(), nextSnapshotId);
                 } else {
                     // No snapshot found at or before the timestamp, use null (will start from beginning)
                     offsetMap.put(tableName, null);
@@ -2416,82 +2649,79 @@ public class PaimonService implements AutoCloseable {
     }
 
     /**
-     * Stream read records from Paimon table (CDC mode)
+     * Stream read records from Paimon table (CDC mode).
      *
-     * @param tables            list of tables to read from
-     * @param offsetState       offset state for resuming read
-     * @param eventBatchSize    batch size for events
-     * @param eventsOffsetConsumer consumer for events and offset
-     * @param connectorContext  connector context
-     * @throws Exception if read fails
+     * <p>C4 fixes:
+     * <ul>
+     *   <li>Admits streamRead through {@link #enterIngress(String)} so {@link #close()} never closes
+     *       {@code catalog} while readers are active.</li>
+     *   <li>Eliminates CPU-core starvation when {@code tables.size() > availableProcessors()} via
+     *       cooperative round-robin polling across all subscribed tables.</li>
+     *   <li>Guards {@code streamScan.checkpoint() == null} on empty tables against NPE.</li>
+     *   <li>Restores exact {@code nextSnapshotId} from saved offsets without double-incrementing (+1).</li>
+     *   <li>Advances each table's offset snapshot only as batches are actually delivered to
+     *       {@code eventsOffsetConsumer} and always releases batch iterators in {@code finally}.</li>
+     * </ul>
      */
     public void streamRead(List<String> tables, Object offsetState, int eventBatchSize,
                            java.util.function.BiConsumer<List<io.tapdata.entity.event.TapEvent>, Object> eventsOffsetConsumer,
                            TapConnectorContext connectorContext, Supplier<Boolean> running) throws Exception {
+        try (PaimonServiceLifecycle.Ingress ignored = enterIngress("streamRead")) {
+            streamReadAdmitted(tables, offsetState, eventBatchSize, eventsOffsetConsumer, connectorContext, running);
+        }
+    }
+
+    private void streamReadAdmitted(List<String> tables, Object offsetState, int eventBatchSize,
+                                    java.util.function.BiConsumer<List<io.tapdata.entity.event.TapEvent>, Object> eventsOffsetConsumer,
+                                    TapConnectorContext connectorContext, Supplier<Boolean> running) throws Exception {
         Log log = connectorContext.getLog();
         log.info("Starting stream read from tables: {}", tables);
-
+        int effectiveBatchSize = Math.max(1, eventBatchSize);
         String database = config.getDatabase();
 
-        // Parse offset state - each table has its own snapshot ID
+        // Parse offset state: streamScan.checkpoint() already stores nextSnapshotId to read.
         Map<String, Long> tableSnapshots = new HashMap<>();
         if (offsetState instanceof Map) {
             Map<String, Object> offsetMap = (Map<String, Object>) offsetState;
             for (Map.Entry<String, Object> entry : offsetMap.entrySet()) {
                 if (entry.getValue() != null) {
-                    tableSnapshots.put(entry.getKey(), Long.parseLong(entry.getValue().toString()) + 1);
+                    tableSnapshots.put(entry.getKey(), Long.parseLong(entry.getValue().toString()));
                 }
             }
-            log.info("Resuming stream read from snapshots: {}", tableSnapshots);
+            log.info("Resuming stream read from next snapshots: {}", tableSnapshots);
         } else if (offsetState == null) {
-            // First time stream read - start from AFTER latest snapshot to avoid reading historical data
             log.info("No offset state found, initializing stream read from after latest snapshots");
-
-            // For each table, get the latest snapshot ID
             for (String tableName : tables) {
                 try {
                     Identifier identifier = Identifier.create(database, tableName);
                     Table paimonTable = stopController.call("catalog getTable", () -> catalog.getTable(identifier));
-
-                SnapshotManager snapshotManager = ((FileStoreTable) paimonTable).store().snapshotManager();
-
-                // Get the latest snapshot
-                Snapshot latestSnapshot = snapshotManager.latestSnapshot();
-
-                if (latestSnapshot != null) {
-                    long snapshotId = latestSnapshot.id();
-                    // IMPORTANT: restore(snapshotId) will INCLUDE that snapshot's data
-                    // To start from AFTER the latest snapshot, we need to use snapshotId + 1
-                    // This way, only NEW data after current snapshot will be read
-                    long nextSnapshotId = snapshotId + 1;
-                    tableSnapshots.put(tableName, nextSnapshotId);
-                    log.info("Table {} - initialized to start AFTER latest snapshot {} (will start from snapshot {})",
-                            tableName, snapshotId, nextSnapshotId);
-                } else {
-                    // No snapshot exists yet, stream read will start from the first snapshot when it's created
-                    log.info("Table {} - no snapshots exist yet, will start from first snapshot", tableName);
-                    // Don't put anything in tableSnapshots, let it start naturally
-                }
+                    SnapshotManager snapshotManager = ((FileStoreTable) paimonTable).store().snapshotManager();
+                    Snapshot latestSnapshot = snapshotManager.latestSnapshot();
+                    if (latestSnapshot != null) {
+                        long nextSnapshotId = latestSnapshot.id() + 1L;
+                        tableSnapshots.put(tableName, nextSnapshotId);
+                        log.info("Table {} - initialized to start AFTER latest snapshot {} (nextSnapshot={})",
+                                tableName, latestSnapshot.id(), nextSnapshotId);
+                    } else {
+                        log.info("Table {} - no snapshots exist yet, will start from first snapshot", tableName);
+                    }
+                } catch (PaimonStopController.FrozenException frozen) {
+                    throw frozen;
                 } catch (Catalog.TableNotExistException e) {
                     log.warn("Table {} does not exist, skipping", tableName);
                 } catch (Exception e) {
                     log.error("Error getting latest snapshot for table {}: {}", tableName, e.getMessage(), e);
                 }
             }
-
-            log.info("Initialized stream read to start after latest snapshots: {}", tableSnapshots);
         }
 
-        // Initialize stream scans for all tables
-        Map<String, StreamTableScan> streamScans = new HashMap<>();
-        Map<String, TableRead> tableReads = new HashMap<>();
-        Map<String, List<DataField>> paimonFieldsMap = new HashMap<>();
-        Map<String, Map<String, TapField>> tapFieldsMap = new HashMap<>();
+        Map<String, StreamTableScan> streamScans = new LinkedHashMap<>();
+        Map<String, TableRead> tableReads = new LinkedHashMap<>();
+        Map<String, List<DataField>> paimonFieldsMap = new LinkedHashMap<>();
+        Map<String, Map<String, TapField>> tapFieldsMap = new LinkedHashMap<>();
 
         for (String tableName : tables) {
             Identifier identifier = Identifier.create(database, tableName);
-
-            // Get Paimon table
             Table paimonTable;
             try {
                 paimonTable = stopController.call("catalog getTable", () -> catalog.getTable(identifier));
@@ -2499,40 +2729,22 @@ public class PaimonService implements AutoCloseable {
                 log.warn("Table {} does not exist, skipping stream read", tableName);
                 continue;
             }
-
-            // Get TapTable definition
             TapTable tapTable = connectorContext.getTableMap().get(tableName);
             if (tapTable == null) {
                 log.warn("TapTable definition not found for table: {}, skipping", tableName);
                 continue;
             }
-
-            // Create read builder
             ReadBuilder readBuilder = paimonTable.newReadBuilder();
-
-            // Create stream scan
             StreamTableScan streamScan = readBuilder.newStreamScan();
-
-            // Restore from offset if available
             Long startSnapshotId = tableSnapshots.get(tableName);
             if (startSnapshotId != null) {
                 streamScan.restore(startSnapshotId);
-                log.info("Restored table {} from snapshot: {}", tableName, startSnapshotId);
+                log.info("Restored table {} from next snapshot: {}", tableName, startSnapshotId);
             }
-
-            // Get field names and types for conversion
-            List<DataField> paimonFields = paimonTable.rowType().getFields();
-            Map<String, TapField> tapFields = tapTable.getNameFieldMap();
-
-            // Create table read
-            TableRead tableRead = readBuilder.newRead();
-
-            // Store in maps
             streamScans.put(tableName, streamScan);
-            tableReads.put(tableName, tableRead);
-            paimonFieldsMap.put(tableName, paimonFields);
-            tapFieldsMap.put(tableName, tapFields);
-
+            tableReads.put(tableName, readBuilder.newRead());
+            paimonFieldsMap.put(tableName, paimonTable.rowType().getFields());
+            tapFieldsMap.put(tableName, tapTable.getNameFieldMap());
             log.info("Initialized stream scan for table: {}", tableName);
         }
 
@@ -2541,29 +2753,7 @@ public class PaimonService implements AutoCloseable {
             return;
         }
 
-        log.info("Starting continuous stream read for {} tables with multi-threading", streamScans.size());
-
-        // Create thread pool for table scanning - one thread per table
-        int threadCount = Math.min(streamScans.size(), Runtime.getRuntime().availableProcessors());
-        ExecutorService executorService = new ThreadPoolExecutor(
-                threadCount,
-                threadCount,
-                60L,
-                TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(),
-                r -> {
-                    Thread t = new Thread(r);
-                    t.setName("Paimon-StreamRead-" + t.getId());
-                    t.setDaemon(true);
-                    return t;
-                }
-        );
-
-        AtomicReference<Throwable> threadException = new AtomicReference<>();
-        BlockingQueue<io.tapdata.entity.event.TapEvent> eventQueue = new LinkedBlockingQueue<>(eventBatchSize * 10);
-        Map<String, Long> currentOffsets = new ConcurrentHashMap<>();
-
-        // Initialize offsets
+        Map<String, Long> currentOffsets = new LinkedHashMap<>();
         for (String tableName : streamScans.keySet()) {
             Long snapshot = tableSnapshots.get(tableName);
             if (snapshot != null) {
@@ -2571,166 +2761,108 @@ public class PaimonService implements AutoCloseable {
             }
         }
 
-        // Start consumer thread to collect events and send to downstream
-        Thread consumerThread = new Thread(() -> {
-            List<io.tapdata.entity.event.TapEvent> batch = new ArrayList<>();
-            try {
-                while (running.get() || !eventQueue.isEmpty()) {
-                    io.tapdata.entity.event.TapEvent event = eventQueue.poll(BATCH_READ_EVENT_POLL_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-                    if (event != null) {
-                        batch.add(event);
+        List<io.tapdata.entity.event.TapEvent> batch = new ArrayList<>(effectiveBatchSize);
+        while (Boolean.TRUE.equals(running.get()) && !stopController.isStarted() && !stopController.isRetained()) {
+            boolean anySplitRead = false;
+            for (Map.Entry<String, StreamTableScan> entry : streamScans.entrySet()) {
+                if (!Boolean.TRUE.equals(running.get()) || stopController.isStarted() || stopController.isRetained()) {
+                    break;
+                }
+                String tableName = entry.getKey();
+                StreamTableScan streamScan = entry.getValue();
+                TableRead tableRead = tableReads.get(tableName);
+                List<DataField> paimonFields = paimonFieldsMap.get(tableName);
+                Map<String, TapField> tapFields = tapFieldsMap.get(tableName);
 
-                        // Send batch when size reached
-                        if (batch.size() >= eventBatchSize) {
-                            Map<String, Object> offsets = new HashMap<>(currentOffsets);
-                            eventsOffsetConsumer.accept(batch, offsets);
-                            batch = new ArrayList<>();
-                        }
+                Plan plan = stopController.call("stream scan plan", streamScan::plan);
+                List<Split> splits = plan.splits();
+                if (splits.isEmpty()) {
+                    Long checkpoint = streamScan.checkpoint();
+                    if (checkpoint != null) {
+                        currentOffsets.put(tableName, checkpoint);
                     }
-
-                    // When stopping, send remaining batch even if not full
-                    // This ensures no data loss when running becomes false
-                    if (!running.get() && !batch.isEmpty()) {
-                        Map<String, Object> offsets = new HashMap<>(currentOffsets);
-                        eventsOffsetConsumer.accept(batch, offsets);
-                        batch = new ArrayList<>();
-                    }
+                    continue;
                 }
 
-                // Send any remaining events (final safety check)
-                if (!batch.isEmpty()) {
-                    Map<String, Object> offsets = new HashMap<>(currentOffsets);
-                    eventsOffsetConsumer.accept(batch, offsets);
-                }
-            } catch (Exception e) {
-                log.error("Error in consumer thread: {}", e.getMessage(), e);
-                threadException.set(e);
-            }
-        });
-        consumerThread.setName("Paimon-StreamRead-Consumer");
-        consumerThread.setDaemon(true);
-        consumerThread.start();
-
-        // Submit scanning tasks for each table
-        for (String tableName : streamScans.keySet()) {
-            StreamTableScan streamScan = streamScans.get(tableName);
-            TableRead tableRead = tableReads.get(tableName);
-            List<DataField> paimonFields = paimonFieldsMap.get(tableName);
-            Map<String, TapField> tapFields = tapFieldsMap.get(tableName);
-
-            executorService.submit(() -> {
-                log.info("Started stream read thread for table: {}", tableName);
-                try {
-                    while (running.get()) {
-                        // Check for exceptions in other threads
-                        if (threadException.get() != null) {
-                            break;
-                        }
-
-                        // Plan next batch of splits
-                        Plan plan = streamScan.plan();
-                        List<Split> splits = plan.splits();
-
-                        if (splits.isEmpty()) {
-                            // No new data, update checkpoint and wait
-                            Long currentSnapshot = streamScan.checkpoint();
-                            currentOffsets.put(tableName, currentSnapshot);
-                            Thread.sleep(STREAM_READ_IDLE_WAIT_MILLIS);
-                            continue;
-                        }
-
-                        log.debug("Table {} has {} new splits to read", tableName, splits.size());
-
-                        // Read data from each split
-                        long totalRecords = 0;
-                        for (Split split : splits) {
-                            if (!running.get()) {
+                anySplitRead = true;
+                boolean tableCompletedAllSplits = true;
+                for (Split split : splits) {
+                    if (!Boolean.TRUE.equals(running.get()) || stopController.isStarted() || stopController.isRetained()) {
+                        tableCompletedAllSplits = false;
+                        break;
+                    }
+                    // Critical #2: Track explicit EOF per split so stopping between batches or mid-split
+                    // NEVER advances currentOffsets past unread tail rows.
+                    boolean splitReachedEof = false;
+                    try (RecordReader<InternalRow> reader = createFiniteReader(() -> tableRead.createReader(split))) {
+                        while (Boolean.TRUE.equals(running.get())
+                                && !stopController.isStarted()
+                                && !stopController.isRetained()) {
+                            RecordReader.RecordIterator<InternalRow> iterator = reader.readBatch();
+                            if (iterator == null) {
+                                splitReachedEof = true;
                                 break;
                             }
-
-                            // Create record reader for this split
-                            RecordReader<InternalRow> reader = tableRead.createReader(split);
-
+                            boolean batchInterrupted = false;
                             try {
-                                // Read records from this split
-                                RecordReader.RecordIterator<InternalRow> iterator = reader.readBatch();
-
-                                while (iterator != null && running.get()) {
-                                    InternalRow row;
-                                    while ((row = iterator.next()) != null) {
-                                        // Convert InternalRow to Map
-                                        Map<String, Object> data = convertInternalRowToMap(row, paimonFields, tapFields);
-
-                                        // Determine event type based on RowKind
-                                        io.tapdata.entity.event.TapEvent event = createEventFromRowKind(row, data, tableName);
-
-                                        if (event != null) {
-                                            // Add to queue, block if queue is full
-                                            eventQueue.put(event);
-                                            totalRecords++;
-                                        }
+                                InternalRow row;
+                                while ((row = iterator.next()) != null) {
+                                    if (!Boolean.TRUE.equals(running.get())
+                                            || stopController.isStarted()
+                                            || stopController.isRetained()) {
+                                        batchInterrupted = true;
+                                        break;
                                     }
-
-                                    // Release current batch
-                                    iterator.releaseBatch();
-
-                                    // Read next batch
-                                    iterator = reader.readBatch();
+                                    Map<String, Object> data = convertInternalRowToMap(row, paimonFields, tapFields);
+                                    io.tapdata.entity.event.TapEvent event = createEventFromRowKind(row, data, tableName);
+                                    if (event != null) {
+                                        // Flush BEFORE adding next event so a snapshot whose exact count fills
+                                        // effectiveBatchSize still holds its final batch for atomic checkpoint emit.
+                                        if (batch.size() >= effectiveBatchSize) {
+                                            eventsOffsetConsumer.accept(batch, new HashMap<>(currentOffsets));
+                                            batch = new ArrayList<>(effectiveBatchSize);
+                                        }
+                                        batch.add(event);
+                                    }
                                 }
-
                             } finally {
-                                // Close reader
-                                try {
-                                    reader.close();
-                                } catch (Exception e) {
-                                    log.warn("Error closing reader for table {}: {}", tableName, e.getMessage());
-                                }
+                                iterator.releaseBatch();
+                            }
+                            if (batchInterrupted) {
+                                break;
                             }
                         }
-
-                        // Save checkpoint for this table
-                        Long currentSnapshot = streamScan.checkpoint();
-                        currentOffsets.put(tableName, currentSnapshot);
-
-                        log.debug("Stream read batch completed for table: {}, records: {}", tableName, totalRecords);
                     }
-                } catch (InterruptedException e) {
-                    log.warn("Stream read thread interrupted for table: {}", tableName);
+                    if (!splitReachedEof) {
+                        tableCompletedAllSplits = false;
+                        break;
+                    }
+                }
+
+                if (tableCompletedAllSplits) {
+                    Long checkpoint = streamScan.checkpoint();
+                    if (checkpoint != null) {
+                        currentOffsets.put(tableName, checkpoint);
+                    }
+                    if (!batch.isEmpty()) {
+                        eventsOffsetConsumer.accept(batch, new HashMap<>(currentOffsets));
+                        batch = new ArrayList<>(effectiveBatchSize);
+                    }
+                }
+            }
+
+            if (!anySplitRead && Boolean.TRUE.equals(running.get())
+                    && !stopController.isStarted() && !stopController.isRetained()) {
+                try {
+                    Thread.sleep(STREAM_READ_IDLE_WAIT_MILLIS);
+                } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                } catch (Exception e) {
-                    log.error("Error in stream read thread for table {}: {}", tableName, e.getMessage(), e);
-                    threadException.set(e);
-                    return;
+                    break;
                 }
-                log.info("Stream read thread stopped for table: {}", tableName);
-            });
+            }
         }
-
-        // Wait for threads to complete or exception to occur
-        try {
-            while (running.get()) {
-                if (threadException.get() != null) {
-                    throw new RuntimeException("Stream read failed", threadException.get());
-                }
-                Thread.sleep(STREAM_READ_MONITOR_INTERVAL_MILLIS);
-            }
-        } finally {
-            executorService.shutdown();
-            try {
-                if (!executorService.awaitTermination(STREAM_READ_EXECUTOR_TERMINATION_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                    executorService.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                executorService.shutdownNow();
-                Thread.currentThread().interrupt();
-            }
-
-            // Wait for consumer thread
-            try {
-                consumerThread.join(5000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+        if (!batch.isEmpty()) {
+            eventsOffsetConsumer.accept(batch, new HashMap<>(currentOffsets));
         }
 
         log.info("Stream read completed for all tables");
@@ -2893,67 +3025,60 @@ public class PaimonService implements AutoCloseable {
      */
     private Map<String, Object> convertInternalRowToMap(InternalRow row, List<DataField> paimonFields,
                                                          Map<String, TapField> tapFields) {
-        Map<String, Object> data = new LinkedHashMap<>();
+        int fieldCount = paimonFields.size();
+        Map<String, Object> data = new LinkedHashMap<>(Math.max(16, (int) (fieldCount / 0.75f) + 1));
 
-        for (int i = 0; i < paimonFields.size(); i++) {
+        for (int i = 0; i < fieldCount; i++) {
             DataField paimonField = paimonFields.get(i);
             String fieldName = paimonField.name();
-            DataType dataType = paimonField.type();
-
-            // Check if field is null
             if (row.isNullAt(i)) {
                 data.put(fieldName, null);
                 continue;
             }
-
-            // Convert value based on data type
-            Object value = convertPaimonValueToJava(row, i, dataType);
-            data.put(fieldName, value);
+            data.put(fieldName, convertPaimonValueToJava(row, i, paimonField.type()));
         }
 
         return data;
     }
 
     /**
-     * Convert Paimon value to Java object
-     *
-     * @param row      internal row
-     * @param pos      field position
-     * @param dataType Paimon data type
-     * @return Java object
+     * Convert Paimon value to Java object using direct {@link org.apache.paimon.types.DataTypeRoot}
+     * enum dispatch (no per-row string switch) and direct {@link org.apache.paimon.types.LocalZonedTimestampType}
+     * precision access (eliminating per-row regex parsing on TIMESTAMP_WITH_LOCAL_TIME_ZONE).
      */
     private Object convertPaimonValueToJava(InternalRow row, int pos, DataType dataType) {
-        String typeRoot = dataType.getTypeRoot().name();
-        switch (typeRoot) {
-            case "BOOLEAN":
+        switch (dataType.getTypeRoot()) {
+            case BOOLEAN:
                 return row.getBoolean(pos);
-            case "TINYINT":
+            case TINYINT:
                 return row.getByte(pos);
-            case "SMALLINT":
+            case SMALLINT:
                 return row.getShort(pos);
-            case "INTEGER":
+            case INTEGER:
                 return row.getInt(pos);
-            case "BIGINT":
+            case BIGINT:
                 return row.getLong(pos);
-            case "FLOAT":
+            case FLOAT:
                 return row.getFloat(pos);
-            case "DOUBLE":
+            case DOUBLE:
                 return row.getDouble(pos);
-            case "DECIMAL":
+            case DECIMAL: {
                 Decimal decimal;
                 if (dataType instanceof DecimalType) {
-                    decimal = row.getDecimal(pos, ((DecimalType) dataType).getPrecision(), ((DecimalType) dataType).getScale());
+                    DecimalType decimalType = (DecimalType) dataType;
+                    decimal = row.getDecimal(pos, decimalType.getPrecision(), decimalType.getScale());
                 } else {
                     Pair<Integer, Integer> fieldPrecisionAndScale = getFieldPrecisionAndScale(dataType.asSQLString());
                     decimal = row.getDecimal(pos, fieldPrecisionAndScale.getLeft(), fieldPrecisionAndScale.getRight());
                 }
                 return decimal != null ? decimal.toBigDecimal() : null;
-            case "DATE":
+            }
+            case DATE:
                 int days = row.getInt(pos);
                 // The PDK DATE codec supports LocalDateTime, but not LocalDate.
                 // Avoid java.sql.Date's Gregorian cutover and default timezone conversion.
                 return LocalDate.ofEpochDay(days).atStartOfDay();
-            case "TIMESTAMP_WITHOUT_TIME_ZONE": {
+            case TIMESTAMP_WITHOUT_TIME_ZONE: {
                 Timestamp timestamp;
                 if (dataType instanceof TimestampType) {
                     timestamp = row.getTimestamp(pos, ((TimestampType) dataType).getPrecision());
@@ -2961,29 +3086,25 @@ public class PaimonService implements AutoCloseable {
                     Integer fraction = getFieldFraction(dataType.asSQLString());
                     timestamp = row.getTimestamp(pos, fraction);
                 }
-                if (timestamp != null) {
-                    return timestamp.toLocalDateTime();
-                }
-                return null;
+                return timestamp != null ? timestamp.toLocalDateTime() : null;
             }
-            case "TIMESTAMP_WITH_LOCAL_TIME_ZONE": {
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE: {
                 Timestamp timestamp;
-                if (dataType instanceof TimestampType) {
+                if (dataType instanceof org.apache.paimon.types.LocalZonedTimestampType) {
+                    timestamp = row.getTimestamp(pos,
+                            ((org.apache.paimon.types.LocalZonedTimestampType) dataType).getPrecision());
+                } else if (dataType instanceof TimestampType) {
                     timestamp = row.getTimestamp(pos, ((TimestampType) dataType).getPrecision());
                 } else {
                     Integer fraction = getFieldFraction(dataType.asSQLString());
                     timestamp = row.getTimestamp(pos, fraction);
                 }
-                if (timestamp != null) {
-                    return timestamp.toLocalDateTime().atZone(ZoneOffset.UTC);
-                }
-                return null;
+                return timestamp != null ? timestamp.toLocalDateTime().atZone(ZoneOffset.UTC) : null;
             }
-            case "TIME_WITHOUT_TIME_ZONE":
+            case TIME_WITHOUT_TIME_ZONE:
                 return LocalTime.ofNanoOfDay(row.getInt(pos) * 1000_000L).atDate(LocalDate.ofYearDay(1970, 1));
-            case "BINARY":
-            case "VARBINARY":
-            case "BYTES":
+            case BINARY:
+            case VARBINARY:
                 return row.getBinary(pos);
             default:
                 BinaryString binaryString = row.getString(pos);
@@ -3362,10 +3483,10 @@ public class PaimonService implements AutoCloseable {
         boolean interrupted = false;
         while (!operation.isFinished()) {
             try {
-                PaimonStopController.FinalAttempt cancellation = operation.pollCancellation();
-                if (cancellation != null) {
-                    safeCloseInfo(closeLogFields(operation, "cancel-requested"));
-                    cancellation.requestCancellation();
+                // Required #5: If ingress/scheduler/DRAIN is blocked on Paimon compaction when entering
+                // the cancellation grace window, proactively broadcast cancellation across all tables.
+                if (!operation.businessDrained && operation.shouldEscalateDrainCancellation()) {
+                    broadcastStopCompactionCancellation(operation);
                 }
                 if (operation.expired()) {
                     retainClose(operation, operation.timeoutFailure());
@@ -3458,7 +3579,16 @@ public class PaimonService implements AutoCloseable {
         synchronized (closeCoordinationLock) {
             if (closeOperation != null) { return closeOperation; }
             PaimonStopController operation = stopController;
-            if (operation.isFinished()) { closeOperation = operation; return operation; }
+            if (operation.isFinished()) {
+                // C5: Even when pre-close retain() already finalized stopController, always stop
+                // the async commit scheduler so core daemon threads never leak until JVM exit.
+                shutdownAsyncCommitSchedulerBestEffort();
+                closeOperation = operation;
+                return operation;
+            }
+            // C2: Publish STOPPING on lifecycle BEFORE operation.start() so concurrent
+            // flushScheduledTable() never sees stopController.isStarted()==true with lifecycle==RUNNING.
+            lifecycle.beginStopping();
             operation.start();
             Thread worker = new Thread(CLOSE_WORKER_THREAD_GROUP, () -> performClose(operation),
                     "paimon-service-close-" + serviceWriterOwner.substring(0, 8));
@@ -3467,6 +3597,14 @@ public class PaimonService implements AutoCloseable {
             closeOperation = operation;
             worker.start();
             return operation;
+        }
+    }
+
+    private void shutdownAsyncCommitSchedulerBestEffort() {
+        try {
+            asyncCommitScheduler.initiateShutdown();
+        } catch (RuntimeException ignored) {
+            // Non-blocking best-effort cleanup when stopController is already retained.
         }
     }
 
@@ -3486,6 +3624,13 @@ public class PaimonService implements AutoCloseable {
             operation.checkAction("begin close worker");
             setClosePhase(operation, "<service>", "DRAIN");
             recordCloseFailure(operation, lifecycle.firstFailure());
+            // Required #1 (Round 2): Cancel any detached DDL context immediately upon STOP start
+            // (its business DRAIN already finished before detach) so ingress quiescence does not wait.
+            cancelDetachedClosingContexts(operation);
+            if (closeFailure(operation) != null || stickyWriteFailure.get() != null) {
+                // Required #5: Prior failure already skips business drain; cancel all tables' compaction immediately.
+                broadcastStopCompactionCancellation(operation);
+            }
             awaitSchedulerTermination(operation);
             awaitLifecycleQuiescence(operation);
         } catch (Throwable shutdownFailure) {
@@ -3507,13 +3652,18 @@ public class PaimonService implements AutoCloseable {
 
     private void performDrainAndCleanup(PaimonStopController operation) {
         try {
-            for (String tableKey : new ArrayList<>(tableWriteContexts.keySet())) {
-                try {
-                    setClosePhase(operation, tableKey, "DRAIN");
-                    operation.checkAction("drain table");
-                    flushTableInternal(tableKey, "stop", true);
-                } catch (Throwable drainFailure) {
-                    recordCloseFailure(operation, drainFailure);
+            // C1: Never drain/commit table buffers if a prior sticky write/lifecycle failure occurred
+            // (a mid-batch conversion/validation error leaves partial rows in the native write buffer).
+            boolean priorFailure = closeFailure(operation) != null || stickyWriteFailure.get() != null;
+            if (!priorFailure) {
+                for (String tableKey : new ArrayList<>(tableWriteContexts.keySet())) {
+                    try {
+                        setClosePhase(operation, tableKey, "DRAIN");
+                        operation.checkAction("drain table");
+                        flushTableInternal(tableKey, "stop", true);
+                    } catch (Throwable drainFailure) {
+                        recordCloseFailure(operation, drainFailure);
+                    }
                 }
             }
             InterruptedException retryInterruption = cleanupInterruption.getAndSet(null);
@@ -3552,7 +3702,51 @@ public class PaimonService implements AutoCloseable {
         }
     }
 
+    /**
+     * Required #5: Non-blocking broadcast cancelling compaction across all registered tables in
+     * parallel so one slow table never starves other tables from receiving cancellation.
+     */
+    private void broadcastStopCompactionCancellation(PaimonStopController operation) {
+        if (!stopCompactionBroadcasted.compareAndSet(false, true)) {
+            return;
+        }
+        boolean cancelledAny = false;
+        for (PaimonTableWriteContext context : tableWriteContexts.values()) {
+            try {
+                cancelledAny |= context.requestStopCompactionCancellation(serviceStopCancelToken);
+            } catch (RuntimeException ignored) {
+                // Individual table closeForStop() still audits and handles errors fail-closed.
+            }
+        }
+        // Required #1 (Round 2): Also cancel any context currently detached in an in-progress DDL close.
+        cancelledAny |= cancelDetachedClosingContextsInternal();
+        if (cancelledAny) {
+            safeCloseInfo(closeLogFields(operation, "cancel-requested"));
+        }
+    }
+
+    private void cancelDetachedClosingContexts(PaimonStopController operation) {
+        if (cancelDetachedClosingContextsInternal()) {
+            safeCloseInfo(closeLogFields(operation, "cancel-requested"));
+        }
+    }
+
+    private boolean cancelDetachedClosingContextsInternal() {
+        boolean cancelledAny = false;
+        for (PaimonTableWriteContext detached : closingContexts) {
+            try {
+                cancelledAny |= detached.requestStopCompactionCancellation(serviceStopCancelToken);
+            } catch (RuntimeException ignored) {
+                // Detached DDL close still enforces physical termination fail-closed.
+            }
+        }
+        return cancelledAny;
+    }
+
     private void cleanupGracefully(PaimonStopController operation, boolean businessBarrier) throws Exception {
+        // Required #5: Broadcast compaction cancellation across ALL tables first so multi-table
+        // compactions unwind concurrently instead of blocking serially table-by-table.
+        broadcastStopCompactionCancellation(operation);
         Throwable failure = null;
         for (Map.Entry<String, PaimonTableWriteContext> entry :
                 new LinkedHashMap<>(tableWriteContexts).entrySet()) {
@@ -3560,9 +3754,9 @@ public class PaimonService implements AutoCloseable {
             PaimonTableWriteContext context = entry.getValue();
             operation.checkAction("cleanup table");
             try {
-                // 业务屏障之后仍必须对零业务行 Context 执行最终 prepare。该调用本身可以触发
-                // Compaction，因此不能像旧协议一样预先 broadcast shutdown。
-                // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/mergetree/MergeTreeWriter.java#L252
+                // 取消停机期强制 Compaction：业务 DRAIN 屏障完成后不再执行额外 prepareFinalCommit(true)，
+                // 直接受控取消并等待物理退场，随后按 writer -> committer -> spill fail-closed 收尾。
+                final boolean[] tableCancelRequested = {false};
                 PaimonTableWriteContext.StopOutcome result = context.closeForStop(
                         businessBarrier && closeFailure(operation) == null,
                         new PaimonTableWriteContext.CloseObserver() {
@@ -3575,9 +3769,13 @@ public class PaimonService implements AutoCloseable {
                             }
                             @Override
                             public void compactionTerminated() { safeCloseInfo(closeLogFields(operation,
-                                        operation.finalCancellationRequested() ? "cancel-terminated" : "compaction-terminated")); }
+                                        tableCancelRequested[0] || operation.finalCancellationRequested()
+                                                ? "cancel-terminated" : "compaction-terminated")); }
                             @Override
-                            public void compactionCancellationRequested() { safeCloseInfo(closeLogFields(operation, "cancel-requested")); }
+                            public void compactionCancellationRequested() {
+                                tableCancelRequested[0] = true;
+                                safeCloseInfo(closeLogFields(operation, "cancel-requested"));
+                            }
                             @Override
                             public void spillClosed() { safeCloseInfo(closeLogFields(operation, "spill-closed") + " dirs=" + context.spillDirs()); }
                         });
@@ -3590,7 +3788,12 @@ public class PaimonService implements AutoCloseable {
             } finally {
                 if (context.cleanupComplete() && !operation.isRetained()) {
                     tableWriteContexts.remove(tableKey, context);
-                    unregisterPhysicalTableOwner(tableKey);
+                    try {
+                        unregisterPhysicalTableOwner(tableKey);
+                    } catch (Throwable unregisterFailure) {
+                        unsafeResourceOwners.add(tableKey);
+                        failure = appendFailure(failure, unregisterFailure);
+                    }
                 } else {
                     unsafeResourceOwners.add(tableKey);
                 }
@@ -3604,8 +3807,17 @@ public class PaimonService implements AutoCloseable {
         operation.checkAction("publish cleanup proof");
         for (String tableKey : new ArrayList<>(physicalTableByLogicalTable.keySet())) {
             if (!unsafeResourceOwners.contains(tableKey) && !tableWriteContexts.containsKey(tableKey)) {
-                unregisterPhysicalTableOwner(tableKey);
+                try {
+                    unregisterPhysicalTableOwner(tableKey);
+                } catch (Throwable unregisterFailure) {
+                    unsafeResourceOwners.add(tableKey);
+                    failure = appendFailure(failure, unregisterFailure);
+                }
             }
+        }
+        if (!unsafeResourceOwners.isEmpty() || !physicalTableByLogicalTable.isEmpty()) {
+            retainClose(operation, failure == null ? new IllegalStateException("Physical owner release proof incomplete") : failure);
+            return;
         }
         commitLocks.clear();
         drainingTables.clear();
@@ -3658,6 +3870,8 @@ public class PaimonService implements AutoCloseable {
 
     private void retainClose(PaimonStopController operation, Throwable failure) {
         operation.retain(failure, this);
+        // C5: Ensure background async commit scheduler core threads are released on retain.
+        shutdownAsyncCommitSchedulerBestEffort();
         logTerminal(operation);
     }
 
@@ -3715,7 +3929,8 @@ public class PaimonService implements AutoCloseable {
         while (!lifecycle.isQuiescent()) {
             operation.checkAction("await lifecycle quiescence");
             try {
-                lifecycle.awaitQuiescence();
+                // H1: Timed quiescence poll so close worker observes STOP timeout instead of parking forever.
+                lifecycle.awaitQuiescence(50L);
             } catch (InterruptedException interruption) {
                 recordCloseFailure(operation, interruption);
                 Thread.interrupted();
@@ -3745,9 +3960,20 @@ public class PaimonService implements AutoCloseable {
 
     private PaimonServiceLifecycle.Ingress enterIngress(String action) throws Exception {
         if (stopController.isFinished() && stopController.failure() != null) { rethrow(stopController.failure()); }
-        if (stopController.isStarted()) { throw new IllegalStateException("Paimon service is stopping: " + action); }
+        if (stopController.isStarted()) { throw new ServiceStoppingException("Paimon service is stopping: " + action); }
         stopController.checkAction(action);
+        PaimonServiceLifecycle.State state = lifecycle.state();
+        if ((state == PaimonServiceLifecycle.State.STOPPING || state == PaimonServiceLifecycle.State.CLOSED)
+                && lifecycle.firstFailure() == null) {
+            throw new ServiceStoppingException("Paimon service rejects " + action + " while lifecycle is " + state);
+        }
         return lifecycle.enter(action);
+    }
+
+    private static final class ServiceStoppingException extends IllegalStateException {
+        private ServiceStoppingException(String message) {
+            super(message);
+        }
     }
 
     private RecordReader<InternalRow> createFiniteReader(

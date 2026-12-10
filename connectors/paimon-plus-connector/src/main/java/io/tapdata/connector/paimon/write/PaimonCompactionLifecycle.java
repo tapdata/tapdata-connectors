@@ -1,7 +1,8 @@
 package io.tapdata.connector.paimon.write;
 
-import java.util.Objects;
 import io.tapdata.connector.paimon.service.PaimonStopController;
+
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -9,7 +10,9 @@ import java.util.concurrent.TimeUnit;
 public final class PaimonCompactionLifecycle {
     private final PaimonCompactionExecutor executor;
 
-    private PaimonCompactionLifecycle(PaimonCompactionExecutor executor) { this.executor = executor; }
+    private PaimonCompactionLifecycle(PaimonCompactionExecutor executor) {
+        this.executor = executor;
+    }
 
     public static PaimonCompactionLifecycle forTable(String tableKey) {
         return new PaimonCompactionLifecycle(new PaimonCompactionExecutor(Objects.requireNonNull(tableKey)));
@@ -25,27 +28,61 @@ public final class PaimonCompactionLifecycle {
     }
 
     public void attachStopController(PaimonStopController controller) {
-        if (executor != null) { executor.attachStopController(controller); }
+        if (executor != null) {
+            executor.attachStopController(controller);
+        }
     }
 
     public void beginFinal(PaimonStopController.FinalAttempt attempt) {
-        if (!attempt.belongsTo(this)) { throw new IllegalArgumentException("Foreign lifecycle"); }
-        if (executor != null) { executor.beginFinal(attempt); }
+        if (!attempt.belongsTo(this)) {
+            throw new IllegalArgumentException("Foreign lifecycle");
+        }
+        if (executor != null) {
+            executor.beginFinal(attempt);
+        }
     }
+
     public void cancelForStop(PaimonStopController.FinalAttempt attempt) {
-        if (!attempt.belongsTo(this)) { throw new IllegalArgumentException("Foreign lifecycle"); }
-        if (executor != null) { executor.cancelForStop(attempt); }
+        if (!attempt.belongsTo(this)) {
+            throw new IllegalArgumentException("Foreign lifecycle");
+        }
+        if (executor != null) {
+            executor.cancelForStop(attempt);
+        }
     }
-    public boolean isStopCancellation(Throwable failure, PaimonStopController.FinalAttempt attempt) {
-        return executor != null && executor.isStopCancellation(failure, attempt);
+
+    /** F5: 统一受控取消，支持无 FinalAttempt 的快速停机、DDL 排空、故障清理与构造回滚。 */
+    public boolean cancelForStop(Object cancelToken) {
+        return executor != null && executor.cancelForStop(cancelToken);
     }
-    public boolean isTerminated() { return executor == null || executor.isTerminated(); }
-    public void shutdown() { if (executor != null) { executor.shutdown(); } }
+
+    public boolean isStopCancellation(Throwable failure, Object cancelToken) {
+        return executor != null && executor.isStopCancellation(failure, cancelToken);
+    }
+
+    public boolean isTerminated() {
+        return executor == null || executor.isTerminated();
+    }
+
+    public void shutdown() {
+        if (executor != null) {
+            executor.shutdown();
+        }
+    }
+
     public boolean awaitTermination(long nanos) throws InterruptedException {
         return executor == null || executor.awaitTermination(nanos, TimeUnit.NANOSECONDS);
     }
 
-    public void auditControlFailure() { if (executor != null) { executor.audit(); } }
-    public void sealFinalPrepare() { if (executor != null) { executor.auditAndSeal(); } }
+    public void auditControlFailure() {
+        if (executor != null) {
+            executor.audit();
+        }
+    }
 
+    public void sealFinalPrepare() {
+        if (executor != null) {
+            executor.auditAndSeal();
+        }
+    }
 }
