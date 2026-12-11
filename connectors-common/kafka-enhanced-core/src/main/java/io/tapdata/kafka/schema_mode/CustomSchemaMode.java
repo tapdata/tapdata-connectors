@@ -24,6 +24,7 @@ import io.tapdata.kafka.AbsSchemaMode;
 import io.tapdata.kafka.IKafkaService;
 import io.tapdata.kafka.KafkaConfig;
 import io.tapdata.kafka.constants.KafkaSchemaMode;
+import io.tapdata.kafka.schema_mode.numberrule.AttunityRawNumber;
 import io.tapdata.kafka.schema_mode.numberrule.NumberRuleService;
 import io.tapdata.kit.EmptyKit;
 import io.tapdata.pdk.apis.entity.FilterResults;
@@ -35,6 +36,7 @@ import org.apache.kafka.common.header.internals.RecordHeaders;
 import javax.script.Invocable;
 import javax.script.ScriptEngine;
 import javax.script.ScriptException;
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
@@ -336,19 +338,44 @@ public class CustomSchemaMode extends AbsSchemaMode {
         Map<String, Object> allData = new HashMap<>();
         if (original instanceof TapInsertRecordEvent) {
             allData.put("before", new HashMap<String, Object>());
-            allData.put("after", ((TapInsertRecordEvent) converted).getAfter());
+            allData.put("after", normalize(((TapInsertRecordEvent) converted).getAfter()));
         } else if (original instanceof TapUpdateRecordEvent) {
             Map<String, Object> before = ((TapUpdateRecordEvent) converted).getBefore();
-            allData.put("before", null == before ? new HashMap<>() : before);
-            allData.put("after", ((TapUpdateRecordEvent) converted).getAfter());
+            allData.put("before", null == before ? new HashMap<>() : normalize(before));
+            allData.put("after", normalize(((TapUpdateRecordEvent) converted).getAfter()));
         } else if (original instanceof TapDeleteRecordEvent) {
-            allData.put("before", ((TapDeleteRecordEvent) converted).getBefore());
+            allData.put("before", normalize(((TapDeleteRecordEvent) converted).getBefore()));
             allData.put("after", new HashMap<String, Object>());
         } else {
             allData.put("before", new HashMap<String, Object>());
             allData.put("after", new HashMap<String, Object>());
         }
         return allData;
+    }
+
+    /**
+     * CUSTOM 模式使用 TapSimplify 序列化，不认识 AttunityRawNumber；
+     * 这里把浮点的原始文本转成 BigDecimal，保证 processScript 和最终 JSON 看到的是数字。
+     */
+    static Object normalize(Object value) {
+        if (value instanceof AttunityRawNumber) {
+            return new BigDecimal(((AttunityRawNumber) value).getText());
+        }
+        if (value instanceof Map) {
+            Map<Object, Object> result = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                result.put(entry.getKey(), normalize(entry.getValue()));
+            }
+            return result;
+        }
+        if (value instanceof Collection) {
+            List<Object> result = new ArrayList<>();
+            for (Object item : (Collection<?>) value) {
+                result.add(normalize(item));
+            }
+            return result;
+        }
+        return value;
     }
 
     public ProducerRecord<Object, Object> fromTapDDLEvent(TapDDLEvent ddlEvent) {
