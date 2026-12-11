@@ -15,6 +15,7 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapDate;
 import io.tapdata.entity.schema.value.*;
 import io.tapdata.kafka.KafkaConfig;
+import io.tapdata.kafka.schema_mode.numberrule.AttunityRawNumber;
 import io.tapdata.kafka.serialization.json.*;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
 import io.tapdata.util.JsonSchemaParser;
@@ -54,6 +55,7 @@ public class KafkaUtils {
         SERIALIZE_CONFIG.put(TapTimeValue.class, new TapTimeValueSerializer());
         SERIALIZE_CONFIG.put(TapYearValue.class, new TapYearValueSerializer());
         SERIALIZE_CONFIG.put(byte[].class, new BinarySerializer());
+        SERIALIZE_CONFIG.put(AttunityRawNumber.class, new AttunityRawNumberSerializer());
     }
 
     private KafkaUtils() {

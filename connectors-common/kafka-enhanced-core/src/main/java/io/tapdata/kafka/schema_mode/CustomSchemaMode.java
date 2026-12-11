@@ -24,6 +24,8 @@ import io.tapdata.kafka.AbsSchemaMode;
 import io.tapdata.kafka.IKafkaService;
 import io.tapdata.kafka.KafkaConfig;
 import io.tapdata.kafka.constants.KafkaSchemaMode;
+import io.tapdata.kafka.schema_mode.numberrule.AttunityRawNumber;
+import io.tapdata.kafka.schema_mode.numberrule.NumberRuleService;
 import io.tapdata.kit.EmptyKit;
 import io.tapdata.pdk.apis.entity.FilterResults;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
@@ -34,6 +36,7 @@ import org.apache.kafka.common.header.internals.RecordHeaders;
 import javax.script.Invocable;
 import javax.script.ScriptEngine;
 import javax.script.ScriptException;
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
@@ -48,6 +51,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
     // 跟踪所有线程创建的 ScriptEngine，连接器停止时统一关闭，避免 Hazelcast 等长生命周期线程持续持有 GraalJS Context
     private final Set<ScriptEngine> createdEngines = ConcurrentHashMap.newKeySet();
     private final String composedScript;
+    private final NumberRuleService numberRuleService;
     // 每个 topic 已观察到的字段集合（fieldName -> tapType），用于检测新增字段；只增不减
     private final Map<String, Map<String, String>> lastSchemaPerTopic = new ConcurrentHashMap<>();
 
@@ -56,6 +60,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
         KafkaConfig kafkaConfig = kafkaService.getConfig();
         String script = EmptyKit.isNotBlank(kafkaConfig.getNodeScript()) ? kafkaConfig.getNodeScript() : kafkaConfig.getConnectionScript();
         this.composedScript = script + System.lineSeparator() + initBuildInMethod();
+        this.numberRuleService = new NumberRuleService(kafkaService);
         this.scriptEngine = ThreadLocal.withInitial(this::buildScriptEngine);
         // 在构造线程上提前 eval 一次，确保脚本语法错误能在初始化阶段暴露
         this.scriptEngine.get();
@@ -248,27 +253,13 @@ public class CustomSchemaMode extends AbsSchemaMode {
     @Override
     public List<ProducerRecord<Object, Object>> fromTapEvent(TapTable table, TapEvent tapEvent) {
         Map<String, Object> record = new HashMap<>();
-        Map<String, Object> data;
-        Map<String, Object> allData = new HashMap<>();
-        DMLType op = INSERT;
-        if (tapEvent instanceof TapInsertRecordEvent) {
-            data = ((TapInsertRecordEvent) tapEvent).getAfter();
-            allData.put("before", new HashMap<String, Object>());
-            allData.put("after", data);
-        } else if (tapEvent instanceof TapUpdateRecordEvent) {
-            data = ((TapUpdateRecordEvent) tapEvent).getAfter();
-            Map<String, Object> before = ((TapUpdateRecordEvent) tapEvent).getBefore();
-            allData.put("before", null == before ? new HashMap<>() : before);
-            allData.put("after", data);
-            op = UPDATE;
-        } else if (tapEvent instanceof TapDeleteRecordEvent) {
-            data = ((TapDeleteRecordEvent) tapEvent).getBefore();
-            allData.put("before", data);
-            allData.put("after", new HashMap<String, Object>());
-            op = DELETE;
-        } else {
-            data = new HashMap<>();
-        }
+        // ATTUNITY 兼容：先按数值规则转换事件值，再交给 processScript 拼装自定义信封；
+        // Key 仍用原始事件值计算，避免规则改变路由。
+        TapEvent converted = numberRuleService.apply(table, tapEvent);
+        Map<String, Object> data = keyData(tapEvent);
+        Map<String, Object> allData = buildAllData(tapEvent, converted);
+        DMLType op = tapEvent instanceof TapUpdateRecordEvent ? UPDATE
+                : tapEvent instanceof TapDeleteRecordEvent ? DELETE : INSERT;
         String topic = topic(table, tapEvent);
         record.put("tableName", topic);
         String kafkaMessageKey = createKafkaKeyValueMap(data, table);
@@ -328,6 +319,63 @@ public class CustomSchemaMode extends AbsSchemaMode {
         }
         ProducerRecord<Object, Object> producerRecord = new ProducerRecord<>(topic, partition, tapEvent.getTime(), key, body, recordHeaders);
         return List.of(producerRecord);
+    }
+
+    static Map<String, Object> keyData(TapEvent tapEvent) {
+        if (tapEvent instanceof TapInsertRecordEvent) {
+            return ((TapInsertRecordEvent) tapEvent).getAfter();
+        }
+        if (tapEvent instanceof TapUpdateRecordEvent) {
+            return ((TapUpdateRecordEvent) tapEvent).getAfter();
+        }
+        if (tapEvent instanceof TapDeleteRecordEvent) {
+            return ((TapDeleteRecordEvent) tapEvent).getBefore();
+        }
+        return new HashMap<>();
+    }
+
+    static Map<String, Object> buildAllData(TapEvent original, TapEvent converted) {
+        Map<String, Object> allData = new HashMap<>();
+        if (original instanceof TapInsertRecordEvent) {
+            allData.put("before", new HashMap<String, Object>());
+            allData.put("after", normalize(((TapInsertRecordEvent) converted).getAfter()));
+        } else if (original instanceof TapUpdateRecordEvent) {
+            Map<String, Object> before = ((TapUpdateRecordEvent) converted).getBefore();
+            allData.put("before", null == before ? new HashMap<>() : normalize(before));
+            allData.put("after", normalize(((TapUpdateRecordEvent) converted).getAfter()));
+        } else if (original instanceof TapDeleteRecordEvent) {
+            allData.put("before", normalize(((TapDeleteRecordEvent) converted).getBefore()));
+            allData.put("after", new HashMap<String, Object>());
+        } else {
+            allData.put("before", new HashMap<String, Object>());
+            allData.put("after", new HashMap<String, Object>());
+        }
+        return allData;
+    }
+
+    /**
+     * CUSTOM 模式使用 TapSimplify 序列化，不认识 AttunityRawNumber；
+     * 这里把浮点的原始文本转成 BigDecimal，保证 processScript 和最终 JSON 看到的是数字。
+     */
+    static Object normalize(Object value) {
+        if (value instanceof AttunityRawNumber) {
+            return new BigDecimal(((AttunityRawNumber) value).getText());
+        }
+        if (value instanceof Map) {
+            Map<Object, Object> result = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                result.put(entry.getKey(), normalize(entry.getValue()));
+            }
+            return result;
+        }
+        if (value instanceof Collection) {
+            List<Object> result = new ArrayList<>();
+            for (Object item : (Collection<?>) value) {
+                result.add(normalize(item));
+            }
+            return result;
+        }
+        return value;
     }
 
     public ProducerRecord<Object, Object> fromTapDDLEvent(TapDDLEvent ddlEvent) {
