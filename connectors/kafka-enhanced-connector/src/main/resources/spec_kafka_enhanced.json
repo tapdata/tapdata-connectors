@@ -228,7 +228,7 @@
               }
             },
             "dependencies": [
-              "schemaMode"
+              ".schemaMode"
             ]
           }
         },
@@ -893,31 +893,17 @@
             {"label": "${schemaModeCustom}", "value": "CUSTOM"}
           ],
           "x-index": 60,
-          "x-reactions": [
-            {
-              "fulfill": {
-                "state": {
-                  "visible": "{{$deps[0]!=='source' && $deps[1].length}}"
-                }
-              },
-              "dependencies": [
-                "__TAPDATA.connection_type",
-                "$inputs"
-              ]
-            },
-            {
-              "target": "numberOutputRule",
-              "dependencies": [
-                "schemaMode"
-              ],
-              "fulfill": {
-                "state": {
-                  "visible": "{{$deps[0]==='STANDARD_JSON' || $deps[0]==='CUSTOM'}}",
-                  "value": "{{($deps[0]==='STANDARD_JSON' || $deps[0]==='CUSTOM') ? ($values.numberOutputRule || 'DEFAULT') : 'DEFAULT'}}"
-                }
+          "x-reactions": {
+            "fulfill": {
+              "state": {
+                "visible": "{{$deps[0]!=='source' && $deps[1].length}}"
               }
-            }
-          ]
+            },
+            "dependencies": [
+              "__TAPDATA.connection_type",
+              "$inputs"
+            ]
+          }
         },
         "numberOutputRule": {
           "type": "string",
@@ -940,7 +926,7 @@
               }
             },
             "dependencies": [
-              "schemaMode"
+              ".schemaMode"
             ]
           }
         },
