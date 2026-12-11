@@ -77,17 +77,20 @@ public class DbKit {
      * @return List<String>
      */
     public static List<String> getColumnsFromResultSet(ResultSet resultSet) throws SQLException {
-        //get all column names
+        return getColumnsFromResultSet(resultSet, Collections.emptySet());
+    }
+
+    public static List<String> getColumnsFromResultSet(ResultSet resultSet, Set<String> schemaColumns) throws SQLException {
         List<String> columnNames = new ArrayList<>();
-        ResultSetMetaData resultSetMetaData = resultSet.getMetaData();
-        for (int i = 1; i <= resultSetMetaData.getColumnCount(); i++) {
-            String[] columnNameArr = resultSetMetaData.getColumnLabel(i).split("\\.");
-            if (columnNameArr.length == 1) {
-                columnNames.add(resultSetMetaData.getColumnLabel(i));
+        ResultSetMetaData metadata = resultSet.getMetaData();
+        for (int i = 1; i <= metadata.getColumnCount(); i++) {
+            String label = metadata.getColumnLabel(i);
+            if (schemaColumns.contains(label)) {
+                columnNames.add(label);
                 continue;
             }
-            String substring = columnNameArr[columnNameArr.length - 1];
-            columnNames.add(substring);
+            String[] parts = label.split("\\.");
+            columnNames.add(parts.length > 1 ? parts[parts.length - 1] : label);
         }
         return columnNames;
     }
