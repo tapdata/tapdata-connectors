@@ -4,6 +4,8 @@ import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.entity.simplify.TapSimplify;
+import io.tapdata.kafka.schema_mode.numberrule.AttunityRawNumber;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -58,6 +60,18 @@ class CustomSchemaModeDataTest {
 
         assertEquals("43", ((Map<?, ?>) allData.get("after")).get("v"));
         assertEquals("43", ((Map<?, ?>) allData.get("before")).get("v"));
+    }
+
+    @Test
+    void shouldNormalizeRawNumberBeforeCustomSerialization() {
+        Map<String, Object> allData = CustomSchemaMode.buildAllData(
+                event(0, new BigDecimal("1.1")), event(0, new AttunityRawNumber("1.1")));
+
+        Object value = ((Map<?, ?>) allData.get("after")).get("v");
+        assertInstanceOf(BigDecimal.class, value);
+        String json = TapSimplify.toJson(allData);
+        assertTrue(json.contains("\"v\":1.1"), json);
+        assertFalse(json.contains("\"text\""), json);
     }
 
     @Test
