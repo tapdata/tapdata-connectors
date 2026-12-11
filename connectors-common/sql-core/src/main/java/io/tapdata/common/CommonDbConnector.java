@@ -767,7 +767,7 @@ public abstract class CommonDbConnector extends ConnectorBase {
         jdbcContext.query(sql, resultSet -> {
             List<TapEvent> tapEvents = list();
             //get all column names
-            List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet);
+            List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet, tapTable.getNameFieldMap().keySet());
             try {
                 while (isAlive() && resultSet.next()) {
                     DataMap dataMap = DbKit.getRowFromResultSet(resultSet, columnNames);
@@ -866,7 +866,7 @@ public abstract class CommonDbConnector extends ConnectorBase {
                                     jdbcContext.query(splitSql, resultSet -> {
                                         List<TapEvent> tapEvents = list();
                                         //get all column names
-                                        List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet);
+                                        List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet, tapTable.getNameFieldMap().keySet());
                                         while (resultSet.next()) {
                                             if (!isAlive()) {
                                                 return;
