@@ -10,6 +10,7 @@ import io.tapdata.entity.simplify.TapSimplify;
 import io.tapdata.kafka.AbsSchemaMode;
 import io.tapdata.kafka.IKafkaService;
 import io.tapdata.kafka.constants.KafkaSchemaMode;
+import io.tapdata.kafka.schema_mode.numberrule.NumberRuleService;
 import io.tapdata.kafka.serialization.StandardDeserializer;
 import io.tapdata.kafka.serialization.StandardSerializer;
 import io.tapdata.kafka.utils.KafkaUtils;
@@ -35,9 +36,15 @@ public class StandardJsonSchemaMode extends AbsSchemaMode {
 
     private StandardSerializer serializer = new StandardSerializer();
     private StandardDeserializer deserializer = new StandardDeserializer();
+    /**
+     * 数值类型输出规则（TAP-13399）：默认关闭，仅当节点配置 numberOutputRule=ATTUNITY 时生效。
+     * 只作用于"送给序列化器的副本"，Key 与分区仍用原始值计算。
+     */
+    private final NumberRuleService numberRuleService;
 
     public StandardJsonSchemaMode(IKafkaService kafkaService) {
         super(KafkaSchemaMode.STANDARD_JSON, kafkaService);
+        this.numberRuleService = new NumberRuleService(kafkaService);
     }
 
     public void sampleOneSchema(String table, TapTable sampleTable) {
@@ -86,7 +93,7 @@ public class StandardJsonSchemaMode extends AbsSchemaMode {
         } else {
             throw new NotSupportedException(String.format("TapEvent type '%s'", tapEvent.getClass().getName()));
         }
-        return List.of(new ProducerRecord<>(topic, computePartition(createKafkaKey(data, table), kafkaService.getConfig().getNodePartitionSize()), ts, createKafkaKeyValueMap(data, table), new String(serializer.serialize(topic, tapEvent)), headers));
+        return List.of(new ProducerRecord<>(topic, computePartition(createKafkaKey(data, table), kafkaService.getConfig().getNodePartitionSize()), ts, createKafkaKeyValueMap(data, table), new String(serializer.serialize(topic, numberRuleService.apply(table, tapEvent))), headers));
     }
 
     public ProducerRecord<Object, Object> fromTapDDLEvent(TapDDLEvent ddlEvent) {

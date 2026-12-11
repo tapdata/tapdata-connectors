@@ -228,7 +228,7 @@
               }
             },
             "dependencies": [
-              "schemaMode"
+              ".schemaMode"
             ]
           }
         },
@@ -905,6 +905,31 @@
             ]
           }
         },
+        "numberOutputRule": {
+          "type": "string",
+          "title": "${numberOutputRule}",
+          "x-decorator": "FormItem",
+          "x-decorator-props": {
+            "tooltip": "${numberOutputRuleTip}"
+          },
+          "x-component": "Select",
+          "default": "DEFAULT",
+          "enum": [
+            {"label": "${numberOutputRuleDefault}", "value": "DEFAULT"},
+            {"label": "${numberOutputRuleAttunity}", "value": "ATTUNITY"}
+          ],
+          "x-index": 61,
+          "x-reactions": {
+            "fulfill": {
+              "state": {
+                "visible": "{{$deps[0]==='STANDARD_JSON' || $deps[0]==='CUSTOM'}}"
+              }
+            },
+            "dependencies": [
+              ".schemaMode"
+            ]
+          }
+        },
         "compatibility": {
           "type": "void",
           "title": "${compatibility}",
@@ -1044,6 +1069,10 @@
       "schemaModeCanal": "Canal",
       "schemaModeDebezium": "Debezium",
       "schemaModeFlinkCDC": "Flink CDC",
+      "numberOutputRule": "Numeric output rule",
+      "numberOutputRuleTip": "ATTUNITY: DECIMAL/NUMERIC/MONEY/SMALLMONEY are written as fixed-point strings (source scale preserved, trailing zeros kept, no scientific notation); integers, floats, booleans and text keep their original types. Consumers must parse these fields as strings. Applies to Standard JSON and Custom structure modes only. Validate on an isolated topic before switching.",
+      "numberOutputRuleDefault": "Default rule",
+      "numberOutputRuleAttunity": "Attunity compatible",
       "serialization": "Serializer",
       "keySerialization": "Key serializer",
       "valueSerialization": "Value serializer",
@@ -1136,6 +1165,10 @@
       "schemaModeCanal": "Canal",
       "schemaModeDebezium": "Debezium",
       "schemaModeFlinkCDC": "Flink CDC",
+      "numberOutputRule": "数值类型输出规则",
+      "numberOutputRuleTip": "Attunity 兼容：DECIMAL/NUMERIC/MONEY/SMALLMONEY 输出为定点字符串（按源精度保留小数位与尾零、禁用科学计数法）；整数、浮点、布尔与文本保持原类型。仅支持标准JSON结构与自定义结构；下游需按字符串解析，切换前请用隔离 Topic 验证。",
+      "numberOutputRuleDefault": "默认规则",
+      "numberOutputRuleAttunity": "Attunity 兼容",
       "serialization": "序列器",
       "keySerialization": "键序列器",
       "valueSerialization": "值序列器",
@@ -1228,6 +1261,10 @@
       "schemaModeCanal": "Canal",
       "schemaModeDebezium": "Debezium",
       "schemaModeFlinkCDC": "Flink CDC",
+      "numberOutputRule": "數值類型輸出規則",
+      "numberOutputRuleTip": "Attunity 相容：DECIMAL/NUMERIC/MONEY/SMALLMONEY 輸出為定點字串（依來源精度保留小數位與尾零、停用科學記號）；整數、浮點、布林與文字維持原類型。僅支援標準JSON結構與自訂結構；下游需以字串解析，切換前請用隔離 Topic 驗證。",
+      "numberOutputRuleDefault": "預設規則",
+      "numberOutputRuleAttunity": "Attunity 相容",
       "serialization": "序列器",
       "keySerialization": "鍵序列器",
       "valueSerialization": "值序列器",

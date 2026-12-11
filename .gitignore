@@ -46,3 +46,5 @@ build/
 
 cacheData/
 */dist
+
+connectors/kafka-enhanced-connector/doc
