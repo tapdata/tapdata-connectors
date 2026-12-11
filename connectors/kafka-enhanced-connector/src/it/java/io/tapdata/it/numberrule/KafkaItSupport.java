@@ -261,7 +261,11 @@ public final class KafkaItSupport implements AutoCloseable {
         return row;
     }
 
-    private static String brokers() {
+    /**
+     * 与 {@link AttunityNumberRuleIT} 共用同一套 broker 解析顺序（属性 → 环境变量 → DBForge → 配置文件），
+     * 供其它 IT 套件复用，避免出现第二套连接配置来源。
+     */
+    public static String brokers() {
         String property = System.getProperty(BROKER_PROPERTY);
         if (notBlank(property)) {
             return property.trim();
