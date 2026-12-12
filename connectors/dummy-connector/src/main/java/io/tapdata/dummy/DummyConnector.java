@@ -84,6 +84,9 @@ public class DummyConnector extends ConnectorBase {
         connectorFunctions.supportBatchRead(this::supportBatchRead);
         // support incremental sync
         connectorFunctions.supportStreamRead(this::supportStreamRead);
+        if (getClass() == DummyConnector.class) {
+            connectorFunctions.supportCdcEventCapabilities(DummyCdcCapabilityProbe::probe);
+        }
         connectorFunctions.supportTimestampToStreamOffset(this::supportTimestampToStreamOffset);
         // target DDL
 //        connectorFunctions.supportCreateTable(this::supportCreateTable);
