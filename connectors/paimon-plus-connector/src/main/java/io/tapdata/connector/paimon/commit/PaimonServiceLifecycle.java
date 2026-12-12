@@ -110,6 +110,30 @@ public final class PaimonServiceLifecycle {
         }
     }
 
+    /**
+     * H1: Bounded quiescence wait allowing the close worker to observe STOP timeout expiration
+     * periodically instead of parking forever in {@link Object#wait()}.
+     */
+    public synchronized boolean awaitQuiescence(long timeoutMillis) throws InterruptedException {
+        if (isQuiescentLocked()) {
+            return true;
+        }
+        if (timeoutMillis <= 0L) {
+            return false;
+        }
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!isQuiescentLocked()) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                return false;
+            }
+            long millis = remainingNanos / 1_000_000L;
+            int nanos = (int) (remainingNanos % 1_000_000L);
+            wait(millis, nanos);
+        }
+        return true;
+    }
+
     public synchronized boolean isQuiescent() {
         return isQuiescentLocked();
     }

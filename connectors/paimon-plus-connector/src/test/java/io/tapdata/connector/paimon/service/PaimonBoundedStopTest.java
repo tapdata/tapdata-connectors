@@ -169,19 +169,17 @@ class PaimonBoundedStopTest {
     }
 
     @Test void ignoredInterruptMustKeepSpillUntilPhysicalExitThenAllowCleanupRecovery() throws Exception {
-        Fixture f = new Fixture(10, 1, 2);
+        Fixture f = new Fixture(3, 1, 2);
         Table t = f.table();
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         Future<CompactResult> future = t.lifecycle.compactionExecutor().submit(task(entered, release, false));
-        when(t.writer.prepareFinalCommit(anyLong())).thenAnswer(i -> { future.get(); return Collections.emptyList(); });
         assertTrue(entered.await(3, TimeUnit.SECONDS));
         f.start();
         try {
-            f.awaitPhase("FINAL_PREPARE");
-            f.advance(1);
+            f.awaitPhase("WAIT_COMPACTION");
             awaitCondition(future::isCancelled);
             assertFalse(t.lifecycle.isTerminated());
-            f.advance(2);
+            f.advance(3);
             f.joinFailedRetained();
             verify(t.writer, never()).close();
             verify(t.io, never()).close();
@@ -197,22 +195,20 @@ class PaimonBoundedStopTest {
         } finally { release.countDown(); }
     }
 
-    @Test void cooperativeCancellationMustDiscardFinalAttemptAndCloseOnlyAfterExit() throws Exception {
+    @Test void cooperativeCancellationMustDiscardCompactionAndCloseOnlyAfterExit() throws Exception {
         Fixture f = new Fixture(10, 1, 2);
         Table t = f.table();
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
-        Future<CompactResult> future = t.lifecycle.compactionExecutor().submit(task(entered, release, true));
-        when(t.writer.prepareFinalCommit(anyLong())).thenAnswer(i -> { future.get(); return Collections.emptyList(); });
+        t.lifecycle.compactionExecutor().submit(task(entered, release, true));
         doAnswer(i -> { assertTrue(t.lifecycle.isTerminated()); return null; }).when(t.io).close();
         assertTrue(entered.await(3, TimeUnit.SECONDS));
         f.start();
         try {
-            f.awaitPhase("FINAL_PREPARE");
-            f.advance(1);
             f.caller.join(3000);
             assertFalse(f.caller.isAlive());
             assertNull(f.error.get());
             assertEquals(1, f.control().terminal().discardedTables);
+            verify(t.writer, never()).prepareFinalCommit(anyLong());
             verify(t.committer, never()).commit(anyLong(), anyList());
             verify(t.writer).close();
             verify(t.io).close();
@@ -278,22 +274,21 @@ class PaimonBoundedStopTest {
         } finally { release.countDown(); }
     }
 
-    @Test void admittedFinalCommitMustKeepExactPendingAndRefuseLateStateSaveOrRetry() throws Exception {
+    @Test void blockedBusinessDrainCommitMustKeepExactPendingAndRefuseLateStateSaveOrRetry() throws Exception {
         Fixture f = new Fixture(10, 1, 2);
         Table t = f.table();
+        ((io.tapdata.connector.paimon.commit.PaimonMicroBatchCoordinator) get(f.service, "microBatchCoordinator"))
+                .acceptInitial("default.a", 1);
         org.apache.paimon.table.sink.CommitMessage message = compactionMessage();
         java.util.List<org.apache.paimon.table.sink.CommitMessage> messages = Collections.singletonList(message);
-        when(t.writer.prepareFinalCommit(anyLong())).thenReturn(messages);
+        when(t.writer.prepareCommit(0)).thenReturn(messages);
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
         doAnswer(i -> { entered.countDown(); await(release); throw new RuntimeException("late response lost"); })
                 .when(t.committer).commit(0, messages);
         f.start();
         try {
             assertTrue(entered.await(3, TimeUnit.SECONDS));
-            f.advance(2); Thread.sleep(80);
-            assertFalse(f.control().isRetained(), "final commit 已准入，normal timer 不能再取消");
-            assertNull(f.control().pollCancellation());
-            f.advance(8); f.joinFailedRetained();
+            f.advance(10); f.joinFailedRetained();
             release.countDown(); f.worker().join(3000);
             assertTrue(t.context.hasPendingCommit());
             verify(t.committer, times(1)).commit(0, messages);
@@ -303,18 +298,16 @@ class PaimonBoundedStopTest {
         } finally { release.countDown(); }
     }
 
-    @Test void cancellationWinningAfterNonEmptyPrepareMustNeverCommitMessages() throws Exception {
+    @Test void stopNeverInvokesPrepareFinalCommitAndCancelsQueuedCompaction() throws Exception {
         Fixture f = new Fixture(10, 1, 2); Table t = f.table();
         CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
-        when(t.writer.prepareFinalCommit(anyLong())).thenAnswer(i -> {
-            entered.countDown(); await(release); return Collections.singletonList(compactionMessage());
-        });
+        t.lifecycle.compactionExecutor().submit(task(entered, release, true));
+        assertTrue(entered.await(3, TimeUnit.SECONDS));
         f.start();
         try {
-            assertTrue(entered.await(3, TimeUnit.SECONDS)); f.advance(1);
-            awaitCondition(() -> t.lifecycle.compactionExecutor().isShutdown());
-            release.countDown(); f.caller.join(3000);
+            f.caller.join(3000);
             assertFalse(f.caller.isAlive()); assertNull(f.error.get());
+            verify(t.writer, never()).prepareFinalCommit(anyLong());
             verify(t.committer, never()).commit(anyLong(), anyList());
             assertEquals(1, f.control().terminal().discardedTables);
         } finally { release.countDown(); }

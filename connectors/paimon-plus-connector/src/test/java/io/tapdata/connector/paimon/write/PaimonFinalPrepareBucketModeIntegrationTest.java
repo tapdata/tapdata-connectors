@@ -96,19 +96,11 @@ class PaimonFinalPrepareBucketModeIntegrationTest {
 
             assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS,
                     fixture.context.closeForStop(true, phase -> { }));
-            assertEquals(1, fixture.strategy.finalPrepareCalls.get(),
-                    "通过真实模式策略的最终准备入口执行一次，不能绕过模式钩子");
-            assertNotNull(fixture.strategy.finalMessages);
-            for (CommitMessage message : fixture.strategy.finalMessages) {
-                CommitMessageImpl nativeMessage = assertInstanceOf(CommitMessageImpl.class, message);
-                assertTrue(nativeMessage.newFilesIncrement().isEmpty(),
-                        mode + " 最终 DataIncrement 的 data/changelog/index 全部必须为空");
-                assertTrue(nativeMessage.isEmpty(), "单轮业务已提交，没有额外 Compaction 结果");
-            }
-            assertFalse(PaimonNativeWriteAccess.hasFinalCompaction(fixture.strategy.finalMessages));
+            assertEquals(0, fixture.strategy.finalPrepareCalls.get(),
+                    "STOP 不再强制执行停机专有 prepareFinalCommit(true)，直接安全退出");
             assertEquals(businessSnapshot,
                     fixture.table.latestSnapshot().orElseThrow(AssertionError::new).id(),
-                    "完全空的最终准备不能触发原生空 APPEND");
+                    "停机不得触发额外空 APPEND 或停机专有快照");
             assertEquals(expectedRows, readRows(fixture.table, mode));
             assertEquals(1L, fixture.savedIdentifier.get(), "最终空结果不推进持久化提交标识");
             assertEquals(1, fixture.stateSaves.get());

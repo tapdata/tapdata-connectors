@@ -107,6 +107,19 @@ public final class PaimonStopController {
         return started ? Math.max(0, totalNanos - (now() - startedNanos)) : totalNanos;
     }
 
+    /**
+     * Required #5: True once STOP has entered the cancellation grace window while still awaiting
+     * ingress/DRAIN, so supervision can proactively broadcast compaction cancellation across
+     * tables blocked on Paimon sorted-run thresholds before exhausting the total STOP budget.
+     */
+    public boolean shouldEscalateDrainCancellation() {
+        if (!started || frozen || finished) {
+            return false;
+        }
+        long elapsed = now() - startedNanos;
+        return elapsed >= finalNanos || remainingNanos() <= graceNanos;
+    }
+
     public boolean expired() {
         synchronized (gate) {
             return expiredLocked();
@@ -162,6 +175,7 @@ public final class PaimonStopController {
     }
 
     public FinalAttempt beginFinal(String table, long identifier, PaimonCompactionLifecycle lifecycle) {
+        FinalAttempt previous;
         FinalAttempt attempt;
         synchronized (gate) {
             if (frozen) { throw new FrozenException("Recovery cannot prepare commits", failure); }
@@ -169,12 +183,22 @@ public final class PaimonStopController {
             if (finalAttempt != null && !finalAttempt.terminated) {
                 throw new IllegalStateException("Previous final attempt is not terminated");
             }
+            previous = finalAttempt;
             long allowance = Math.min(finalNanos, Math.max(0, remainingNanos() - graceNanos));
             attempt = new FinalAttempt(this, table, identifier, now(), allowance, lifecycle);
             finalAttempt = attempt;
         }
-        // executor 注册不持有控制锁；ready 发布前 supervisor 不向未绑定 executor 发取消。
-        if (lifecycle != null) { lifecycle.beginFinal(attempt); }
+        // H8: executor 注册失败时回滚 finalAttempt，避免残留未终止 attempt 阻断后续表清理。
+        try {
+            if (lifecycle != null) { lifecycle.beginFinal(attempt); }
+        } catch (RuntimeException | Error registrationFailure) {
+            synchronized (gate) {
+                if (finalAttempt == attempt) {
+                    finalAttempt = previous;
+                }
+            }
+            throw registrationFailure;
+        }
         attempt.ready = true;
         return attempt;
     }
@@ -254,13 +278,14 @@ public final class PaimonStopController {
             if (finished) { return; }
             frozen = true;
             if (failure == null) { failure = Objects.requireNonNull(cause); }
-            else if (cause instanceof StopTimeoutException) { failure = PaimonFailures.append(failure, cause); }
+            else { failure = PaimonFailures.append(failure, Objects.requireNonNull(cause)); }
         }
         // 强引用登记先于 finished/countDown；ConcurrentHashMap 操作不调用原生 IO。
         PaimonStopResources.retain(this, this.resourceRoot == null ? resourceRoot : this.resourceRoot);
         synchronized (gate) {
             if (!finished) {
-                terminal = new Terminal(progress, failure, true, now() - startedNanos, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
+                long elapsed = started ? now() - startedNanos : 0L;
+                terminal = new Terminal(progress, failure, true, elapsed, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
                 finished = true;
             }
         }
@@ -272,7 +297,8 @@ public final class PaimonStopController {
         synchronized (gate) {
             if (finished || frozen) { return; }
             if (failure == null) { failure = cause; }
-            terminal = new Terminal(progress, failure, false, now() - startedNanos, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
+            long elapsed = started ? now() - startedNanos : 0L;
+            terminal = new Terminal(progress, failure, false, elapsed, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
             finished = true;
         }
         completed.countDown();

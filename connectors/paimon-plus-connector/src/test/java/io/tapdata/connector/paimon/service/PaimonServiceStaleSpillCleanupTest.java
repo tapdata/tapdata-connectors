@@ -75,7 +75,7 @@ class PaimonServiceStaleSpillCleanupTest {
     }
 
     @Test
-    void canonicalAliasesMustDeduplicateWithoutFollowingSymlinkRoots() throws Exception {
+    void canonicalAliasesAndSymlinkRootsMustDeduplicateAndReclaimOrphans() throws Exception {
         PaimonConfig config = new PaimonConfig(); config.setDatabase("default");
         PaimonService service = new PaimonService(config, mock(Log.class));
         Method collect = PaimonService.class.getDeclaredMethod("collectTmpDirRoots", String.class, java.util.Set.class);
@@ -84,10 +84,14 @@ class PaimonServiceStaleSpillCleanupTest {
         Path child = Files.createDirectory(tempDir.resolve("child"));
         collect.invoke(service, tempDir.toString(), roots);
         collect.invoke(service, child.resolve("..").toString(), roots);
-        org.junit.jupiter.api.Assertions.assertEquals(Collections.singleton(tempDir.toFile().getCanonicalPath()), roots);
+        org.junit.jupiter.api.Assertions.assertEquals(Collections.singleton(tempDir.toRealPath().toString()), roots);
+        // F6: Symlinked configured roots (like /tmp -> /private/tmp) must resolve to toRealPath()
+        // matching PaimonSpillLease.normalizeRoots() so startup reclaim covers them.
         Path link = Files.createSymbolicLink(tempDir.resolve("linked-root"), child);
         collect.invoke(service, link.toString(), roots);
-        org.junit.jupiter.api.Assertions.assertEquals(1, roots.size(), "不能通过 canonicalize 绕过 symlink 拒绝策略");
+        org.junit.jupiter.api.Assertions.assertTrue(roots.contains(child.toRealPath().toString()),
+                "符号链接配置的根目录必须解析到真实路径以对齐写入端 normalizeRoots");
+        org.junit.jupiter.api.Assertions.assertEquals(2, roots.size());
     }
 
     @Test

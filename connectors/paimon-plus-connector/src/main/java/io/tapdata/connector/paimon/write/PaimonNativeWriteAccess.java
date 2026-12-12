@@ -83,4 +83,39 @@ public final class PaimonNativeWriteAccess {
         }
         return nonEmpty;
     }
+
+    /**
+     * Cascade-3 防护：计算可安全删除的新建未提交数据文件集合。
+     *
+     * <p>Apache Paimon 1.3.2 {@code FileStoreCommitImpl#abort}（第 654-669 行）直接删除
+     * {@code compactAfter} 全部文件而未剔除同时出现在 {@code compactBefore} 中的升级（upgrade）文件，
+     * 直接调用会误删历史已提交快照的存活数据文件。本方法严格计算
+     * {@code newFiles ∪ newFilesChangelog ∪ (compactAfter \ compactBefore) ∪ compactChangelog}，
+     * 绝不返回任何历史快照仍在引用的升级文件。
+     */
+    public static List<org.apache.paimon.io.DataFileMeta> safeDeletableUncommittedFiles(List<CommitMessage> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<org.apache.paimon.io.DataFileMeta> deletable = new ArrayList<>();
+        for (CommitMessage message : messages) {
+            if (!(message instanceof CommitMessageImpl)) {
+                throw new IllegalArgumentException("Paimon message type drift: expected CommitMessageImpl");
+            }
+            CommitMessageImpl impl = (CommitMessageImpl) message;
+            deletable.addAll(impl.newFilesIncrement().newFiles());
+            deletable.addAll(impl.newFilesIncrement().changelogFiles());
+            java.util.Set<String> upgradedBeforeNames = new java.util.HashSet<>();
+            for (org.apache.paimon.io.DataFileMeta before : impl.compactIncrement().compactBefore()) {
+                upgradedBeforeNames.add(before.fileName());
+            }
+            for (org.apache.paimon.io.DataFileMeta after : impl.compactIncrement().compactAfter()) {
+                if (!upgradedBeforeNames.contains(after.fileName())) {
+                    deletable.add(after);
+                }
+            }
+            deletable.addAll(impl.compactIncrement().changelogFiles());
+        }
+        return deletable;
+    }
 }

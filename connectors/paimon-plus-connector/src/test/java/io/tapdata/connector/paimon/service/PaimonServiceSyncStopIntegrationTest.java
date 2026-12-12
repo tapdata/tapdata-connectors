@@ -167,24 +167,13 @@ class PaimonServiceSyncStopIntegrationTest {
         assertTrue(fixture.compaction.compactionExecutor().isTerminated(),
                 "Service 返回前必须取得真实 executor termination");
         Snapshot finalSnapshot = latestSnapshot(fixture.table);
-        // Paimon 1.3.2 StreamWriteBuilderImpl.newCommit 使用 ignoreEmptyCommit(false)：
-        // 仅 Compaction 的一次 commit 原生生成空 APPEND，再生成 COMPACT，identifier 相同。
-        // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/table/sink/StreamWriteBuilderImpl.java#L76
-        // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L323-L405
-        assertEquals(businessSnapshot + 2L, finalSnapshot.id());
-        Snapshot emptyAppend = fixture.table.snapshotManager().snapshot(businessSnapshot + 1L);
-        assertEquals(Snapshot.CommitKind.APPEND, emptyAppend.commitKind());
-        assertEquals(3L, emptyAppend.commitIdentifier());
-        assertEquals(emptyAppend.commitIdentifier(), finalSnapshot.commitIdentifier());
-        assertEquals(emptyAppend.commitUser(), finalSnapshot.commitUser());
-        assertTrue(fixture.table.manifestListReader().read(emptyAppend.deltaManifestList()).isEmpty(),
-                "最终 APPEND 不能携带任何新业务 data delta");
-        assertEquals(Long.valueOf(0L), emptyAppend.deltaRecordCount());
-        assertEquals(Snapshot.CommitKind.COMPACT, finalSnapshot.commitKind());
-        assertEquals(1, activeFiles(fixture.table));
+        // 取消停机强制 Compaction 后，STOP 不再追加停机专有空 APPEND/COMPACT 快照，
+        // 保留已确认业务快照与全部可读文件，不推进 commit identifier。
+        assertEquals(businessSnapshot, finalSnapshot.id());
+        assertEquals(3, activeFiles(fixture.table));
         assertEquals(1, fixture.io.closeCount.get());
-        assertEquals(4L, fixture.savedIdentifier.get(), "最终 envelope 只推进原生 commit identifier");
-        assertEquals(0, fixture.offsetCallbacks.get(), "纯 Compaction 最终提交不得产生 PDK offset callback");
+        assertEquals(3L, fixture.savedIdentifier.get(), "取消停机压缩不得额外推进持久化 commit identifier");
+        assertEquals(0, fixture.offsetCallbacks.get(), "停机压缩清理不得产生 PDK offset callback");
         for (String spillDirectory : fixture.spillDirectories) {
             File directory = new File(spillDirectory);
             assertFalse(directory.exists(), "结束后 Spill 目录必须删除：" + directory);

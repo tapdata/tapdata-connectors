@@ -105,13 +105,23 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
     protected void doWrite(InternalRow row) throws Exception {
         emittedRows.clear();
         try {
+            org.apache.paimon.types.RowKind originalKind = row.getRowKind();
             stopScope.run("process global index input", () -> assigner.processInput(row));
             for (BucketedRow emitted : emittedRows) {
-                // GlobalIndexAssigner synthesizes cross-partition DELETE rows by copying the
-                // incoming row and changing only InternalRow.RowKind. RowKindGenerator later
-                // trusts the configured rowkind field, so keep both representations consistent.
+                // Critical #3 (Round 2): GlobalIndexAssigner's UseOldExistingProcessor projects
+                // cross-partition PARTIAL_UPDATE/AGGREGATE rows (including incoming DELETE!) via
+                // setPartition.apply(newRow, previousPart) into a fresh GenericRow defaulting to
+                // RowKind.INSERT. Preserve emissions already marked DELETE and restore incoming
+                // non-INSERT kinds (UPDATE_AFTER, DELETE, etc.) whenever Paimon projected to INSERT.
+                org.apache.paimon.types.RowKind effectiveKind = emitted.row.getRowKind();
+                if (effectiveKind == org.apache.paimon.types.RowKind.INSERT
+                        && originalKind != org.apache.paimon.types.RowKind.INSERT
+                        && emitted.row != row) {
+                    emitted.row.setRowKind(originalKind);
+                    effectiveKind = originalKind;
+                }
                 PaimonRowKindField.apply(
-                        writeSemanticContract(), emitted.row, emitted.row.getRowKind());
+                        writeSemanticContract(), emitted.row, effectiveKind);
                 stopScope.run("write global index emission", () -> delegate.write(emitted.row, emitted.bucket));
             }
         } finally {
@@ -121,7 +131,7 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
 
     @Override
     protected void closeModeResources() throws Exception {
-        stopScope.run("close global index assigner", assigner::close);
+        assigner.close();
     }
 
     private static final class BucketedRow {

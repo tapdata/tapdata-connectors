@@ -313,17 +313,13 @@ class PaimonNativeStopContractTest {
                 }
             }
 
-            // Spec S02/S08：业务已确认且 Compaction 已完成，close 必须收集并提交最后的
-            // Compaction increment。旧 close 直接清理，没有这个 Snapshot，此断言应先 RED。
+            // 新契约：STOP 不再强制提交停机专有 Compaction，业务快照与数据保持不变，
+            // 未提交的压缩产出由 MergeTreeWriter.close() 安全清理（仅删除 compactAfter \ compactBefore）。
             context.closeForStop(true, phase -> {});
             Snapshot finalSnapshot = latestSnapshot(table);
-            // StreamWriteBuilderImpl.newCommit:76 设置 ignoreEmptyCommit(false)，纯 Compaction
-            // 的同一 envelope 先产生空 APPEND 再 COMPACT；完全无结果时连接器才不调用 commit。
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/table/sink/StreamWriteBuilderImpl.java#L76
-            assertEquals(businessSnapshotId + 2L, finalSnapshot.id(),
-                    "停止必须提交零业务行的最终 Compaction，不能直接丢弃成功结果");
-            assertEquals(Snapshot.CommitKind.COMPACT, finalSnapshot.commitKind());
-            assertEquals(1, activeFileCount(table));
+            assertEquals(businessSnapshotId, finalSnapshot.id(),
+                    "取消停机强制 Compaction 后，STOP 不应追加停机专有快照");
+            assertEquals(3, activeFileCount(table), "历史业务数据文件必须完整保留可读");
             assertEquals(1, io.closeCount());
             for (File directory : io.spillingDirectories()) {
                 assertFalse(directory.exists(), "完整停止后释放真实 Spill 目录");
