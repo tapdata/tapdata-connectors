@@ -11,7 +11,7 @@ import java.util.Set;
 
 /** Selects streamRead coverage for the MySQL high-performance CDC configuration. */
 final class MySQLCdcOnlyCondition implements ExecutionCondition {
-    private static final Set<String> ALLOWED_CAPABILITIES = Set.of("streamRead", "getStreamOffset");
+    private static final Set<String> ALLOWED_CAPABILITIES = Set.of("streamRead", "getStreamOffset", "cdcEventCapabilities");
 
     @Override
     public ConditionEvaluationResult evaluateExecutionCondition(ExtensionContext context) {
