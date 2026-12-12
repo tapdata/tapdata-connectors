@@ -510,6 +510,9 @@ public class MongodbConnector extends ConnectorBase {
 	 */
 	@Override
 	public void registerCapabilities(ConnectorFunctions connectorFunctions, TapCodecsRegistry codecRegistry) {
+		if (getClass() == MongodbConnector.class) {
+			connectorFunctions.supportCdcEventCapabilities(MongodbCdcCapabilityProbe::probe);
+		}
 		connectorFunctions.supportMemoryFetcher(this::memoryFetcher);
 		connectorFunctions.supportWriteRecord(this::writeRecord);
 		connectorFunctions.supportQueryByAdvanceFilter(this::queryByAdvanceFilter);
@@ -1419,7 +1422,7 @@ public class MongodbConnector extends ConnectorBase {
 		mongodbExecuteCommandFunction.setLog(connectionContext.getLog());
 	}
 
-	private static boolean isExplicitBooleanTrue(DataMap nodeConfig, String key) {
+	static boolean isExplicitBooleanTrue(DataMap nodeConfig, String key) {
 		if (nodeConfig == null || !nodeConfig.containsKey(key)) {
 			return false;
 		}
@@ -1428,10 +1431,14 @@ public class MongodbConnector extends ConnectorBase {
 	}
 
 	protected void applyMongo6PreImageDefault(boolean preImageExplicit, boolean explicitFillingEnabled) {
-		if (mongoVersion >= 6 && !preImageExplicit && !explicitFillingEnabled) {
+		if (defaultsToPreImage(mongoVersion, preImageExplicit, explicitFillingEnabled)) {
 			mongoConfig.setPreImage(true);
 			mongoConfig.setEnableFillingModifiedData(false);
 		}
+	}
+
+	static boolean defaultsToPreImage(int version, boolean preImageExplicit, boolean fillingExplicit) {
+		return version >= 6 && !preImageExplicit && !fillingExplicit;
 	}
 
 	private void dropTable(TapConnectorContext connectorContext, TapDropTableEvent dropTableEvent) throws Throwable {
