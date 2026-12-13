@@ -155,17 +155,17 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ### Tests for User Story 4 ⚠️
 
-- [ ] T043 [P] [US4] 写测试 `T/commit/RecoveryTest.java`：起始序号取 `stateMap` 与表内本提交者最新快照 `tapdata.commit-seq + 1` 的较大者并写回 `stateMap`；`cleanupPending` 当 `pending.seq >= startingSeq` 时删除清单文件并清 `pending`，当 `pending.seq < startingSeq` 时保留已生效文件仅清 `pending`，且不删除其他提交者的文件
-- [ ] T044 [P] [US4] 写测试 `T/service/FaultRecoveryTest.java`：提交成功后回调抛异常，重建服务并重放，三种版本均无重复无丢失；`CommitStateUnknownException` 导致任务粘性失败、位点未确认、无重试且保留 `pending`
-- [ ] T045 [P] [US4] 写测试 `T/commit/CommitTimeoutTest.java`：等待超过 `commitTimeoutMs` 时结果为 `OUTCOME_UNKNOWN`，不重试、不删文件、保留 `pending`
+- [X] T043 [P] [US4] 写测试 `T/commit/RecoveryTest.java`：起始序号取 `stateMap` 与表内本提交者最新快照 `tapdata.commit-seq + 1` 的较大者并写回 `stateMap`；`cleanupPending` 当 `pending.seq >= startingSeq` 时删除清单文件并清 `pending`，当 `pending.seq < startingSeq` 时保留已生效文件仅清 `pending`，且不删除其他提交者的文件
+- [X] T044 [P] [US4] 写测试 `T/service/FaultRecoveryTest.java`：提交成功后回调抛异常，重建服务并重放，三种版本均无重复无丢失；`CommitStateUnknownException` 导致任务粘性失败、位点未确认、无重试且保留 `pending`
+- [X] T045 [P] [US4] 写测试 `T/commit/CommitTimeoutTest.java`：等待超过 `commitTimeoutMs` 时结果为 `OUTCOME_UNKNOWN`，不重试、不删文件、保留 `pending`
 
 ### Implementation for User Story 4
 
-- [ ] T046 [US4] 实现 `M/commit/TableCommitter.java` 的 `recover()`：沿快照父链查找 `tapdata.job-id` 等于本提交者的最大 `tapdata.commit-seq`，返回 `max(seqFromState, maxCommittedSeq + 1)`（移植 Spec 附录 §22.1 的 `SinkUtil.getMaxCommittedCheckpointId` 第 83–104 行）
-- [ ] T047 [US4] 实现 `M/commit/TableCommitter.java` 的 `cleanupPending()`：按 `CommitStateStore` 中的 `pending` 清单判定，`pending.seq >= startingSeq` 时通过 `table.io().deleteFile(path)` 删除未生效文件（忽略不存在的文件）后清 `pending`；`pending.seq < startingSeq` 时保留文件仅清 `pending`（无需列举对象存储目录，见 FR-015）
-- [ ] T048 [US4] 在 `M/commit/CommitCoordinator.java` 增加提交等待上限（独立执行器 `Future.get(commitTimeoutMs, MILLISECONDS)`）：超时映射为 `OUTCOME_UNKNOWN`；`FAILED` 清理文件并清 `pending`，`OUTCOME_UNKNOWN` 不删文件保留 `pending`，两者都不推进 `nextSeq`、不确认位点
-- [ ] T049 [US4] 在 `M/service/IcebergService.java` 的启动流程中串起 R1–R4：读提交者 ID → `recover`（并同步 `nextSeq`）→ `cleanupPending` → 清空缓冲并重新加载表
-- [ ] T050 [US4] 调整 `M/commit/TableCommitter.java`、`M/commit/CommitCoordinator.java`、`M/service/IcebergService.java` 直到 T043、T044、T045 通过
+- [X] T046 [US4] 实现 `M/commit/TableCommitter.java` 的 `recover()`：沿快照父链查找 `tapdata.job-id` 等于本提交者的最大 `tapdata.commit-seq`，返回 `max(seqFromState, maxCommittedSeq + 1)`（移植 Spec 附录 §22.1 的 `SinkUtil.getMaxCommittedCheckpointId` 第 83–104 行）
+- [X] T047 [US4] 实现 `M/commit/TableCommitter.java` 的 `cleanupPending()`：按 `CommitStateStore` 中的 `pending` 清单判定，`pending.seq >= startingSeq` 时通过 `table.io().deleteFile(path)` 删除未生效文件（忽略不存在的文件）后清 `pending`；`pending.seq < startingSeq` 时保留文件仅清 `pending`（无需列举对象存储目录，见 FR-015）
+- [X] T048 [US4] 在 `M/commit/CommitCoordinator.java` 增加提交等待上限（独立执行器 `Future.get(commitTimeoutMs, MILLISECONDS)`）：超时映射为 `OUTCOME_UNKNOWN`；`FAILED` 清理文件并清 `pending`，`OUTCOME_UNKNOWN` 不删文件保留 `pending`，两者都不推进 `nextSeq`、不确认位点
+- [X] T049 [US4] 在 `M/service/IcebergService.java` 的启动流程中串起 R1–R4：读提交者 ID → `recover`（并同步 `nextSeq`）→ `cleanupPending` → 清空缓冲并重新加载表
+- [X] T050 [US4] 调整 `M/commit/TableCommitter.java`、`M/commit/CommitCoordinator.java`、`M/service/IcebergService.java` 直到 T043、T044、T045 通过
 
 **Checkpoint**: 四个 P1 用户故事全部可用；此时是最小可用产品
 
