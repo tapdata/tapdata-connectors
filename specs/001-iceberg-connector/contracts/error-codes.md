@@ -46,3 +46,4 @@
 | `iceberg_commit_failure` | `table`、`seq`、`errorCode`、`message`（脱敏） |
 | `iceberg_recover` | `table`、`startSeq`、`removedFiles` |
 | `iceberg_write_rejected` | `table`、`errorCode`、`batchSize` |
+| `iceberg_replay_filter_bypassed` | `sourceLane`、`reason`（`non_comparable_offset`，V1 遇到不透明源位点时按 FR-016 降级为 At-Least-Once 告警放行） |

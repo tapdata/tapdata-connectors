@@ -129,7 +129,7 @@ public class IcebergService {
                         log,
                         config.getSecretRedactor());
         this.microBatchCoordinator = microBatchCoordinator;
-        this.offsetReplayFilter = new OffsetReplayFilter(stateStore);
+        this.offsetReplayFilter = new OffsetReplayFilter(stateStore, log);
         this.stopController =
                 new StopController(
                         config.getWriteOptions().getStopTimeoutSeconds(),
@@ -176,7 +176,7 @@ public class IcebergService {
                         config.getWriteOptions().getCommitTimeoutMs(),
                         log,
                         config.getSecretRedactor());
-        this.offsetReplayFilter = new OffsetReplayFilter(stateStore);
+        this.offsetReplayFilter = new OffsetReplayFilter(stateStore, log);
     }
 
     public void stop() throws Exception {

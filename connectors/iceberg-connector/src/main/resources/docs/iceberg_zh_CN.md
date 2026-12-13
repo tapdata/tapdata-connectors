@@ -78,3 +78,4 @@ WHERE rn = 1 AND _tapdata_op <> 'D';
 5. **Java 17 要求**：Apache Iceberg 1.12.0 要求运行环境为 JDK 17 或更高版本。
 6. **不支持字段级 DDL 演进**：收到加字段、删字段、改字段名、改字段属性等 DDL 事件时，任务会立即粘性失败并报 `ICEBERG_DDL_UNSUPPORTED`；支持建表、删表、清表及忽略建索引事件。
 7. **版本 2 / 3 分区表主键约束**：对已分区或配置的分区 V2/V3 表做增量 Upsert 时，所有分区字段来源列必须包含在主键内，否则报 `ICEBERG_PARTITION_UPSERT_UNSUPPORTED`。
+8. **版本 1 增量语义为至少一次（At-Least-Once）**：版本 2 / 3 依赖主键 Upsert 保证端到端 Exactly-Once；版本 1 因采用追加写且 Tapdata 不同源连接器的 `streamOffset` 无统一全序，故障重放时仅对精确相等或纯整数标量位点去重，对 MySQL/PostgreSQL/MongoDB 等不透明源位点会输出 `iceberg_replay_filter_bypassed` 告警并放行（绝不丢数据）。使用上方 `ROW_NUMBER() OVER (PARTITION BY <主键> ORDER BY _tapdata_op_ts DESC)` 合并查询即可自动消除重放产生的重复行。
