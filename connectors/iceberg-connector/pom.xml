@@ -22,7 +22,20 @@
         <iceberg.version>1.12.0</iceberg.version>
         <hadoop.version>3.4.3</hadoop.version>
         <hive.version>2.3.10</hive.version>
+        <jackson.version>2.22.2</jackson.version>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>${jackson.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <!-- Tapdata PDK (provided by engine) -->

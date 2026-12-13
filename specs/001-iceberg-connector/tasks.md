@@ -50,22 +50,22 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 **⚠️ CRITICAL**: 本阶段完成之前不能开始任何用户故事
 
-- [ ] T005 [P] 在 `M/exception/IcebergErrorCode.java` 定义 `contracts/error-codes.md` 列出的全部错误码常量
-- [ ] T006 [P] 在 `M/exception/IcebergConnectorException.java` 实现带错误码的异常（可携带原始异常，消息构造对密钥脱敏）
-- [ ] T007 [P] 在 `M/config/IcebergConfig.java`、`M/config/IcebergWriteOptions.java`、`M/config/TableSettings.java` 实现配置读取与校验：必填项非空（如 `catalogType=hive` 时 `hiveMetastoreUris` 必填）、数值项为正整数且 `microBatchMaxRecords <= 1 << 24`、枚举项只接受契约取值、V1 标记列与排序列非冲突，非法值抛 `ICEBERG_CONFIG_INVALID` / `ICEBERG_CATALOG_TYPE_UNSUPPORTED` / `ICEBERG_OPERATION_FIELD_CONFLICT`
-- [ ] T008 [P] 写测试 `T/schema/TapTypeMapperTest.java`：按 `data-model.md` 与 Spec 附录 §13 的映射表逐类型断言（含整数溢出/Decimal 超 38 位/TIME 超出 `[00:00:00, 24:00:00)` → `ICEBERG_VALUE_OUT_OF_RANGE`；新建表时间戳降微秒、已有 V3 `TimestampNanoType` 保留纳秒；主键列标为 `required`、浮点或复合类型主键 → `ICEBERG_PRIMARY_KEY_INVALID`）
-- [ ] T009 [P] 实现 `M/schema/TapTypeMapper.java`（Tap 类型 → Iceberg `Type`）与 `M/schema/TapSchemaMapper.java`（`TapTable` → `Schema`，主键列标为 `required`、非主键列 `optional`，校验主键为非浮点基本类型，维护列 ID 与 `identifier-field-ids`），让 T008 通过
-- [ ] T010 [P] 实现 `M/catalog/CatalogHandle.java`（封装 `CachingCatalog.wrap(raw)` + 底层 `SupportsNamespaces` + 底层 `Closeable`，避免 `CachingCatalog` 强转失败与连接泄漏）、`M/catalog/CatalogProvider.java`、`M/catalog/CatalogProviderFactory.java`、`M/catalog/CatalogConfig.java` 与 `M/catalog/HadoopCatalogProvider.java`（未知 `catalogType` 抛 `ICEBERG_CATALOG_TYPE_UNSUPPORTED`）
-- [ ] T011 写测试 `T/catalog/CatalogProviderFactoryTest.java`：Hadoop 类型可创建 `CatalogHandle`、经 `namespaces()` 建库、经 `close()` 正常关闭无 `ClassCastException`；未知类型被拒绝；连接不可达时报 `ICEBERG_CATALOG_UNAVAILABLE`
-- [ ] T012 实现 `M/table/TableHandle.java` 与 `M/table/TableResolver.java`：通过 `CatalogHandle` 执行 `load`、`create`、`drop`，以及 `formatVersion()`（`TableUtil.formatVersion`）；版本不是 1、2、3 时抛 `ICEBERG_FORMAT_VERSION_UNSUPPORTED`
-- [ ] T013 [P] 写测试 `T/commit/CommitStateStoreTest.java`：`putIfAbsent` 取提交者 ID、`nextSeq` 不得倒退、提交者 ID 变化即失败、写后读回核对、`version` 不匹配抛 `ICEBERG_STATE_CORRUPTED`、`pending` 文件清单读写与清除（键名与约束见 `data-model.md` 的"连接器状态"）
-- [ ] T014 [P] 实现 `M/commit/CommitStateStore.java`（含 `pendingFiles` / `savePending` / `clearPending`），让 T013 通过
-- [ ] T015 [P] 写测试 `T/commit/MicroBatchCoordinatorTest.java`：按条数触发、按时间触发、两者都不满足不触发；多表共享同一 `sourceLane` 时必须所有前置表均已提交才释放回调；心跳控制事件在存在未提交表数据时排入等待队列、无未提交数据时立即释放
-- [ ] T016 [P] 实现 `M/commit/MicroBatchCoordinator.java`（按 `sourceLane` 维护有序回调保留队列与多表世代栅栏，对齐 `PaimonMicroBatchCoordinator`），让 T015 通过
-- [ ] T017 实现 `M/record/RowMapper.java`：`toRecord`、`toKeyRecord`（返回 `Record` / `GenericRecord`）；支持 V2/V3 `DELETE` 仅凭含主键列的 before 镜像构造 `key`（`row` 可为 null）、V1 `DELETE` 要求完整 before 镜像；检测携带 before 镜像且主键值变更的 `UPDATE` 供上层拆分；镜像缺失抛 `ICEBERG_IMAGE_MISSING`，主键值为空抛 `ICEBERG_PRIMARY_KEY_INVALID`
-- [ ] T018 实现 `M/service/IcebergService.java` 骨架：每表一把锁、`writeRecord` 的批次准入六项检查（含 `nodeIds`、`streamOffset`、`Long sourceTime`、`flushOffsetCallback`、`TypeUtil.validateWriteSchema`，见 `contracts/engine-capabilities.md`）、粘性失败、释放锁后按序执行位点回调、`afterInitialSync` 与 `processControl`（含 CDC 心跳校验与 `INITIAL_SYNC` 心跳忽略）入口
-- [ ] T019 写测试 `T/commit/CommitPlannerTest.java`：无删除文件 → `newAppend()` 且逐个 `appendFile`；有 → `newRowDelta()` 且 `addRows`/`addDeletes`；不调用任何 `validate*`；摘要属性 `tapdata.job-id`、`tapdata.commit-seq`、`tapdata.source-offset`
-- [ ] T020 实现 `M/commit/CommitPlanner.java`、`M/commit/CommitUnit.java`、`M/commit/CommitOutcome.java`、`M/commit/CommitStatus.java`、`M/commit/TableCommitter.java`、`M/commit/CommitCoordinator.java`（提交前 `savePending`，`COMMITTED` 时 `markCommitted` 并清 `pending`，`FAILED` 时删文件并清 `pending`，`OUTCOME_UNKNOWN` 保留 `pending`），让 T019 通过；异常映射按 `contracts/error-codes.md`（含 `RuntimeIOException` → `FAILED`）
+- [X] T005 [P] 在 `M/exception/IcebergErrorCode.java` 定义 `contracts/error-codes.md` 列出的全部错误码常量
+- [X] T006 [P] 在 `M/exception/IcebergConnectorException.java` 实现带错误码的异常（可携带原始异常，消息构造对密钥脱敏）
+- [X] T007 [P] 在 `M/config/IcebergConfig.java`、`M/config/IcebergWriteOptions.java`、`M/config/TableSettings.java` 实现配置读取与校验：必填项非空（如 `catalogType=hive` 时 `hiveMetastoreUris` 必填）、数值项为正整数且 `microBatchMaxRecords <= 1 << 24`、枚举项只接受契约取值、V1 标记列与排序列非冲突，非法值抛 `ICEBERG_CONFIG_INVALID` / `ICEBERG_CATALOG_TYPE_UNSUPPORTED` / `ICEBERG_OPERATION_FIELD_CONFLICT`
+- [X] T008 [P] 写测试 `T/schema/TapTypeMapperTest.java`：按 `data-model.md` 与 Spec 附录 §13 的映射表逐类型断言（含整数溢出/Decimal 超 38 位/TIME 超出 `[00:00:00, 24:00:00)` → `ICEBERG_VALUE_OUT_OF_RANGE`；新建表时间戳降微秒、已有 V3 `TimestampNanoType` 保留纳秒；主键列标为 `required`、浮点或复合类型主键 → `ICEBERG_PRIMARY_KEY_INVALID`）
+- [X] T009 [P] 实现 `M/schema/TapTypeMapper.java`（Tap 类型 → Iceberg `Type`）与 `M/schema/TapSchemaMapper.java`（`TapTable` → `Schema`，主键列标为 `required`、非主键列 `optional`，校验主键为非浮点基本类型，维护列 ID 与 `identifier-field-ids`），让 T008 通过
+- [X] T010 [P] 实现 `M/catalog/CatalogHandle.java`（封装 `CachingCatalog.wrap(raw)` + 底层 `SupportsNamespaces` + 底层 `Closeable`，避免 `CachingCatalog` 强转失败与连接泄漏）、`M/catalog/CatalogProvider.java`、`M/catalog/CatalogProviderFactory.java`、`M/catalog/CatalogConfig.java` 与 `M/catalog/HadoopCatalogProvider.java`（未知 `catalogType` 抛 `ICEBERG_CATALOG_TYPE_UNSUPPORTED`）
+- [X] T011 写测试 `T/catalog/CatalogProviderFactoryTest.java`：Hadoop 类型可创建 `CatalogHandle`、经 `namespaces()` 建库、经 `close()` 正常关闭无 `ClassCastException`；未知类型被拒绝；连接不可达时报 `ICEBERG_CATALOG_UNAVAILABLE`
+- [X] T012 实现 `M/table/TableHandle.java` 与 `M/table/TableResolver.java`：通过 `CatalogHandle` 执行 `load`、`create`、`drop`，以及 `formatVersion()`（`TableUtil.formatVersion`）；版本不是 1、2、3 时抛 `ICEBERG_FORMAT_VERSION_UNSUPPORTED`
+- [X] T013 [P] 写测试 `T/commit/CommitStateStoreTest.java`：`putIfAbsent` 取提交者 ID、`nextSeq` 不得倒退、提交者 ID 变化即失败、写后读回核对、`version` 不匹配抛 `ICEBERG_STATE_CORRUPTED`、`pending` 文件清单读写与清除（键名与约束见 `data-model.md` 的"连接器状态"）
+- [X] T014 [P] 实现 `M/commit/CommitStateStore.java`（含 `pendingFiles` / `savePending` / `clearPending`），让 T013 通过
+- [X] T015 [P] 写测试 `T/commit/MicroBatchCoordinatorTest.java`：按条数触发、按时间触发、两者都不满足不触发；多表共享同一 `sourceLane` 时必须所有前置表均已提交才释放回调；心跳控制事件在存在未提交表数据时排入等待队列、无未提交数据时立即释放
+- [X] T016 [P] 实现 `M/commit/MicroBatchCoordinator.java`（按 `sourceLane` 维护有序回调保留队列与多表世代栅栏，对齐 `PaimonMicroBatchCoordinator`），让 T015 通过
+- [X] T017 实现 `M/record/RowMapper.java`：`toRecord`、`toKeyRecord`（返回 `Record` / `GenericRecord`）；支持 V2/V3 `DELETE` 仅凭含主键列的 before 镜像构造 `key`（`row` 可为 null）、V1 `DELETE` 要求完整 before 镜像；检测携带 before 镜像且主键值变更的 `UPDATE` 供上层拆分；镜像缺失抛 `ICEBERG_IMAGE_MISSING`，主键值为空抛 `ICEBERG_PRIMARY_KEY_INVALID`
+- [X] T018 实现 `M/service/IcebergService.java` 骨架：每表一把锁、`writeRecord` 的批次准入六项检查（含 `nodeIds`、`streamOffset`、`Long sourceTime`、`flushOffsetCallback`、`TypeUtil.validateWriteSchema`，见 `contracts/engine-capabilities.md`）、粘性失败、释放锁后按序执行位点回调、`afterInitialSync` 与 `processControl`（含 CDC 心跳校验与 `INITIAL_SYNC` 心跳忽略）入口
+- [X] T019 写测试 `T/commit/CommitPlannerTest.java`：无删除文件 → `newAppend()` 且逐个 `appendFile`；有 → `newRowDelta()` 且 `addRows`/`addDeletes`；不调用任何 `validate*`；摘要属性 `tapdata.job-id`、`tapdata.commit-seq`、`tapdata.source-offset`
+- [X] T020 实现 `M/commit/CommitPlanner.java`、`M/commit/CommitUnit.java`、`M/commit/CommitOutcome.java`、`M/commit/CommitStatus.java`、`M/commit/TableCommitter.java`、`M/commit/CommitCoordinator.java`（提交前 `savePending`，`COMMITTED` 时 `markCommitted` 并清 `pending`，`FAILED` 时删文件并清 `pending`，`OUTCOME_UNKNOWN` 保留 `pending`），让 T019 通过；异常映射按 `contracts/error-codes.md`（含 `RuntimeIOException` → `FAILED`）
 
 **Checkpoint**: 类型映射、目录、状态、微批、提交计划都可用且有测试覆盖；此时还没有任何写入实现
 
