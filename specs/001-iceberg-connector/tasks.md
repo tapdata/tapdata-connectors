@@ -194,14 +194,14 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ### Tests for User Story 5 ⚠️
 
-- [ ] T057 [P] [US5] 写集成测试 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/MinioCatalogIT.java`：S3 仓库上建表（自动带 `write.object-storage.enabled=true`）、写入、故障清理 `pending`、读回
-- [ ] T058 [P] [US5] 写集成测试 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/HiveCatalogIT.java`：建库、建表、写入、删表后 Metastore 元数据正确，且 `CatalogHandle.close()` 正确释放连接
+- [X] T057 [P] [US5] 写集成测试 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/MinioCatalogIT.java`：S3 仓库上建表（自动带 `write.object-storage.enabled=true`）、写入、故障清理 `pending`、读回
+- [X] T058 [P] [US5] 写集成测试 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/HiveCatalogIT.java`：建库、建表、写入、删表后 Metastore 元数据正确，且 `CatalogHandle.close()` 正确释放连接
 
 ### Implementation for User Story 5
 
-- [ ] T059 [US5] 扩展 `M/catalog/HadoopCatalogProvider.java`：按 URI scheme 装配文件系统与对象存储凭据（日志/异常脱敏）；新建表指向对象存储时自动带 `write.object-storage.enabled=true`，已有表不改
-- [ ] T060 [US5] 实现 `M/catalog/HiveCatalogProvider.java`：构造 `HiveCatalog`（`hiveMetastoreUris`、`hiveLockEnabled`）并封装为 `CatalogHandle`（`CachingCatalog` + 原始 `SupportsNamespaces` + `Closeable`）；建库时 database 不存在则经 `namespaces()` 创建
-- [ ] T061 [US5] 在 `M/catalog/CatalogProviderFactory.java` 注册 Hive 实现，并在 `IcebergConnector.connectionTest` 与 `onStart` 中输出目录连通性、配置合法性与 Java 版本检查（Java 低于 17 报 `ICEBERG_JAVA_VERSION_UNSUPPORTED`）
+- [X] T059 [US5] 扩展 `M/catalog/HadoopCatalogProvider.java`：按 URI scheme 装配文件系统与对象存储凭据（日志/异常脱敏）；新建表指向对象存储时自动带 `write.object-storage.enabled=true`，已有表不改
+- [X] T060 [US5] 实现 `M/catalog/HiveCatalogProvider.java`：构造 `HiveCatalog`（`hiveMetastoreUris`、`hiveLockEnabled`）并封装为 `CatalogHandle`（`CachingCatalog` + 原始 `SupportsNamespaces` + `Closeable`）；建库时 database 不存在则经 `namespaces()` 创建
+- [X] T061 [US5] 在 `M/catalog/CatalogProviderFactory.java` 注册 Hive 实现，并在 `IcebergConnector.connectionTest` 与 `onStart` 中输出目录连通性、配置合法性与 Java 版本检查（Java 低于 17 报 `ICEBERG_JAVA_VERSION_UNSUPPORTED`）
 - [ ] T062 [US5] 调整 `M/catalog/HadoopCatalogProvider.java`、`M/catalog/HiveCatalogProvider.java` 直到 T057、T058 通过
 
 **Checkpoint**: 用户故事 5 可独立验证
