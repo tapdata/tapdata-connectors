@@ -5,7 +5,7 @@ Tapdata target connector for **Apache Iceberg 1.12.0**, supporting initial sync 
 ## Requirements
 
 - **Java 17 or higher** (startup and connection test fail with `ICEBERG_JAVA_VERSION_UNSUPPORTED` on Java < 17).
-- Target catalog reachable from the Tapdata Engine (`hadoop` FileSystem/HDFS/S3A/OSS/COSN or `hive` Metastore).
+- Target catalog reachable from the Tapdata Engine (`hadoop` FileSystem/HDFS/S3A or `hive` Metastore).
 
 ## Configuration
 
@@ -14,12 +14,12 @@ Tapdata target connector for **Apache Iceberg 1.12.0**, supporting initial sync 
 | Field | Required | Default | Description |
 | --- | --- | --- | --- |
 | `catalogType` | Yes | `hadoop` | `hadoop` (FileSystem / Object Storage) or `hive` (Hive Metastore). |
-| `warehouse` | Yes | — | Warehouse URI (`file://`, `hdfs://`, `s3a://`, `s3n://`, `oss://`, `cosn://`). |
+| `warehouse` | Yes | — | Warehouse URI (`file://`, `hdfs://`, `s3a://`, `s3n://`, `s3://`). |
 | `namespace` | No | `default` | Default Iceberg namespace / database. |
 | `hiveMetastoreUris` | When `hive` | — | Comma-separated Hive Metastore Thrift URIs (e.g., `thrift://host:9083`). |
 | `hiveLockEnabled` | No | `true` | Set to `false` if the Metastore does not support Hive locks. |
 | `accessKey` / `secretKey` | Optional | — | Object storage credentials (always redacted from logs and errors). |
-| `endpoint` / `region` / `pathStyleAccess` | Optional | — | Object storage endpoint, region, and path-style access toggle (e.g., for MinIO). |
+| `endpoint` / `region` / `pathStyleAccess` | Optional | `pathStyleAccess=true` | Object storage endpoint, region, and path-style access toggle (`true` for MinIO, `false` for AWS S3 virtual-hosted URLs). |
 
 ### Node Configuration
 
@@ -39,7 +39,7 @@ Tapdata target connector for **Apache Iceberg 1.12.0**, supporting initial sync 
 
 | Field | Description |
 | --- | --- |
-| `primaryKeys` | Override primary key columns when the target table does not define identifier fields. |
+| `primaryKeys` | Explicit primary key columns (takes precedence over target table identifier fields; falls back to target table and source table PKs when empty). |
 | `partitionSpec` | Partition field specs (`identity`, `years`, `months`, `days`, `hours`, `bucket`, `truncate`). |
 | `location` | Custom storage location for newly created tables. |
 

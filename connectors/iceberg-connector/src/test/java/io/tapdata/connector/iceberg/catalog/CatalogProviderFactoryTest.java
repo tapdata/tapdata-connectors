@@ -1,5 +1,6 @@
 package io.tapdata.connector.iceberg.catalog;
 
+import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import io.tapdata.connector.iceberg.exception.SecretRedactor;
@@ -33,6 +34,7 @@ class CatalogProviderFactoryTest {
                         null,
                         null,
                         null,
+                        true,
                         false,
                         SecretRedactor.empty());
 
@@ -70,6 +72,7 @@ class CatalogProviderFactoryTest {
                         null,
                         null,
                         null,
+                        true,
                         false,
                         SecretRedactor.empty());
 
@@ -95,6 +98,7 @@ class CatalogProviderFactoryTest {
                         "SUPER_SECRET_KEY",
                         "http://127.0.0.1:9000",
                         "us-east-1",
+                        false,
                         true,
                         new SecretRedactor(java.util.List.of("AKIA_TEST", "SUPER_SECRET_KEY")));
         org.apache.hadoop.conf.Configuration conf = HadoopCatalogProvider.buildHadoopConfiguration(s3Cfg);
@@ -103,6 +107,7 @@ class CatalogProviderFactoryTest {
         assertEquals("SUPER_SECRET_KEY", conf.get("fs.s3a.secret.key"));
         assertEquals("http://127.0.0.1:9000", conf.get("fs.s3a.endpoint"));
         assertEquals("us-east-1", conf.get("fs.s3a.endpoint.region"));
+        assertEquals("false", conf.get("fs.s3a.path.style.access"));
 
         CatalogConfig hiveCfg =
                 new CatalogConfig(
@@ -115,11 +120,28 @@ class CatalogProviderFactoryTest {
                         null,
                         null,
                         null,
+                        true,
                         false,
                         SecretRedactor.empty());
         java.util.Map<String, String> hiveProps = HiveCatalogProvider.buildCatalogProperties(hiveCfg);
         assertEquals("thrift://localhost:9083", hiveProps.get("uri"));
-        assertEquals("false", hiveProps.get(HiveCatalogProvider.PROP_HIVE_LOCK_ENABLED));
+        assertEquals(2, hiveProps.size());
+
+        // HiveTableOperations.hiveLockEnabled reads this exact key from the Hadoop configuration.
+        org.apache.hadoop.conf.Configuration hiveConf = new org.apache.hadoop.conf.Configuration();
+        HiveCatalogProvider.applyHiveSettings(hiveConf, hiveCfg);
+        assertEquals("thrift://localhost:9083", hiveConf.get("hive.metastore.uris"));
+        assertEquals(
+                "iceberg.engine.hive.lock-enabled",
+                org.apache.iceberg.hadoop.ConfigProperties.LOCK_HIVE_ENABLED);
+        assertEquals("false", hiveConf.get(org.apache.iceberg.hadoop.ConfigProperties.LOCK_HIVE_ENABLED));
+
+        CatalogConfig hiveUnlocked = new CatalogConfig(
+                "hive", "file:///tmp/wh", "db", "thrift://localhost:9083", true,
+                null, null, null, null, true, false, SecretRedactor.empty());
+        org.apache.hadoop.conf.Configuration hiveConf2 = new org.apache.hadoop.conf.Configuration();
+        HiveCatalogProvider.applyHiveSettings(hiveConf2, hiveUnlocked);
+        assertEquals("true", hiveConf2.get(org.apache.iceberg.hadoop.ConfigProperties.LOCK_HIVE_ENABLED));
 
         IcebergConnectorException javaEx =
                 assertThrows(
@@ -160,5 +182,33 @@ class CatalogProviderFactoryTest {
         assertEquals(IcebergErrorCode.ICEBERG_CATALOG_TYPE_UNSUPPORTED, ex.getErrorCode());
         assertEquals(2, badItems.size());
         assertEquals(io.tapdata.pdk.apis.entity.TestItem.RESULT_FAILED, badItems.get(1).getResult());
+    }
+
+    @Test
+    void rejectsWarehouseSchemesWithoutBundledFileSystemAndParsesPathStyleAccess() {
+        io.tapdata.entity.utils.DataMap cfg = new io.tapdata.entity.utils.DataMap();
+        cfg.put("warehouse", "oss://bucket/wh");
+        IcebergConnectorException ex =
+                assertThrows(
+                        IcebergConnectorException.class,
+                        () -> IcebergConfig.fromMaps(cfg, null, null));
+        assertEquals(IcebergErrorCode.ICEBERG_CONFIG_INVALID, ex.getErrorCode());
+        assertTrue(ex.getMessage().contains("oss"));
+
+        cfg.put("warehouse", "s3a://bucket/wh");
+        cfg.put("pathStyleAccess", false);
+        assertEquals(false, IcebergConfig.fromMaps(cfg, null, null).isPathStyleAccess());
+        cfg.remove("pathStyleAccess");
+        assertEquals(true, IcebergConfig.fromMaps(cfg, null, null).isPathStyleAccess());
+
+        io.tapdata.entity.utils.DataMap nodeCfg = new io.tapdata.entity.utils.DataMap();
+        nodeCfg.put(
+                "tableProperties",
+                java.util.List.of(
+                        java.util.Map.of("propKey", "write.parquet.compression-level", "propValue", "3"),
+                        java.util.Map.of("key", "custom.flag", "value", "enabled")));
+        IcebergConfig parsed = IcebergConfig.fromMaps(cfg, nodeCfg, null);
+        assertEquals("3", parsed.getWriteOptions().getTableProperties().get("write.parquet.compression-level"));
+        assertEquals("enabled", parsed.getWriteOptions().getTableProperties().get("custom.flag"));
     }
 }

@@ -108,6 +108,7 @@ public final class TestFixtures {
                         null,
                         null,
                         null,
+                        true,
                         false,
                         io.tapdata.connector.iceberg.exception.SecretRedactor.empty());
         CatalogHandle handle =

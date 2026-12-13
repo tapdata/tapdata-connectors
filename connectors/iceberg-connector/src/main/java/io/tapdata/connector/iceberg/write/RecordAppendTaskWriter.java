@@ -66,9 +66,9 @@ public final class RecordAppendTaskWriter implements TaskWriter<Record> {
                         .writerProperties(writerProps)
                         .build();
 
+        // Omit operationId so OutputFileFactory assigns a fresh UUID per writer and retries never overwrite files.
         OutputFileFactory outputFileFactory =
                 OutputFileFactory.builderFor(table, 0, commitSeq)
-                        .operationId(commitUser)
                         .format(FileFormat.PARQUET)
                         .build();
 

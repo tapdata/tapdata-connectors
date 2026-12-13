@@ -33,7 +33,7 @@ class RecordAppendTaskWriterTest {
     @Test
     void writesUnpartitionedAndDateTimestampPartitionedTablesAndSupportsAbort(@TempDir Path tempDir)
             throws Exception {
-        try (CatalogHandle handle = TestFixtures.newInMemoryCatalog(tempDir, "db")) {
+        try (CatalogHandle handle = TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {
             // 1. Unpartitioned table
             Schema unpartSchema =
                     new Schema(
@@ -103,7 +103,13 @@ class RecordAppendTaskWriterTest {
             List<Record> rows2 = TestFixtures.readAllRows(t2);
             assertEquals(2, rows2.size());
 
-            // 3. abort() deletes written files
+            // 3. abort() deletes written files and leaves zero orphan files on disk
+            Path dataDir = Path.of(java.net.URI.create(t1.location())).resolve("data");
+            long parquetBeforeAbort;
+            try (var stream = java.nio.file.Files.walk(dataDir)) {
+                parquetBeforeAbort = stream.filter(p -> p.toString().endsWith(".parquet")).count();
+            }
+
             RecordAppendTaskWriter w3 =
                     new RecordAppendTaskWriter(h1, "job-1", 2L, IcebergWriteOptions.defaults());
             GenericRecord r3 = GenericRecord.create(unpartSchema);
@@ -111,9 +117,25 @@ class RecordAppendTaskWriterTest {
             r3.setField("name", "aborted");
             w3.write(r3);
             w3.abort();
-            // After abort, committed table still has only 5 rows and no extra files left open
             assertEquals(5, TestFixtures.readAllRows(t1).size());
-            assertFalse(t1.io().newInputFile(res1.dataFiles()[0].location()).location().isEmpty());
+            long parquetAfterAbort;
+            try (var stream = java.nio.file.Files.walk(dataDir)) {
+                parquetAfterAbort = stream.filter(p -> p.toString().endsWith(".parquet")).count();
+            }
+            assertEquals(parquetBeforeAbort, parquetAfterAbort, "abort() must delete aborted Parquet files");
+
+            // 4. Two writers reusing the same commitSeq emit distinct UUID paths (no silent overwrite)
+            RecordAppendTaskWriter retryA =
+                    new RecordAppendTaskWriter(h1, "job-1", 5L, IcebergWriteOptions.defaults());
+            retryA.write(r3);
+            WriteResult resA = retryA.complete();
+            RecordAppendTaskWriter retryB =
+                    new RecordAppendTaskWriter(h1, "job-1", 5L, IcebergWriteOptions.defaults());
+            retryB.write(r3);
+            WriteResult resB = retryB.complete();
+            assertFalse(
+                    resA.dataFiles()[0].location().equals(resB.dataFiles()[0].location()),
+                    "Distinct writer attempts with same commitSeq must not share file path");
         }
     }
 }

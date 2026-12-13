@@ -171,6 +171,7 @@ class TableManagementTest {
                         null);
 
         for (int version : new int[] {1, 2, 3}) {
+            // (a) Partitioned table with committed rows
             String name = "part_v" + version;
             TableIdentifier id = TableIdentifier.of("db", name);
             TapTable tapTable = TestFixtures.datePartitionedTapTable(name);
@@ -184,7 +185,6 @@ class TableManagementTest {
                                     new io.tapdata.connector.iceberg.config.TableSettings.PartitionFieldSpec(
                                             "dt", "days", null)));
 
-            // Write 2 rows across 2 partitions (uncommitted in micro-batch before clearTable!)
             List<TapRecordEvent> batch =
                     List.of(
                             TestFixtures.initialInsert(
@@ -192,6 +192,8 @@ class TableManagementTest {
                             TestFixtures.initialInsert(
                                     name, Map.of("id", 2L, "dt", LocalDate.of(2026, 1, 2), "name", "b")));
             service.writeRecords(null, batch, tapTable);
+            service.afterInitialSync(null, tapTable);
+            assertEquals(2, TestFixtures.readAllRows(tbl).size());
 
             TapClearTableEvent clearEvent = new TapClearTableEvent();
             clearEvent.setTableId(name);
@@ -200,12 +202,93 @@ class TableManagementTest {
             Table reloaded = catalog.catalog().loadTable(id);
             reloaded.refresh();
             List<Record> rows = TestFixtures.readAllRows(reloaded);
-            assertEquals(0, rows.size(), "clearTable must empty all rows for V" + version);
+            assertEquals(0, rows.size(), "clearTable must empty all rows for partitioned V" + version);
             assertEquals(version, TableUtil.formatVersion(reloaded));
             assertEquals(tbl.schema().asStruct(), reloaded.schema().asStruct());
             assertEquals(tbl.spec(), reloaded.spec());
+
+            // Verify post-clear write succeeds
+            service.writeRecords(
+                    null,
+                    List.of(
+                            TestFixtures.initialInsert(
+                                    name, Map.of("id", 9L, "dt", LocalDate.of(2026, 2, 1), "name", "after-clear"))),
+                    tapTable);
+            service.afterInitialSync(null, tapTable);
+            List<Record> afterRewrite = TestFixtures.readAllRows(reloaded);
+            assertEquals(1, afterRewrite.size());
+            assertEquals("after-clear", afterRewrite.get(0).getField("name"));
+
+            // (b) Unpartitioned table with committed CDC delete files / V3 Puffin DV
+            String unpartName = "unpart_v" + version;
+            TapTable unpartTap = TestFixtures.simpleTapTable(unpartName);
+            Table unpartTbl = createTable(catalog, config, unpartTap, version, Collections.emptyList());
+            IcebergService cdcSvc =
+                    new IcebergService(
+                            TestFixtures.newTestConfig(tempDir, "db", 2, 60_000),
+                            catalog,
+                            new CommitStateStore(new TestFixtures.MemoryKVMap()),
+                            new TableCommitter(new CommitPlanner("clr-" + version), "clr-" + version),
+                            new MicroBatchCoordinator(2, 60_000),
+                            o -> {},
+                            null);
+            cdcSvc.writeRecords(
+                    null,
+                    List.of(
+                            TestFixtures.cdcInsert(unpartName, Map.of("id", 1L, "name", "v1"), "lane-1", "o1", 1L),
+                            TestFixtures.cdcUpdate(
+                                    unpartName,
+                                    Map.of("id", 1L, "name", "v1"),
+                                    Map.of("id", 1L, "name", "v2"),
+                                    "lane-1",
+                                    "o2",
+                                    2L)),
+                    unpartTap);
+            TapClearTableEvent clearUnpart = new TapClearTableEvent();
+            clearUnpart.setTableId(unpartName);
+            cdcSvc.clearTable(null, clearUnpart);
+            unpartTbl.refresh();
+            assertEquals(0, TestFixtures.readAllRows(unpartTbl).size());
+            assertEquals("0", unpartTbl.currentSnapshot().summary().get("total-delete-files"));
+            cdcSvc.stop();
         }
         service.stop();
+    }
+
+    @Test
+    void discoverTablesAndTableCountReturnEmptyWhenNamespaceDoesNotExistYet(@TempDir Path tempDir)
+            throws Exception {
+        io.tapdata.connector.iceberg.catalog.CatalogConfig cc =
+                new io.tapdata.connector.iceberg.catalog.CatalogConfig(
+                        "hadoop",
+                        tempDir.toUri().toString(),
+                        "brand_new_ns",
+                        null,
+                        true,
+                        null,
+                        null,
+                        null,
+                        null,
+                        true,
+                        false,
+                        io.tapdata.connector.iceberg.exception.SecretRedactor.empty());
+        try (CatalogHandle freshCatalog =
+                new io.tapdata.connector.iceberg.catalog.HadoopCatalogProvider().create(cc)) {
+            IcebergConfig cfg = TestFixtures.newTestConfig(tempDir, "brand_new_ns", 10, 60_000);
+            CommitStateStore st = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            IcebergService svc =
+                    new IcebergService(
+                            cfg,
+                            freshCatalog,
+                            st,
+                            new TableCommitter(new CommitPlanner(st.commitUser()), st.commitUser()),
+                            new MicroBatchCoordinator(10, 60_000),
+                            null,
+                            null);
+            assertEquals(0, svc.tableCount());
+            assertTrue(svc.discoverTables(null).isEmpty());
+            svc.stop();
+        }
     }
 
     @Test

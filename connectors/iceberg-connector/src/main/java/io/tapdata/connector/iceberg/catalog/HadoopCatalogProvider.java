@@ -70,7 +70,7 @@ public class HadoopCatalogProvider implements CatalogProvider {
         String lower = warehouse == null ? "" : warehouse.toLowerCase(Locale.ROOT);
         if (lower.startsWith("s3a://") || lower.startsWith("s3://") || lower.startsWith("s3n://")) {
             conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
-            conf.setBoolean("fs.s3a.path.style.access", true);
+            conf.setBoolean("fs.s3a.path.style.access", config.isPathStyleAccess());
             if (config.getAccessKey() != null && !config.getAccessKey().isEmpty()) {
                 conf.set("fs.s3a.access.key", config.getAccessKey());
             }
@@ -82,26 +82,6 @@ public class HadoopCatalogProvider implements CatalogProvider {
             }
             if (config.getRegion() != null && !config.getRegion().isEmpty()) {
                 conf.set("fs.s3a.endpoint.region", config.getRegion());
-            }
-        } else if (lower.startsWith("oss://")) {
-            if (config.getAccessKey() != null && !config.getAccessKey().isEmpty()) {
-                conf.set("fs.oss.accessKeyId", config.getAccessKey());
-            }
-            if (config.getSecretKey() != null && !config.getSecretKey().isEmpty()) {
-                conf.set("fs.oss.accessKeySecret", config.getSecretKey());
-            }
-            if (config.getEndpoint() != null && !config.getEndpoint().isEmpty()) {
-                conf.set("fs.oss.endpoint", config.getEndpoint());
-            }
-        } else if (lower.startsWith("cosn://")) {
-            if (config.getAccessKey() != null && !config.getAccessKey().isEmpty()) {
-                conf.set("fs.cosn.userinfo.secretId", config.getAccessKey());
-            }
-            if (config.getSecretKey() != null && !config.getSecretKey().isEmpty()) {
-                conf.set("fs.cosn.userinfo.secretKey", config.getSecretKey());
-            }
-            if (config.getRegion() != null && !config.getRegion().isEmpty()) {
-                conf.set("fs.cosn.bucket.region", config.getRegion());
             }
         }
         return conf;

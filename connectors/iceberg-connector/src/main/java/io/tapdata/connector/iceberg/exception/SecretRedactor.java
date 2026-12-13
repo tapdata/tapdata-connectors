@@ -13,9 +13,12 @@ import java.util.regex.Pattern;
 public final class SecretRedactor {
 
     private static final String REDACTED = "***";
+    private static final int MIN_LITERAL_SECRET_LENGTH = 4;
     private static final Pattern KEY_VALUE_SECRET_PATTERN =
             Pattern.compile(
-                    "(?i)(secretKey|secret_key|secret\\.key|accessKey|access_key|access\\.key|password|token)(\\s*[=:]\\s*)([^\\s,;\"'}]+)");
+                    "(?i)(aws_secret_access_key|aws_access_key_id|secretKey|secret_key|secret\\.key|accessKey|access_key|access\\.key|sessionToken|session_token|credential|password|token)(\\s*[=:]\\s*)([^\\s,;\"'}]+)");
+    private static final Pattern URI_USERINFO_PATTERN =
+            Pattern.compile("([a-zA-Z][a-zA-Z0-9+.-]*://)([^\\s/@:]+):([^\\s/@]+)@");
 
     private final Set<String> literalSecrets;
 
@@ -23,7 +26,7 @@ public final class SecretRedactor {
         Set<String> set = new LinkedHashSet<>();
         if (secrets != null) {
             for (String s : secrets) {
-                if (s != null && !s.isEmpty()) {
+                if (s != null && s.length() >= MIN_LITERAL_SECRET_LENGTH) {
                     set.add(s);
                 }
             }
@@ -50,6 +53,7 @@ public final class SecretRedactor {
         if (message == null || message.isEmpty()) {
             return message;
         }
-        return KEY_VALUE_SECRET_PATTERN.matcher(message).replaceAll("$1$2" + REDACTED);
+        String step1 = URI_USERINFO_PATTERN.matcher(message).replaceAll("$1" + REDACTED + ":" + REDACTED + "@");
+        return KEY_VALUE_SECRET_PATTERN.matcher(step1).replaceAll("$1$2" + REDACTED);
     }
 }

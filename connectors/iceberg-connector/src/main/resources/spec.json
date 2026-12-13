@@ -37,6 +37,14 @@
           "required": true,
           "x-index": 20
         },
+        "namespace": {
+          "type": "string",
+          "title": "${namespace}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "default": "default",
+          "x-index": 25
+        },
         "hiveMetastoreUris": {
           "type": "string",
           "title": "${hiveMetastoreUris}",
@@ -79,6 +87,14 @@
           "x-decorator": "FormItem",
           "x-component": "Input",
           "x-index": 70
+        },
+        "pathStyleAccess": {
+          "type": "boolean",
+          "title": "${pathStyleAccess}",
+          "x-decorator": "FormItem",
+          "x-component": "Switch",
+          "default": true,
+          "x-index": 75
         }
       }
     },
@@ -147,11 +163,11 @@
           "x-index": 60
         },
         "tableProperties": {
-          "type": "object",
+          "type": "array",
           "title": "${tableProperties}",
           "x-decorator": "FormItem",
-          "x-component": "Input",
-          "default": {},
+          "x-component": "KeyValueEditor",
+          "default": [],
           "x-index": 70
         },
         "parquetCompressionCodec": {
@@ -200,12 +216,14 @@
       "doc": "docs/iceberg_en_US.md",
       "catalogType": "Catalog Type",
       "warehouse": "Warehouse Path",
+      "namespace": "Default Namespace",
       "hiveMetastoreUris": "Hive Metastore URIs",
       "hiveLockEnabled": "Enable Hive Lock",
       "accessKey": "Access Key",
       "secretKey": "Secret Key",
       "endpoint": "Object Storage Endpoint",
       "region": "Object Storage Region",
+      "pathStyleAccess": "S3 Path-Style Access",
       "defaultFormatVersion": "Default Format Version",
       "v1OperationField": "V1 Operation Marker Column",
       "v1OperationOrderField": "V1 Operation Order Column",
@@ -223,12 +241,14 @@
       "doc": "docs/iceberg_zh_CN.md",
       "catalogType": "目录类型",
       "warehouse": "仓库路径",
+      "namespace": "默认命名空间",
       "hiveMetastoreUris": "Hive Metastore 地址",
       "hiveLockEnabled": "启用 Hive 锁",
       "accessKey": "访问密钥 ID (Access Key)",
       "secretKey": "访问密钥 (Secret Key)",
       "endpoint": "对象存储端点",
       "region": "对象存储区域",
+      "pathStyleAccess": "S3 路径风格访问 (Path-Style)",
       "defaultFormatVersion": "新建表默认格式版本",
       "v1OperationField": "V1 操作类型标记列",
       "v1OperationOrderField": "V1 排序辅助列",

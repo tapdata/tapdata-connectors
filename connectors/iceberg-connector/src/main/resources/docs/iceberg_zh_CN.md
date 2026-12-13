@@ -14,12 +14,12 @@
 | 配置项 | 是否必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `catalogType` | 是 | `hadoop` | 目录类型：支持 `hadoop`（文件系统 / 对象存储）与 `hive`（Hive Metastore）。 |
-| `warehouse` | 是 | — | 仓库 URI，支持 `file://`、`hdfs://`、`s3a://`、`s3n://`、`oss://`、`cosn://`。 |
+| `warehouse` | 是 | — | 仓库 URI，支持 `file://`、`hdfs://`、`s3a://`、`s3n://`、`s3://`。 |
 | `namespace` | 否 | `default` | 默认命名空间（数据库名）。 |
 | `hiveMetastoreUris` | `hive` 时必填 | — | Hive Metastore Thrift URI，多个用逗号分隔（如 `thrift://host:9083`）。 |
 | `hiveLockEnabled` | 否 | `true` | 若 Metastore 不支持锁机制，设为 `false`。 |
 | `accessKey` / `secretKey` | 按需 | — | 对象存储凭据（所有日志与异常消息均自动脱敏，不输出明文）。 |
-| `endpoint` / `region` / `pathStyleAccess` | 按需 | — | 对象存储访问端点、区域及 Path-Style 开关（如连接 MinIO）。 |
+| `endpoint` / `region` / `pathStyleAccess` | 按需 | `pathStyleAccess=true` | 对象存储访问端点、区域及 Path-Style 开关（MinIO 保持 `true`，AWS S3 虚拟主机域名可设为 `false`）。 |
 
 ### 节点级配置
 
@@ -39,7 +39,7 @@
 
 | 配置项 | 说明 |
 | --- | --- |
-| `primaryKeys` | 当目标表未登记主键时，手动指定主键列名列表。 |
+| `primaryKeys` | 手动指定主键列名列表（优先于目标表已登记的主键；为空时依次回退到目标表主键与源表主键）。 |
 | `partitionSpec` | 分区字段定义（支持 `identity`、`years`、`months`、`days`、`hours`、`bucket`、`truncate`）。 |
 | `location` | 覆盖该新建表的存储路径。 |
 

@@ -17,6 +17,7 @@ public final class CatalogConfig {
     private final String secretKey;
     private final String endpoint;
     private final String region;
+    private final boolean pathStyleAccess;
     private final boolean objectStorageWarehouse;
     private final SecretRedactor secretRedactor;
 
@@ -30,6 +31,7 @@ public final class CatalogConfig {
             String secretKey,
             String endpoint,
             String region,
+            boolean pathStyleAccess,
             boolean objectStorageWarehouse,
             SecretRedactor secretRedactor) {
         this.catalogType = catalogType;
@@ -41,6 +43,7 @@ public final class CatalogConfig {
         this.secretKey = secretKey;
         this.endpoint = endpoint;
         this.region = region;
+        this.pathStyleAccess = pathStyleAccess;
         this.objectStorageWarehouse = objectStorageWarehouse;
         this.secretRedactor = secretRedactor == null ? SecretRedactor.empty() : secretRedactor;
     }
@@ -56,6 +59,7 @@ public final class CatalogConfig {
                 config.getSecretKey(),
                 config.getEndpoint(),
                 config.getRegion(),
+                config.isPathStyleAccess(),
                 config.isObjectStorageWarehouse(),
                 config.getSecretRedactor());
     }
@@ -94,6 +98,10 @@ public final class CatalogConfig {
 
     public String getRegion() {
         return region;
+    }
+
+    public boolean isPathStyleAccess() {
+        return pathStyleAccess;
     }
 
     public boolean isObjectStorageWarehouse() {

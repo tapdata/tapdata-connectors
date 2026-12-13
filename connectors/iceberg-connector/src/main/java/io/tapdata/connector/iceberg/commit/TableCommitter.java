@@ -1,5 +1,7 @@
 package io.tapdata.connector.iceberg.commit;
 
+import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
+import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import io.tapdata.connector.iceberg.table.TableHandle;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotUpdate;
@@ -12,7 +14,6 @@ import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.exceptions.ValidationException;
 
-import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
 
@@ -46,9 +47,6 @@ public class TableCommitter {
                 | RuntimeIOException e) {
             return CommitOutcome.failed(e);
         } catch (RuntimeException e) {
-            if (isCauseIOException(e)) {
-                return CommitOutcome.failed(e);
-            }
             return CommitOutcome.failed(e);
         }
     }
@@ -69,7 +67,20 @@ public class TableCommitter {
             if (summary != null && commitUser.equals(summary.get(CommitPlanner.PROP_JOB_ID))) {
                 String seqStr = summary.get(CommitPlanner.PROP_COMMIT_SEQ);
                 if (seqStr != null) {
-                    maxCommittedSeq = Long.parseLong(seqStr);
+                    try {
+                        maxCommittedSeq = Long.parseLong(seqStr.trim());
+                    } catch (NumberFormatException e) {
+                        throw new IcebergConnectorException(
+                                IcebergErrorCode.ICEBERG_STATE_CORRUPTED,
+                                "Corrupted snapshot summary property '"
+                                        + CommitPlanner.PROP_COMMIT_SEQ
+                                        + "' on table "
+                                        + tableHandle.id()
+                                        + ": '"
+                                        + seqStr
+                                        + "'",
+                                e);
+                    }
                     break;
                 }
             }
@@ -108,16 +119,5 @@ public class TableCommitter {
             }
         }
         return removed;
-    }
-
-    private static boolean isCauseIOException(Throwable t) {
-        Throwable cur = t;
-        while (cur != null) {
-            if (cur instanceof IOException) {
-                return true;
-            }
-            cur = cur.getCause();
-        }
-        return false;
     }
 }
