@@ -256,11 +256,11 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 **Purpose**: 文档、端到端验收与收尾
 
-- [ ] T073 [P] 编写连接器文档 `connectors/iceberg-connector/src/main/resources/docs/iceberg_en_US.md` 与 `iceberg_zh_CN.md`：配置说明、版本 1 表的下游读取查询、已知限制（初始同步不覆盖已有主键、新建表时间戳纳秒截断、未提供 before 镜像时的主键修改限制、对象存储上 `HadoopCatalog` 仅支持单写者、Java 17 要求）
+- [X] T073 [P] 编写连接器文档 `connectors/iceberg-connector/src/main/resources/docs/iceberg_en_US.md` 与 `iceberg_zh_CN.md`：配置说明、版本 1 表的下游读取查询、已知限制（初始同步不覆盖已有主键、新建表时间戳纳秒截断、未提供 before 镜像时的主键修改限制、对象存储上 `HadoopCatalog` 仅支持单写者、Java 17 要求）
 - [ ] T074 按 `specs/001-iceberg-connector/quickstart.md` 逐项验证，把结果记入 `specs/001-iceberg-connector/checklists/requirements.md` 的 Notes
 - [ ] T075 在引擎内执行 Spec 附录 §17.1 的端到端验收 A1–A10，把验收记录写入 `connectors/iceberg-connector/src/doc/acceptance.md`
 - [ ] T076 [P] 用默认微批参数（5000 条 / 10 秒）做一次吞吐压测，把结果写入 `specs/001-iceberg-connector/research.md` 并回填 Spec O-4
-- [ ] T077 清理：删除实现过程中的临时文件与无用代码，确认 `mvn -pl connectors/iceberg-connector test` 全绿
+- [X] T077 清理：删除实现过程中的临时文件与无用代码，确认 `mvn -pl connectors/iceberg-connector test` 全绿
 
 ---
 
