@@ -16,6 +16,7 @@ import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.config.TableSettings;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
+import io.tapdata.connector.iceberg.exception.SecretRedactor;
 import io.tapdata.connector.iceberg.record.RowMapper;
 import io.tapdata.connector.iceberg.schema.OperationMarkerColumn;
 import io.tapdata.connector.iceberg.schema.TapSchemaMapper;
@@ -96,6 +97,7 @@ public class IcebergService {
     private CommitCoordinator commitCoordinator;
     private MicroBatchCoordinator microBatchCoordinator;
     private OffsetReplayFilter offsetReplayFilter;
+    private StopController stopController;
     private Consumer<Object> flushOffsetCallback;
 
     public IcebergService(TapConnectionContext connectionContext) {
@@ -128,6 +130,10 @@ public class IcebergService {
                         config.getSecretRedactor());
         this.microBatchCoordinator = microBatchCoordinator;
         this.offsetReplayFilter = new OffsetReplayFilter(stateStore);
+        this.stopController =
+                new StopController(
+                        config.getWriteOptions().getStopTimeoutSeconds(),
+                        config.getSecretRedactor());
         this.flushOffsetCallback = flushOffsetCallback;
     }
 
@@ -146,6 +152,10 @@ public class IcebergService {
                 new MicroBatchCoordinator(
                         config.getWriteOptions().getMicroBatchMaxRecords(),
                         config.getWriteOptions().getCommitIntervalMs());
+        this.stopController =
+                new StopController(
+                        config.getWriteOptions().getStopTimeoutSeconds(),
+                        config.getSecretRedactor());
         if (connectionContext instanceof TapConnectorContext) {
             bindStateStore(((TapConnectorContext) connectionContext).getStateMap());
         }
@@ -170,9 +180,7 @@ public class IcebergService {
     }
 
     public void stop() throws Exception {
-        try {
-            flushAllOpenTables(CommitTrigger.FINAL);
-        } finally {
+        if (stopController == null) {
             abortAndClearAllOpenWritersQuietly();
             if (commitCoordinator != null) {
                 commitCoordinator.shutdown();
@@ -180,7 +188,17 @@ public class IcebergService {
             if (catalogHandle != null) {
                 catalogHandle.close();
             }
+            return;
         }
+        stopController.executeStop(
+                () -> flushAllOpenTables(CommitTrigger.FINAL),
+                this::abortAndClearAllOpenWritersQuietly,
+                () -> {
+                    if (commitCoordinator != null) {
+                        commitCoordinator.shutdown();
+                    }
+                },
+                catalogHandle);
     }
 
     public void closeQuietly() {
@@ -248,6 +266,7 @@ public class IcebergService {
             TapTable tapTable)
             throws Exception {
         checkStickyFailure();
+        ensureAccepting("writeRecords");
         if (connectorContext != null) {
             if (flushOffsetCallback == null) {
                 flushOffsetCallback = connectorContext.getFlushOffsetCallback();
@@ -440,10 +459,20 @@ public class IcebergService {
                                         + e.getMessage(),
                                 e,
                                 config.getSecretRedactor());
+                logWriteRejected(tableKey, wrapped.getErrorCode(), events.size(), wrapped.getMessage());
                 recordStickyFailure(wrapped);
                 throw wrapped;
+            } catch (IcebergConnectorException e) {
+                abortOpenWriterQuietly(tableKey);
+                if (e.getErrorCode() != IcebergErrorCode.ICEBERG_COMMIT_FAILED
+                        && e.getErrorCode() != IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN) {
+                    logWriteRejected(tableKey, e.getErrorCode(), events.size(), e.getMessage());
+                }
+                recordStickyFailure(e);
+                throw e;
             } catch (RuntimeException e) {
                 abortOpenWriterQuietly(tableKey);
+                logWriteRejected(tableKey, IcebergErrorCode.ICEBERG_WRITE_FAILED, events.size(), e.getMessage());
                 recordStickyFailure(e);
                 throw e;
             }
@@ -456,6 +485,7 @@ public class IcebergService {
     public CreateTableOptions createTable(
             TapConnectorContext connectorContext, TapCreateTableEvent event) throws Exception {
         checkStickyFailure();
+        ensureAccepting("createTable");
         bindContextIfNeeded(connectorContext);
         TapTable tapTable = event.getTable();
         TableIdentifier id = tableResolver.identifierOf(tapTable.getName());
@@ -475,6 +505,7 @@ public class IcebergService {
     public void dropTable(TapConnectorContext connectorContext, TapDropTableEvent event)
             throws Exception {
         checkStickyFailure();
+        ensureAccepting("dropTable");
         bindContextIfNeeded(connectorContext);
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         String tableKey = id.toString();
@@ -497,6 +528,7 @@ public class IcebergService {
     public void clearTable(TapConnectorContext connectorContext, TapClearTableEvent event)
             throws Exception {
         checkStickyFailure();
+        ensureAccepting("clearTable");
         bindContextIfNeeded(connectorContext);
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         String tableKey = id.toString();
@@ -530,6 +562,7 @@ public class IcebergService {
     public void processControl(TapConnectorContext connectorContext, ControlEvent controlEvent)
             throws Exception {
         checkStickyFailure();
+        ensureAccepting("processControl");
         if (connectorContext != null && flushOffsetCallback == null) {
             flushOffsetCallback = connectorContext.getFlushOffsetCallback();
         }
@@ -574,6 +607,7 @@ public class IcebergService {
                 executeCallbacks(Collections.singletonList(ready));
             }
         } catch (IcebergConnectorException e) {
+            logWriteRejected("_control", e.getErrorCode(), 1, e.getMessage());
             recordStickyFailure(e);
             throw e;
         }
@@ -582,6 +616,7 @@ public class IcebergService {
     public void afterInitialSync(TapConnectorContext connectorContext, TapTable table)
             throws Exception {
         checkStickyFailure();
+        ensureAccepting("afterInitialSync");
         if (table == null) {
             return;
         }
@@ -599,8 +634,29 @@ public class IcebergService {
                 new IcebergConnectorException(
                         IcebergErrorCode.ICEBERG_DDL_UNSUPPORTED,
                         "Unsupported DDL event '" + eventName + "' on table '" + tableId + "'");
+        logWriteRejected(tableId, failure.getErrorCode(), 1, failure.getMessage());
         recordStickyFailure(failure);
         throw failure;
+    }
+
+    private void ensureAccepting(String operation) {
+        if (stopController != null) {
+            stopController.ensureAccepting(operation);
+        }
+    }
+
+    private void logWriteRejected(
+            String table, IcebergErrorCode errorCode, int batchSize, String message) {
+        if (log == null) {
+            return;
+        }
+        SecretRedactor redactor = config == null ? SecretRedactor.empty() : config.getSecretRedactor();
+        log.error(
+                "event=iceberg_write_rejected table={} errorCode={} batchSize={} message={}",
+                table,
+                errorCode.name(),
+                batchSize,
+                redactor.redact(message == null ? "" : message));
     }
 
     protected void flushAllOpenTables(CommitTrigger trigger) throws Exception {

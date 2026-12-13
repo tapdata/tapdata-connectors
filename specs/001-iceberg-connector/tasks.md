@@ -239,14 +239,14 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ### Tests for User Story 7 ⚠️
 
-- [ ] T068 [P] [US7] 写测试 `T/service/StopTest.java`：有未提交数据时停止后数据可见且 `CatalogHandle` 被关闭；提交挂起超过 `stopTimeoutSeconds` 时停止以失败返回
-- [ ] T069 [P] [US7] 写测试 `T/service/LoggingTest.java`：`iceberg_commit`（含 `trigger` 取值 `size`/`time`/`final`/`ddl`）、`iceberg_commit_failure`、`iceberg_recover`、`iceberg_write_rejected` 四类事件的字段齐全（见 `contracts/error-codes.md`），且含对象存储 `accessKey`/`secretKey` 的错误与日志均已脱敏
+- [X] T068 [P] [US7] 写测试 `T/service/StopTest.java`：有未提交数据时停止后数据可见且 `CatalogHandle` 被关闭；提交挂起超过 `stopTimeoutSeconds` 时停止以失败返回
+- [X] T069 [P] [US7] 写测试 `T/service/LoggingTest.java`：`iceberg_commit`（含 `trigger` 取值 `size`/`time`/`final`/`ddl`）、`iceberg_commit_failure`、`iceberg_recover`、`iceberg_write_rejected` 四类事件的字段齐全（见 `contracts/error-codes.md`），且含对象存储 `accessKey`/`secretKey` 的错误与日志均已脱敏
 
 ### Implementation for User Story 7
 
-- [ ] T070 [US7] 实现 `M/service/StopController.java`：停止接收新事件 → 各表最终提交 → 关闭写入器、`CatalogHandle` 与文件系统客户端；总预算 `stopTimeoutSeconds`，不可重置
-- [ ] T071 [US7] 在 `M/commit/CommitCoordinator.java`、`M/service/IcebergService.java` 埋入四类结构化日志事件及凭据脱敏逻辑
-- [ ] T072 [US7] 调整 `M/service/StopController.java`、`M/service/IcebergService.java` 直到 T068、T069 通过
+- [X] T070 [US7] 实现 `M/service/StopController.java`：停止接收新事件 → 各表最终提交 → 关闭写入器、`CatalogHandle` 与文件系统客户端；总预算 `stopTimeoutSeconds`，不可重置
+- [X] T071 [US7] 在 `M/commit/CommitCoordinator.java`、`M/service/IcebergService.java` 埋入四类结构化日志事件及凭据脱敏逻辑
+- [X] T072 [US7] 调整 `M/service/StopController.java`、`M/service/IcebergService.java` 直到 T068、T069 通过
 
 **Checkpoint**: 全部用户故事可用
 
