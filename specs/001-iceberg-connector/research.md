@@ -63,7 +63,16 @@
 
 **Alternatives considered**: 依赖引擎在检查点时通知连接器：不存在这个接口。
 
-**未决（Spec O-2）**: `OffsetReplayFilter` 依赖位点可比较先后、以及 `stateMap` 写入在崩溃后可见，两点都未在真实引擎里验证。验证列为实现任务；验证不通过时的降级方案需要用户决定（Spec FR-016 的待澄清标记）。
+**已验证（T051–T053，2026-12-13，对照 `../tapdata` 引擎源码 + 本仓库源连接器 + Maven Failsafe IT）**:
+- **前提 1（同一 `sourceLane` 内 `streamOffset` 可比较先后）——不普遍成立**：
+  - 源码证据：`../tapdata/iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkBaseNode.java:1555-1566` 原样透传源连接器的 `Object streamOffset`，引擎不附加全局递增序号，也不要求实现 `Comparable`。
+  - 主流源连接器位点类型均未实现 `Comparable` 且无统一全序：`MysqlStreamOffset`（`Map<String, String>` 含 `file`/`pos`/`gtids`）、`PostgresOffset`（POJO）、`MongoV4StreamOffset`（不透明 BSON `resumeToken`）、`ShareCDCOffset`（多键 `sequenceMap` + 原始 `streamOffset`）。
+  - Failsafe 实测（`OffsetComparabilityIT`，2/2 通过）：纯标量数字位点可比较，但对 MySQL binlog `Map` 做通用字符串比较会把更新的 `pos=100` 误判为小于 `pos=9`，若盲目过滤会导致静默丢数据。
+- **前提 2（`stateMap` 写入在进程崩溃后可见）——仅在默认持久化外置存储且 `writeDelaySeconds == 0` 时成立**：
+  - 源码证据：`../tapdata/iengine/iengine-common/src/main/java/io/tapdata/flow/engine/V2/entity/PdkStateMap.java:70-88,249-250` 经 `ConstructIMap` 写 Hazelcast `IMap`，`ExternalStorageUtil.java:56,140` 默认 `DEFAULT_WRITE_DELAY_SECONDS = 0`，`PersistenceStorage.java:139-144` 将 `MapStoreConfig.setWriteDelaySeconds(0)` 配为同步 write-through（直写 MongoDB / RocksDB / HttpTM）。
+  - 风险边界：`PdkStateMap` 未强制覆盖 `writeDelaySeconds`，若运维将默认 `ExternalStorage` 配为 `memory` 或 `writeDelaySeconds > 0`（write-behind），`SIGKILL` 时内存态会丢失。
+  - Failsafe 实测（`StateDurabilityIT`，1/1 通过，真实子 JVM `SIGKILL`）：write-through 下 `commitUser`/`nextSeq`/`pending`/`lane.offset` 全部存活；write-behind / `memory` 下全部丢失。
+- **影响与下一步（T054）**：版本 2、3 不依赖 `OffsetReplayFilter`，仍完整满足 Exactly-Once；版本 1 增量无法在全源连接器上依赖 `OffsetReplayFilter` 做到严格去重，进入 **T054** 由用户确认版本 1 是否降级为"至少一次"（保留下游 `ROW_NUMBER() ... ORDER BY _tapdata_op_ts DESC` 幂等合并）。
 
 ## R-7 版本 1 的标记列与排序辅助列
 
