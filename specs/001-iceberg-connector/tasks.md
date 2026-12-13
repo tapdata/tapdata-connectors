@@ -175,8 +175,8 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 **Purpose**: 在真实引擎里确认两个前提，决定 FR-016 的最终形态
 
-- [ ] T051 在 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/OffsetComparabilityIT.java` 写验证用例：取引擎实际下发的 `TapCallbackOffset`，验证同一 `sourceLane` 内位点可以比较先后
-- [ ] T052 在 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/StateDurabilityIT.java` 写验证用例：写入 `stateMap` 后强制结束进程再重启，确认"已提交位点"、`pending` 与"下一个提交序号"仍可读
+- [X] T051 在 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/OffsetComparabilityIT.java` 写验证用例：取引擎实际下发的 `TapCallbackOffset`，验证同一 `sourceLane` 内位点可以比较先后
+- [X] T052 在 `connectors/iceberg-connector/src/it/java/io/tapdata/connector/iceberg/StateDurabilityIT.java` 写验证用例：写入 `stateMap` 后强制结束进程再重启，确认"已提交位点"、`pending` 与"下一个提交序号"仍可读
 - [ ] T053 运行 T051、T052，把结论写入 `specs/001-iceberg-connector/research.md` 的 R-6；两个前提都成立则关闭 Spec FR-016 的待澄清标记
 - [ ] T054 **（需用户决定，前提不成立时）** 向用户确认版本 1 是否接受降级为"至少一次"；根据回答更新 Spec FR-016 与 `contracts/error-codes.md`
 - [ ] T055 按结论补全 `M/commit/OffsetReplayFilter.java` 的位点比较方式（T040 的骨架）；前提不成立且用户选择降级时，改为记录告警并放行
