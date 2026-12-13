@@ -17,6 +17,7 @@ public final class CatalogProviderFactory {
 
     static {
         register("hadoop", HadoopCatalogProvider::new);
+        register("hive", HiveCatalogProvider::new);
     }
 
     private CatalogProviderFactory() {}

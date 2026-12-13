@@ -78,4 +78,87 @@ class CatalogProviderFactoryTest {
                         IcebergConnectorException.class, () -> provider.testConnection(badConfig));
         assertEquals(IcebergErrorCode.ICEBERG_CATALOG_UNAVAILABLE, ex.getErrorCode());
     }
+
+    @Test
+    void registersHiveProviderConfiguresS3AndChecksJavaVersion() {
+        CatalogProvider hive = CatalogProviderFactory.create("hive");
+        assertEquals("hive", hive.type());
+
+        CatalogConfig s3Cfg =
+                new CatalogConfig(
+                        "hadoop",
+                        "s3a://my-bucket/wh",
+                        "db",
+                        null,
+                        true,
+                        "AKIA_TEST",
+                        "SUPER_SECRET_KEY",
+                        "http://127.0.0.1:9000",
+                        "us-east-1",
+                        true,
+                        new SecretRedactor(java.util.List.of("AKIA_TEST", "SUPER_SECRET_KEY")));
+        org.apache.hadoop.conf.Configuration conf = HadoopCatalogProvider.buildHadoopConfiguration(s3Cfg);
+        assertEquals("org.apache.hadoop.fs.s3a.S3AFileSystem", conf.get("fs.s3a.impl"));
+        assertEquals("AKIA_TEST", conf.get("fs.s3a.access.key"));
+        assertEquals("SUPER_SECRET_KEY", conf.get("fs.s3a.secret.key"));
+        assertEquals("http://127.0.0.1:9000", conf.get("fs.s3a.endpoint"));
+        assertEquals("us-east-1", conf.get("fs.s3a.endpoint.region"));
+
+        CatalogConfig hiveCfg =
+                new CatalogConfig(
+                        "hive",
+                        "file:///tmp/wh",
+                        "db",
+                        "thrift://localhost:9083",
+                        false,
+                        null,
+                        null,
+                        null,
+                        null,
+                        false,
+                        SecretRedactor.empty());
+        java.util.Map<String, String> hiveProps = HiveCatalogProvider.buildCatalogProperties(hiveCfg);
+        assertEquals("thrift://localhost:9083", hiveProps.get("uri"));
+        assertEquals("false", hiveProps.get(HiveCatalogProvider.PROP_HIVE_LOCK_ENABLED));
+
+        IcebergConnectorException javaEx =
+                assertThrows(
+                        IcebergConnectorException.class,
+                        () -> io.tapdata.connector.iceberg.config.IcebergConfig.checkJavaVersion(11));
+        assertEquals(IcebergErrorCode.ICEBERG_JAVA_VERSION_UNSUPPORTED, javaEx.getErrorCode());
+    }
+
+    @Test
+    void connectionTestReportsJavaConfigAndCatalogItems(@TempDir Path tempDir) throws Exception {
+        io.tapdata.entity.utils.DataMap connCfg = new io.tapdata.entity.utils.DataMap();
+        connCfg.put("catalogType", "hadoop");
+        connCfg.put("warehouse", tempDir.toUri().toString());
+        connCfg.put("namespace", "test_db");
+
+        io.tapdata.pdk.apis.context.TapConnectionContext ctx =
+                new io.tapdata.pdk.apis.context.TapConnectionContext(
+                        null, connCfg, new io.tapdata.entity.utils.DataMap(), null);
+        io.tapdata.connector.iceberg.service.IcebergService svc =
+                new io.tapdata.connector.iceberg.service.IcebergService(ctx);
+
+        java.util.List<io.tapdata.pdk.apis.entity.TestItem> items = new java.util.ArrayList<>();
+        svc.connectionTest(items::add);
+        assertEquals(3, items.size());
+        assertTrue(items.stream().allMatch(i -> i.getResult() == io.tapdata.pdk.apis.entity.TestItem.RESULT_SUCCESSFULLY));
+
+        io.tapdata.entity.utils.DataMap badCfg = new io.tapdata.entity.utils.DataMap();
+        badCfg.put("catalogType", "rest");
+        badCfg.put("warehouse", tempDir.toUri().toString());
+        io.tapdata.pdk.apis.context.TapConnectionContext badCtx =
+                new io.tapdata.pdk.apis.context.TapConnectionContext(
+                        null, badCfg, new io.tapdata.entity.utils.DataMap(), null);
+        io.tapdata.connector.iceberg.service.IcebergService badSvc =
+                new io.tapdata.connector.iceberg.service.IcebergService(badCtx);
+        java.util.List<io.tapdata.pdk.apis.entity.TestItem> badItems = new java.util.ArrayList<>();
+        IcebergConnectorException ex =
+                assertThrows(IcebergConnectorException.class, () -> badSvc.connectionTest(badItems::add));
+        assertEquals(IcebergErrorCode.ICEBERG_CATALOG_TYPE_UNSUPPORTED, ex.getErrorCode());
+        assertEquals(2, badItems.size());
+        assertEquals(io.tapdata.pdk.apis.entity.TestItem.RESULT_FAILED, badItems.get(1).getResult());
+    }
 }

@@ -199,17 +199,26 @@ public class IcebergService {
             consumer.accept(new TestItem("Java Version (>= 17)", TestItem.RESULT_FAILED, e.getMessage()));
             throw e;
         }
-        IcebergConfig testConfig =
-                IcebergConfig.fromMaps(
-                        connectionContext.getConnectionConfig(),
-                        connectionContext.getNodeConfig(),
-                        connectionContext.getTableNodeConfig());
-        CatalogProvider provider = CatalogProviderFactory.create(testConfig.getCatalogType());
+        IcebergConfig testConfig;
+        CatalogProvider provider;
+        try {
+            testConfig =
+                    IcebergConfig.fromMaps(
+                            connectionContext.getConnectionConfig(),
+                            connectionContext.getNodeConfig(),
+                            connectionContext.getTableNodeConfig());
+            provider = CatalogProviderFactory.create(testConfig.getCatalogType());
+            consumer.accept(new TestItem("Configuration", TestItem.RESULT_SUCCESSFULLY, null));
+        } catch (IcebergConnectorException e) {
+            consumer.accept(new TestItem("Configuration", TestItem.RESULT_FAILED, e.getMessage()));
+            throw e;
+        }
         try {
             provider.testConnection(CatalogConfig.from(testConfig));
             consumer.accept(new TestItem("Catalog Connection", TestItem.RESULT_SUCCESSFULLY, null));
         } catch (IcebergConnectorException e) {
-            consumer.accept(new TestItem("Catalog Connection", TestItem.RESULT_FAILED, e.getMessage()));
+            String safeMsg = testConfig.getSecretRedactor().redact(e.getMessage());
+            consumer.accept(new TestItem("Catalog Connection", TestItem.RESULT_FAILED, safeMsg));
             throw e;
         }
     }
