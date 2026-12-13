@@ -272,6 +272,14 @@ public class IcebergService {
                                 config.getWriteOptions(), tableHandle.formatVersion());
 
                 int writtenEvents = 0;
+                int insertedCount = 0;
+                int updatedCount = 0;
+                int deletedCount = 0;
+                Schema deleteSchema =
+                        tableHandle.formatVersion() >= 2 && meta.cdc
+                                ? TypeUtil.select(tableHandle.schema(), meta.primaryKeyFieldIds)
+                                : null;
+
                 for (TapRecordEvent event : events) {
                     if (writerCtx.strategy.requiresRollBeforeNextWrite()) {
                         readyCallbacks =
@@ -286,16 +294,67 @@ public class IcebergService {
                         Record rec = rowMapper.toRecord(tableHandle, after, v1SysCols);
                         writerCtx.strategy.write(WriteEnvelope.insert(rec, null));
                         writtenEvents++;
+                        insertedCount++;
+                    } else if (tableHandle.formatVersion() >= 2) {
+                        if (event instanceof TapInsertRecordEvent) {
+                            Map<String, Object> after = ((TapInsertRecordEvent) event).getAfter();
+                            Record rec = rowMapper.toRecord(tableHandle, after, v1SysCols);
+                            Record key = rowMapper.toKeyRecord(tableHandle, deleteSchema, after);
+                            writerCtx.strategy.write(WriteEnvelope.insert(rec, key));
+                            insertedCount++;
+                        } else if (event instanceof TapUpdateRecordEvent) {
+                            TapUpdateRecordEvent upd = (TapUpdateRecordEvent) event;
+                            Map<String, Object> before = upd.getBefore();
+                            Map<String, Object> after = upd.getAfter();
+                            if (rowMapper.isPrimaryKeyChanged(
+                                    tableHandle, meta.primaryKeyNames, before, after)) {
+                                Record oldKey =
+                                        rowMapper.toKeyRecord(tableHandle, deleteSchema, before);
+                                writerCtx.strategy.write(WriteEnvelope.delete(null, oldKey));
+                                Record newRec = rowMapper.toRecord(tableHandle, after, v1SysCols);
+                                Record newKey =
+                                        rowMapper.toKeyRecord(tableHandle, deleteSchema, after);
+                                writerCtx.strategy.write(WriteEnvelope.insert(newRec, newKey));
+                            } else {
+                                Record rec = rowMapper.toRecord(tableHandle, after, v1SysCols);
+                                Record key = rowMapper.toKeyRecord(tableHandle, deleteSchema, after);
+                                writerCtx.strategy.write(WriteEnvelope.update(rec, key));
+                            }
+                            updatedCount++;
+                        } else if (event instanceof TapDeleteRecordEvent) {
+                            Map<String, Object> before = ((TapDeleteRecordEvent) event).getBefore();
+                            Record key = rowMapper.toKeyRecord(tableHandle, deleteSchema, before);
+                            writerCtx.strategy.write(WriteEnvelope.delete(null, key));
+                            deletedCount++;
+                        }
+                        writtenEvents++;
+                        updateLastOffsetText(writerCtx, event);
                     } else {
-                        throw new UnsupportedOperationException("CDC write path implemented in Phase 4-5");
+                        throw new UnsupportedOperationException("V1 CDC write path implemented in Phase 5");
                     }
                 }
 
+                result.incrementInserted(insertedCount);
+                result.incrementModified(updatedCount);
+                result.incrementRemove(deletedCount);
+
                 if (!meta.cdc) {
-                    result.incrementInserted(writtenEvents);
                     boolean commitBySize = microBatchCoordinator.acceptInitial(tableKey, writtenEvents);
                     if (commitBySize) {
                         commitTableLocked(tableKey, CommitTrigger.SIZE);
+                    }
+                } else {
+                    long nowMs = System.currentTimeMillis();
+                    MicroBatchCoordinator.Decision decision =
+                            microBatchCoordinator.acceptCdc(
+                                    tableKey, writtenEvents, meta.sourceLanes, nowMs);
+                    reserveCdcOffsetsForBatch(events, tapTable.getName());
+                    if (decision.shouldCommit()) {
+                        CommitTrigger trigger =
+                                decision.isBySize() ? CommitTrigger.SIZE : CommitTrigger.TIME;
+                        readyCallbacks =
+                                mergeCallbacks(
+                                        readyCallbacks, commitTableLocked(tableKey, trigger));
                     }
                 }
             } catch (IOException e) {
@@ -580,6 +639,42 @@ public class IcebergService {
     protected void abortAndClearAllOpenWritersQuietly() {
         for (String key : new ArrayList<>(openWriters.keySet())) {
             abortOpenWriterQuietly(key);
+        }
+    }
+
+    private void updateLastOffsetText(OpenTableWriter writerCtx, TapRecordEvent event) {
+        Map<String, Object> info = event.getInfo();
+        if (info == null) {
+            return;
+        }
+        Object streamOffset = info.get(TapCallbackOffset.KEY_STREAM_OFFSET);
+        if (streamOffset != null) {
+            writerCtx.lastOffsetText = streamOffset.toString();
+        }
+    }
+
+    protected void reserveCdcOffsetsForBatch(List<TapRecordEvent> events, String tableName) {
+        for (TapRecordEvent event : events) {
+            Map<String, Object> info = event.getInfo();
+            if (info == null) {
+                continue;
+            }
+            Object streamOffset = info.get(TapCallbackOffset.KEY_STREAM_OFFSET);
+            if (streamOffset == null) {
+                continue;
+            }
+            String lane = extractFirstSourceLane(info.get(TapCallbackOffset.KEY_NODE_IDS));
+            TapCallbackOffset payload =
+                    new TapCallbackOffset()
+                            .streamOffset(streamOffset)
+                            .tableId(tableName)
+                            .syncStage("CDC")
+                            .sourceTime((Long) info.get(TapCallbackOffset.KEY_SOURCE_TIME))
+                            .nodeIds(info.get(TapCallbackOffset.KEY_NODE_IDS));
+            if (event.getReferenceTime() != null) {
+                payload.eventTime(event.getReferenceTime());
+            }
+            microBatchCoordinator.reserveCdcOffset(lane, payload);
         }
     }
 

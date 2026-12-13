@@ -517,7 +517,7 @@ public final class WriteStrategyFactory {
 
 `RecordDeltaTaskWriter` 的结构移植自 Flink 的 `BaseDeltaTaskWriter` + `UnpartitionedDeltaWriter` / `PartitionedDeltaWriter`，行类型换成 `org.apache.iceberg.data.Record`：
 
-- 继承 `BaseTaskWriter<Record>`，构造时 `useDv = false`（流式写入不产生 deletion vector）。
+- 继承 `BaseTaskWriter<Record>`，构造时按格式版本传 `useDv = (formatVersion >= 3)`（Iceberg 1.12.0 `MergingSnapshotProducer` 禁止 V3 表写入 V2 格式的 Parquet 位置删除文件，因此 V3 表的同提交内去重位置删除通过 `dvFileWriter()` 写 Puffin DV，跨提交 upsert 仍统一写 equality delete；`close()` 时须调用 `super.close()` 以刷出 DV 文件）。
 - 持有两个 `InternalRecordWrapper`：`rowWrapper = new InternalRecordWrapper(schema.asStruct())` 与 `keyWrapper = new InternalRecordWrapper(deleteSchema.asStruct())`。
 - 内部定义 `RecordDeltaWriter extends BaseEqualityDeltaWriter`：`asStructLike(Record data)` 返回 `rowWrapper.wrap(data)`，`asStructLikeKey(Record key)` 返回 `keyWrapper.wrap(key)`。
 - 无分区表：单个 `RecordDeltaWriter`，分区参数传 `null`。

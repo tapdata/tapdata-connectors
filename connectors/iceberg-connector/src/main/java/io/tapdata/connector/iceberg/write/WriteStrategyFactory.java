@@ -22,7 +22,7 @@ public final class WriteStrategyFactory {
         if (tableHandle.formatVersion() == 1 || stage == SyncStage.INITIAL_SYNC) {
             return new AppendOnlyStrategy(tableHandle, commitUser, commitSeq, options);
         }
-        throw new UnsupportedOperationException(
-                "EqualityDeltaStrategy for V2/V3 CDC is implemented in Phase 4 (T031-T032)");
+        return new EqualityDeltaStrategy(
+                tableHandle, commitUser, commitSeq, primaryKeyFieldIds, options);
     }
 }

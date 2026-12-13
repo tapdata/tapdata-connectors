@@ -105,16 +105,16 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ### Tests for User Story 2 ⚠️
 
-- [ ] T029 [P] [US2] 写测试 `T/write/RecordDeltaTaskWriterTest.java`：`INSERT`/`UPDATE` 产生 data 文件 + 仅含主键列的删除文件；`DELETE`（仅含主键列、无非主键列）只产生删除文件且在 date/timestamp 分区表上正确路由；同提交内同主键两次写入读回只有一行
-- [ ] T030 [P] [US2] 写测试 `T/service/CdcUpsertTest.java`：多次提交的插入、更新、删除、删除后再插入、以及携带 before 镜像修改主键值的更新序列，读回结果与源表一致；多表共享同一 `sourceLane` 时位点回调严格按栅栏顺序触发
+- [X] T029 [P] [US2] 写测试 `T/write/RecordDeltaTaskWriterTest.java`：`INSERT`/`UPDATE` 产生 data 文件 + 仅含主键列的删除文件；`DELETE`（仅含主键列、无非主键列）只产生删除文件且在 date/timestamp 分区表上正确路由；同提交内同主键两次写入读回只有一行
+- [X] T030 [P] [US2] 写测试 `T/service/CdcUpsertTest.java`：多次提交的插入、更新、删除、删除后再插入、以及携带 before 镜像修改主键值的更新序列，读回结果与源表一致；多表共享同一 `sourceLane` 时位点回调严格按栅栏顺序触发
 
 ### Implementation for User Story 2
 
-- [ ] T031 [US2] 实现 `M/write/RecordDeltaTaskWriter.java`：继承 `BaseTaskWriter<Record>`（`useDv = false`），持有 `schema` 与 `deleteSchema` 两个 `InternalRecordWrapper`，内部 `RecordDeltaWriter extends BaseEqualityDeltaWriter` 实现 `asStructLike` 与 `asStructLikeKey`；无分区单个写入器，分区按 `new PartitionKey(spec, deleteSchema)` + `keyWrapper` 路由（移植 Spec 附录 §22.2 的 `BaseDeltaTaskWriter`、`UnpartitionedDeltaWriter`、`PartitionedDeltaWriter`）
-- [ ] T032 [US2] 实现 `M/write/EqualityDeltaStrategy.java`：`INSERT`/`UPDATE` 先 `deleteKey` 再 `write`，`DELETE` 只 `deleteKey`；删除文件的行 schema 为主键列投影（`TypeUtil.select`），`new GenericFileWriterFactory.Builder(table)` 同时配置 `equalityFieldIds` 与 `equalityDeleteRowSchema`
-- [ ] T033 [US2] 在 `M/service/IcebergService.java` 增加前置校验：主键非空（`ICEBERG_PRIMARY_KEY_MISSING`）、主键列为非浮点基本类型（`ICEBERG_PRIMARY_KEY_INVALID`）、版本 2/3 分区表每个分区字段的来源列属于主键（`ICEBERG_PARTITION_UPSERT_UNSUPPORTED`，见 `data-model.md` 的 `TargetTable` 约束）
-- [ ] T034 [US2] 在 `M/service/IcebergService.java` 接通增量路径：`acceptCdc` & `reserveCdcOffset` → 携带 before 镜像修改主键的 `UPDATE` 拆为 `DELETE(oldKey)` + `INSERT(newRow, newKey)` → `EqualityDeltaStrategy` 写入 → 提交 → 释放锁后按 `MicroBatchCoordinator.markCommitted` 返回的顺序确认位点
-- [ ] T035 [US2] 调整 `M/write/RecordDeltaTaskWriter.java`、`M/write/EqualityDeltaStrategy.java`、`M/service/IcebergService.java` 直到 T029、T030 通过
+- [X] T031 [US2] 实现 `M/write/RecordDeltaTaskWriter.java`：继承 `BaseTaskWriter<Record>`（`useDv = formatVersion >= 3`，满足 Iceberg 1.12.0 V3 位置删除要求），持有 `schema` 与 `deleteSchema` 两个 `InternalRecordWrapper`，内部 `RecordDeltaWriter extends BaseEqualityDeltaWriter` 实现 `asStructLike` 与 `asStructLikeKey`；无分区单个写入器，分区按 `new PartitionKey(spec, deleteSchema)` + `keyWrapper` 路由（移植 Spec 附录 §22.2 的 `BaseDeltaTaskWriter`、`UnpartitionedDeltaWriter`、`PartitionedDeltaWriter`）
+- [X] T032 [US2] 实现 `M/write/EqualityDeltaStrategy.java`：`INSERT`/`UPDATE` 先 `deleteKey` 再 `write`，`DELETE` 只 `deleteKey`；删除文件的行 schema 为主键列投影（`TypeUtil.select`），`new GenericFileWriterFactory.Builder(table)` 同时配置 `equalityFieldIds` 与 `equalityDeleteRowSchema`
+- [X] T033 [US2] 在 `M/service/IcebergService.java` 增加前置校验：主键非空（`ICEBERG_PRIMARY_KEY_MISSING`）、主键列为非浮点基本类型（`ICEBERG_PRIMARY_KEY_INVALID`）、版本 2/3 分区表每个分区字段的来源列属于主键（`ICEBERG_PARTITION_UPSERT_UNSUPPORTED`，见 `data-model.md` 的 `TargetTable` 约束）
+- [X] T034 [US2] 在 `M/service/IcebergService.java` 接通增量路径：`acceptCdc` & `reserveCdcOffset` → 携带 before 镜像修改主键的 `UPDATE` 拆为 `DELETE(oldKey)` + `INSERT(newRow, newKey)` → `EqualityDeltaStrategy` 写入 → 提交 → 释放锁后按 `MicroBatchCoordinator.markCommitted` 返回的顺序确认位点
+- [X] T035 [US2] 调整 `M/write/RecordDeltaTaskWriter.java`、`M/write/EqualityDeltaStrategy.java`、`M/service/IcebergService.java` 直到 T029、T030 通过
 
 **Checkpoint**: 版本 2、3 的表可以持续同步变更，每个主键最多一行
 
