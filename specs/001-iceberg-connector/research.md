@@ -14,7 +14,12 @@
 - 直接依赖 `iceberg-flink-runtime` 并在引擎里起 Flink mini-cluster：被否决，违背"运行在 Tapdata 引擎里、不依赖 Flink"的要求。
 - 只依赖 `iceberg-core`、不要 `iceberg-data`：被否决，`GenericFileWriterFactory`（`GenericRecord` 的文件写入器工厂）在 `iceberg-data` 模块。
 
-**待实现时确认**: Iceberg 1.12.0 的构建基线是 Hadoop 3.4.3，而 `paimon-plus-connector` 用的是 3.3.6。两个连接器是否类加载隔离取决于引擎的连接器加载器，列为 T002 的验证项（Spec 附录 R-3）。
+**已验证（T002，2026-12-13）**:
+- `mvn -pl connectors/iceberg-connector -am -DskipTests package`（JDK 17）与 `dependency:tree` 均通过。
+- 实际依赖版本：Iceberg 1.12.0、Parquet 1.17.1、Hadoop 3.4.3（`hadoop-common` / `hadoop-hdfs-client` / `hadoop-aws`）、Hive Metastore 2.3.10。
+- `hive-metastore:2.3.10` 在 POM 中需排除 `jdk.tools:jdk.tools`（JDK 17 无 `tools.jar`）、`parquet-hadoop-bundle:1.8.1`（避免遮蔽 Parquet 1.17.1）、`hive-shims-0.23`（避免拉入 Hadoop 2.7.2 YARN）及 `hbase-*`/`orc-core`/`derby`/`jetty-all`。
+- `ServicesResourceTransformer` 已正确合并 `META-INF/services/org.apache.hadoop.fs.FileSystem`（包含 Local/HDFS/WebHDFS；`S3AFileSystem` 通过 `fs.s3a.impl` 加载；Iceberg 1.12.0 的 `FileIO` 通过 `CatalogUtil.loadFileIO` 反射加载而非 `ServiceLoader`）。
+- 与 `paimon-plus-connector`（Hadoop 3.3.6）为各自独立 shade 的连接器 jar，运行期由引擎连接器类加载器隔离（实机双连接器同进程验证随端到端验收覆盖）。
 
 ## R-2 Java 版本
 

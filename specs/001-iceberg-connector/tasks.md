@@ -35,10 +35,10 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 **Purpose**: 建立可构建的模块骨架，并确认依赖与打包可行
 
-- [ ] T001 在 `connectors/iceberg-connector/pom.xml` 创建模块：`<java.version>17</java.version>`，依赖 `iceberg-core`、`iceberg-data`、`iceberg-parquet`、`iceberg-hive-metastore`（统一 1.12.0）、`tapdata-pdk-api`（provided，继承父 POM 版本），shade 插件带 `ServicesResourceTransformer` 与 `ManifestResourceTransformer` 并排除 log4j、slf4j 绑定（打包规则见 `research.md` R-9）；在 `connectors/pom.xml` 注册 `<module>iceberg-connector</module>`
-- [ ] T002 验证依赖与打包：运行 `mvn -pl connectors/iceberg-connector -am -DskipTests package` 与 `dependency:tree`，确认产物 `META-INF/services/org.apache.iceberg.io.FileIO` 存在、Hadoop 构件版本与引擎不冲突；把 Hadoop 版本和类加载隔离结论追加到 `specs/001-iceberg-connector/research.md` 的 R-1
-- [ ] T003 [P] 在 `connectors/iceberg-connector/src/main/resources/spec.json` 定义连接级、节点级、表级配置项，并在 `configOptions.capabilities` 中声明 `{ "id": "flush_offset_callback" }`；键名、类型、默认值与 `contracts/connector-config.md` 一致
-- [ ] T004 [P] 创建入口类 `M/IcebergConnector.java`：`@TapConnectorClass("spec.json")`，继承 `ConnectorBase`，按 `contracts/engine-capabilities.md` 注册能力（含 `supportCreateIndex` 空操作忽略、以及 `supportNewFieldFunction` / `supportDropFieldFunction` / `supportAlterFieldNameFunction` / `supportAlterFieldAttributesFunction` 字段 DDL 显式拦截），codec 注册不盲目将结构化 `TapArrayValue`/`TapMapValue` 压平为 JSON 字符串；方法体先转交给 `M/service/IcebergService.java`（本任务只建空壳）
+- [X] T001 在 `connectors/iceberg-connector/pom.xml` 创建模块：`<java.version>17</java.version>`，依赖 `iceberg-core`、`iceberg-data`、`iceberg-parquet`、`iceberg-hive-metastore`（统一 1.12.0）、`tapdata-pdk-api`（provided，继承父 POM 版本），shade 插件带 `ServicesResourceTransformer` 与 `ManifestResourceTransformer` 并排除 log4j、slf4j 绑定（打包规则见 `research.md` R-9）；在 `connectors/pom.xml` 注册 `<module>iceberg-connector</module>`
+- [X] T002 验证依赖与打包：运行 `mvn -pl connectors/iceberg-connector -am -DskipTests package` 与 `dependency:tree`，确认产物 `META-INF/services/org.apache.iceberg.io.FileIO` 存在、Hadoop 构件版本与引擎不冲突；把 Hadoop 版本和类加载隔离结论追加到 `specs/001-iceberg-connector/research.md` 的 R-1
+- [X] T003 [P] 在 `connectors/iceberg-connector/src/main/resources/spec.json` 定义连接级、节点级、表级配置项，并在 `configOptions.capabilities` 中声明 `{ "id": "flush_offset_callback" }`；键名、类型、默认值与 `contracts/connector-config.md` 一致
+- [X] T004 [P] 创建入口类 `M/IcebergConnector.java`：`@TapConnectorClass("spec.json")`，继承 `ConnectorBase`，按 `contracts/engine-capabilities.md` 注册能力（含 `supportCreateIndex` 空操作忽略、以及 `supportNewFieldFunction` / `supportDropFieldFunction` / `supportAlterFieldNameFunction` / `supportAlterFieldAttributesFunction` 字段 DDL 显式拦截），codec 注册不盲目将结构化 `TapArrayValue`/`TapMapValue` 压平为 JSON 字符串；方法体先转交给 `M/service/IcebergService.java`（本任务只建空壳）
 
 **Checkpoint**: 模块可以单独构建出 jar，配置定义与入口骨架就位
 

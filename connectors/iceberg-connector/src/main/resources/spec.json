@@ -1,0 +1,263 @@
+{
+  "properties": {
+    "name": "Iceberg",
+    "realName": "Apache Iceberg",
+    "icon": "icons/iceberg.png",
+    "doc": "${doc}",
+    "tags": ["Database"],
+    "id": "iceberg"
+  },
+  "configOptions": {
+    "capabilities": [
+      {
+        "id": "flush_offset_callback"
+      }
+    ],
+    "connection": {
+      "type": "object",
+      "properties": {
+        "catalogType": {
+          "type": "string",
+          "title": "${catalogType}",
+          "x-decorator": "FormItem",
+          "x-component": "Select",
+          "enum": [
+            { "label": "Hadoop Catalog", "value": "hadoop" },
+            { "label": "Hive Metastore Catalog", "value": "hive" }
+          ],
+          "default": "hadoop",
+          "required": true,
+          "x-index": 10
+        },
+        "warehouse": {
+          "type": "string",
+          "title": "${warehouse}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "required": true,
+          "x-index": 20
+        },
+        "hiveMetastoreUris": {
+          "type": "string",
+          "title": "${hiveMetastoreUris}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "x-index": 30
+        },
+        "hiveLockEnabled": {
+          "type": "boolean",
+          "title": "${hiveLockEnabled}",
+          "x-decorator": "FormItem",
+          "x-component": "Switch",
+          "default": true,
+          "x-index": 35
+        },
+        "accessKey": {
+          "type": "string",
+          "title": "${accessKey}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "x-index": 40
+        },
+        "secretKey": {
+          "type": "string",
+          "title": "${secretKey}",
+          "x-decorator": "FormItem",
+          "x-component": "Password",
+          "x-index": 50
+        },
+        "endpoint": {
+          "type": "string",
+          "title": "${endpoint}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "x-index": 60
+        },
+        "region": {
+          "type": "string",
+          "title": "${region}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "x-index": 70
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "properties": {
+        "defaultFormatVersion": {
+          "type": "integer",
+          "title": "${defaultFormatVersion}",
+          "x-decorator": "FormItem",
+          "x-component": "Select",
+          "enum": [
+            { "label": "Format V1", "value": 1 },
+            { "label": "Format V2", "value": 2 },
+            { "label": "Format V3", "value": 3 }
+          ],
+          "default": 2,
+          "x-index": 10
+        },
+        "v1OperationField": {
+          "type": "string",
+          "title": "${v1OperationField}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "default": "_tapdata_op",
+          "x-index": 20
+        },
+        "v1OperationOrderField": {
+          "type": "string",
+          "title": "${v1OperationOrderField}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "default": "_tapdata_op_ts",
+          "x-index": 25
+        },
+        "microBatchMaxRecords": {
+          "type": "integer",
+          "title": "${microBatchMaxRecords}",
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "default": 5000,
+          "x-index": 30
+        },
+        "commitIntervalMs": {
+          "type": "integer",
+          "title": "${commitIntervalMs}",
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "default": 10000,
+          "x-index": 40
+        },
+        "commitTimeoutMs": {
+          "type": "integer",
+          "title": "${commitTimeoutMs}",
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "default": 60000,
+          "x-index": 50
+        },
+        "stopTimeoutSeconds": {
+          "type": "integer",
+          "title": "${stopTimeoutSeconds}",
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "default": 180,
+          "x-index": 60
+        },
+        "tableProperties": {
+          "type": "object",
+          "title": "${tableProperties}",
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "default": {},
+          "x-index": 70
+        },
+        "parquetCompressionCodec": {
+          "type": "string",
+          "title": "${parquetCompressionCodec}",
+          "x-decorator": "FormItem",
+          "x-component": "Select",
+          "enum": [
+            { "label": "zstd", "value": "zstd" },
+            { "label": "snappy", "value": "snappy" },
+            { "label": "gzip", "value": "gzip" },
+            { "label": "lz4", "value": "lz4" },
+            { "label": "uncompressed", "value": "uncompressed" }
+          ],
+          "default": "zstd",
+          "x-index": 80
+        }
+      }
+    },
+    "table": {
+      "type": "object",
+      "properties": {
+        "primaryKeys": {
+          "type": "array",
+          "title": "${primaryKeys}",
+          "items": { "type": "string" },
+          "x-index": 10
+        },
+        "partitionSpec": {
+          "type": "array",
+          "title": "${partitionSpec}",
+          "items": { "type": "object" },
+          "x-index": 20
+        },
+        "location": {
+          "type": "string",
+          "title": "${location}",
+          "x-index": 30
+        }
+      }
+    }
+  },
+  "messages": {
+    "default": "en_US",
+    "en_US": {
+      "doc": "docs/iceberg_en_US.md",
+      "catalogType": "Catalog Type",
+      "warehouse": "Warehouse Path",
+      "hiveMetastoreUris": "Hive Metastore URIs",
+      "hiveLockEnabled": "Enable Hive Lock",
+      "accessKey": "Access Key",
+      "secretKey": "Secret Key",
+      "endpoint": "Object Storage Endpoint",
+      "region": "Object Storage Region",
+      "defaultFormatVersion": "Default Format Version",
+      "v1OperationField": "V1 Operation Marker Column",
+      "v1OperationOrderField": "V1 Operation Order Column",
+      "microBatchMaxRecords": "Micro-Batch Max Records",
+      "commitIntervalMs": "Commit Interval (ms)",
+      "commitTimeoutMs": "Commit Timeout (ms)",
+      "stopTimeoutSeconds": "Stop Timeout (s)",
+      "tableProperties": "Table Properties",
+      "parquetCompressionCodec": "Parquet Compression Codec",
+      "primaryKeys": "Primary Keys",
+      "partitionSpec": "Partition Spec",
+      "location": "Table Location"
+    },
+    "zh_CN": {
+      "doc": "docs/iceberg_zh_CN.md",
+      "catalogType": "目录类型",
+      "warehouse": "仓库路径",
+      "hiveMetastoreUris": "Hive Metastore 地址",
+      "hiveLockEnabled": "启用 Hive 锁",
+      "accessKey": "访问密钥 ID (Access Key)",
+      "secretKey": "访问密钥 (Secret Key)",
+      "endpoint": "对象存储端点",
+      "region": "对象存储区域",
+      "defaultFormatVersion": "新建表默认格式版本",
+      "v1OperationField": "V1 操作类型标记列",
+      "v1OperationOrderField": "V1 排序辅助列",
+      "microBatchMaxRecords": "微批最大事件数",
+      "commitIntervalMs": "提交时间间隔（毫秒）",
+      "commitTimeoutMs": "单次提交超时（毫秒）",
+      "stopTimeoutSeconds": "停止总超时（秒）",
+      "tableProperties": "新建表属性",
+      "parquetCompressionCodec": "Parquet 压缩编码",
+      "primaryKeys": "主键字段",
+      "partitionSpec": "分区配置",
+      "location": "表路径"
+    }
+  },
+  "dataTypes": {
+    "BOOLEAN": { "to": "TapBoolean" },
+    "INT": { "range": [-2147483648, 2147483647], "to": "TapNumber" },
+    "LONG": { "range": [-9223372036854775808, 9223372036854775807], "to": "TapNumber" },
+    "FLOAT": { "to": "TapNumber" },
+    "DOUBLE": { "to": "TapNumber" },
+    "DECIMAL[($precision,$scale)]": { "precision": [1, 38], "scale": [0, 38], "to": "TapNumber" },
+    "STRING": { "to": "TapString" },
+    "BINARY": { "to": "TapBinary" },
+    "DATE": { "to": "TapDate" },
+    "TIME": { "to": "TapTime" },
+    "TIMESTAMP": { "to": "TapDateTime" },
+    "TIMESTAMPTZ": { "withTimeZone": true, "to": "TapDateTime" },
+    "LIST": { "to": "TapArray" },
+    "MAP": { "to": "TapMap" },
+    "STRUCT": { "to": "TapMap" }
+  }
+}
