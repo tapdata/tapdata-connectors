@@ -79,17 +79,17 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ### Tests for User Story 1 ⚠️
 
-- [ ] T021 [P] [US1] 写测试 `T/write/RecordAppendTaskWriterTest.java`：无分区与有分区（含 date/timestamp 分区列，验证 `InternalRecordWrapper` 不抛 `ClassCastException`）两种表各写入若干行，`complete()` 返回的 data 文件可读回且行数正确；`abort()` 删除已写出的文件
-- [ ] T022 [P] [US1] 写测试 `T/service/InitialSyncTest.java`：三种格式版本各写入 1000 行并提交，读回行数一致；版本 1 带 `_tapdata_op = 'I'` 与递增 `_tapdata_op_ts`；已有表的结构、分区、属性、格式版本不变
+- [X] T021 [P] [US1] 写测试 `T/write/RecordAppendTaskWriterTest.java`：无分区与有分区（含 date/timestamp 分区列，验证 `InternalRecordWrapper` 不抛 `ClassCastException`）两种表各写入若干行，`complete()` 返回的 data 文件可读回且行数正确；`abort()` 删除已写出的文件
+- [X] T022 [P] [US1] 写测试 `T/service/InitialSyncTest.java`：三种格式版本各写入 1000 行并提交，读回行数一致；版本 1 带 `_tapdata_op = 'I'` 与递增 `_tapdata_op_ts`；已有表的结构、分区、属性、格式版本不变
 
 ### Implementation for User Story 1
 
-- [ ] T023 [US1] 在 `M/write/Op.java`、`M/write/WriteEnvelope.java`、`M/write/WriteStrategy.java` 定义写入方式接口与操作事件（行类型为 `org.apache.iceberg.data.Record`，约束见 `data-model.md`）
-- [ ] T024 [US1] 实现 `M/write/RecordAppendTaskWriter.java`：无分区用 `UnpartitionedWriter<Record>`，分区继承 `PartitionedFanoutWriter<Record>`（通过 `InternalRecordWrapper` 包装后计算 `PartitionKey`）；`fileWriterFactory` 用公开构造器 `new GenericFileWriterFactory.Builder(table)`（不调 package-private `builderFor`），不设 equality 参数；`outputFileFactory` 用 `OutputFileFactory.builderFor(table, 0, commitSeq).operationId(commitUser)`（参考 Spec 附录 §22.2–§22.3）
-- [ ] T025 [US1] 实现 `M/write/AppendOnlyStrategy.java` 与 `M/write/WriteStrategyFactory.java`：三种 `Op` 都追加一行；版本 1 时写标记列 `_tapdata_op`（`I`/`U`/`D`）及启用时的排序辅助列 `_tapdata_op_ts = (commitSeq << 24) | (rowIndex & 0xFFFFFFL)`
-- [ ] T026 [US1] 实现 `M/schema/OperationMarkerColumn.java`：建版本 1 新表时加可选标记列 `_tapdata_op`（及启用时的 `_tapdata_op_ts`）；已有表缺列时在单次 `updateSchema().addColumn(...).commit()` 中补齐；任一列与源字段同名或两列互相同名时抛 `ICEBERG_OPERATION_FIELD_CONFLICT`
-- [ ] T027 [US1] 在 `M/service/IcebergService.java` 接通初始同步路径：`acceptInitial` 计数 → 写入 → 按条数触发提交 → `afterInitialSync` 做最终提交；初始同步不确认位点
-- [ ] T028 [US1] 调整 `M/write/RecordAppendTaskWriter.java`、`M/write/AppendOnlyStrategy.java`、`M/service/IcebergService.java` 直到 T021、T022 通过
+- [X] T023 [US1] 在 `M/write/Op.java`、`M/write/WriteEnvelope.java`、`M/write/WriteStrategy.java` 定义写入方式接口与操作事件（行类型为 `org.apache.iceberg.data.Record`，约束见 `data-model.md`）
+- [X] T024 [US1] 实现 `M/write/RecordAppendTaskWriter.java`：无分区用 `UnpartitionedWriter<Record>`，分区继承 `PartitionedFanoutWriter<Record>`（通过 `InternalRecordWrapper` 包装后计算 `PartitionKey`）；`fileWriterFactory` 用公开构造器 `new GenericFileWriterFactory.Builder(table)`（不调 package-private `builderFor`），不设 equality 参数；`outputFileFactory` 用 `OutputFileFactory.builderFor(table, 0, commitSeq).operationId(commitUser)`（参考 Spec 附录 §22.2–§22.3）
+- [X] T025 [US1] 实现 `M/write/AppendOnlyStrategy.java` 与 `M/write/WriteStrategyFactory.java`：三种 `Op` 都追加一行；版本 1 时写标记列 `_tapdata_op`（`I`/`U`/`D`）及启用时的排序辅助列 `_tapdata_op_ts = (commitSeq << 24) | (rowIndex & 0xFFFFFFL)`
+- [X] T026 [US1] 实现 `M/schema/OperationMarkerColumn.java`：建版本 1 新表时加可选标记列 `_tapdata_op`（及启用时的 `_tapdata_op_ts`）；已有表缺列时在单次 `updateSchema().addColumn(...).commit()` 中补齐；任一列与源字段同名或两列互相同名时抛 `ICEBERG_OPERATION_FIELD_CONFLICT`
+- [X] T027 [US1] 在 `M/service/IcebergService.java` 接通初始同步路径：`acceptInitial` 计数 → 写入 → 按条数触发提交 → `afterInitialSync` 做最终提交；初始同步不确认位点
+- [X] T028 [US1] 调整 `M/write/RecordAppendTaskWriter.java`、`M/write/AppendOnlyStrategy.java`、`M/service/IcebergService.java` 直到 T021、T022 通过
 
 **Checkpoint**: 用户故事 1 可独立运行：初始同步到三种格式版本的表
 
