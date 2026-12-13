@@ -96,6 +96,29 @@ public final class TestFixtures {
         return CatalogHandle.wrap(raw);
     }
 
+    public static CatalogHandle newLocalHadoopCatalog(Path warehouseDir, String namespace) {
+        io.tapdata.connector.iceberg.catalog.CatalogConfig cc =
+                new io.tapdata.connector.iceberg.catalog.CatalogConfig(
+                        "hadoop",
+                        warehouseDir.toUri().toString(),
+                        namespace,
+                        null,
+                        true,
+                        null,
+                        null,
+                        null,
+                        null,
+                        false,
+                        io.tapdata.connector.iceberg.exception.SecretRedactor.empty());
+        CatalogHandle handle =
+                new io.tapdata.connector.iceberg.catalog.HadoopCatalogProvider().create(cc);
+        Namespace ns = Namespace.of(namespace);
+        if (!handle.namespaces().namespaceExists(ns)) {
+            handle.namespaces().createNamespace(ns);
+        }
+        return handle;
+    }
+
     public static IcebergConfig newTestConfig(
             Path warehouseDir, String namespace, int microBatchMaxRecords, int commitIntervalMs) {
         Map<String, Object> conn = new LinkedHashMap<>();

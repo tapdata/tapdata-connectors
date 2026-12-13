@@ -10,6 +10,7 @@ import io.tapdata.connector.iceberg.commit.CommitStateStore;
 import io.tapdata.connector.iceberg.commit.CommitTrigger;
 import io.tapdata.connector.iceberg.commit.CommitUnit;
 import io.tapdata.connector.iceberg.commit.MicroBatchCoordinator;
+import io.tapdata.connector.iceberg.commit.OffsetReplayFilter;
 import io.tapdata.connector.iceberg.commit.TableCommitter;
 import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.config.TableSettings;
@@ -75,6 +76,7 @@ public class IcebergService {
         SyncStage stage;
         WriteStrategy strategy;
         String lastOffsetText;
+        final Map<String, Object> lastOffsetByLane = new java.util.LinkedHashMap<>();
     }
 
     private final TapConnectionContext connectionContext;
@@ -93,6 +95,7 @@ public class IcebergService {
     private TableCommitter tableCommitter;
     private CommitCoordinator commitCoordinator;
     private MicroBatchCoordinator microBatchCoordinator;
+    private OffsetReplayFilter offsetReplayFilter;
     private Consumer<Object> flushOffsetCallback;
 
     public IcebergService(TapConnectionContext connectionContext) {
@@ -124,6 +127,7 @@ public class IcebergService {
                         log,
                         config.getSecretRedactor());
         this.microBatchCoordinator = microBatchCoordinator;
+        this.offsetReplayFilter = new OffsetReplayFilter(stateStore);
         this.flushOffsetCallback = flushOffsetCallback;
     }
 
@@ -162,6 +166,7 @@ public class IcebergService {
                         config.getWriteOptions().getCommitTimeoutMs(),
                         log,
                         config.getSecretRedactor());
+        this.offsetReplayFilter = new OffsetReplayFilter(stateStore);
     }
 
     public void stop() throws Exception {
@@ -330,7 +335,58 @@ public class IcebergService {
                         writtenEvents++;
                         updateLastOffsetText(writerCtx, event);
                     } else {
-                        throw new UnsupportedOperationException("V1 CDC write path implemented in Phase 5");
+                        // Format version 1 CDC: filter already-committed replays, append with op marker & monotonic order
+                        Map<String, Object> info = event.getInfo();
+                        String lane = extractFirstSourceLane(info.get(TapCallbackOffset.KEY_NODE_IDS));
+                        Object streamOffset = info.get(TapCallbackOffset.KEY_STREAM_OFFSET);
+                        if (offsetReplayFilter != null
+                                && offsetReplayFilter.alreadyCommitted(lane, streamOffset)) {
+                            // Discard duplicated data row; offset still reserved below
+                            continue;
+                        }
+                        if (event instanceof TapInsertRecordEvent) {
+                            Record rec =
+                                    rowMapper.toRecord(
+                                            tableHandle,
+                                            ((TapInsertRecordEvent) event).getAfter(),
+                                            v1SysCols);
+                            writerCtx.strategy.write(WriteEnvelope.insert(rec, null));
+                            insertedCount++;
+                        } else if (event instanceof TapUpdateRecordEvent) {
+                            TapUpdateRecordEvent upd = (TapUpdateRecordEvent) event;
+                            Map<String, Object> before = upd.getBefore();
+                            Map<String, Object> after = upd.getAfter();
+                            if (rowMapper.isPrimaryKeyChanged(
+                                    tableHandle, meta.primaryKeyNames, before, after)) {
+                                Record delRec = rowMapper.toRecord(tableHandle, before, v1SysCols);
+                                writerCtx.strategy.write(WriteEnvelope.delete(delRec, null));
+                                if (writerCtx.strategy.requiresRollBeforeNextWrite()) {
+                                    readyCallbacks =
+                                            mergeCallbacks(
+                                                    readyCallbacks,
+                                                    commitTableLocked(tableKey, CommitTrigger.SIZE));
+                                    writerCtx =
+                                            getOrCreateWriterLocked(
+                                                    tableHandle, stage, meta.primaryKeyFieldIds);
+                                }
+                                Record insRec = rowMapper.toRecord(tableHandle, after, v1SysCols);
+                                writerCtx.strategy.write(WriteEnvelope.insert(insRec, null));
+                            } else {
+                                Record updRec = rowMapper.toRecord(tableHandle, after, v1SysCols);
+                                writerCtx.strategy.write(WriteEnvelope.update(updRec, null));
+                            }
+                            updatedCount++;
+                        } else if (event instanceof TapDeleteRecordEvent) {
+                            Record delRec =
+                                    rowMapper.toRecord(
+                                            tableHandle,
+                                            ((TapDeleteRecordEvent) event).getBefore(),
+                                            v1SysCols);
+                            writerCtx.strategy.write(WriteEnvelope.delete(delRec, null));
+                            deletedCount++;
+                        }
+                        writtenEvents++;
+                        updateLastOffsetText(writerCtx, event);
                     }
                 }
 
@@ -346,8 +402,10 @@ public class IcebergService {
                 } else {
                     long nowMs = System.currentTimeMillis();
                     MicroBatchCoordinator.Decision decision =
-                            microBatchCoordinator.acceptCdc(
-                                    tableKey, writtenEvents, meta.sourceLanes, nowMs);
+                            writtenEvents > 0
+                                    ? microBatchCoordinator.acceptCdc(
+                                            tableKey, writtenEvents, meta.sourceLanes, nowMs)
+                                    : new MicroBatchCoordinator.Decision(0L, 0L, false, false);
                     reserveCdcOffsetsForBatch(events, tapTable.getName());
                     if (decision.shouldCommit()) {
                         CommitTrigger trigger =
@@ -355,6 +413,11 @@ public class IcebergService {
                         readyCallbacks =
                                 mergeCallbacks(
                                         readyCallbacks, commitTableLocked(tableKey, trigger));
+                    } else if (writtenEvents == 0) {
+                        readyCallbacks =
+                                mergeCallbacks(
+                                        readyCallbacks,
+                                        microBatchCoordinator.drainReadyReservations());
                     }
                 }
             } catch (IOException e) {
@@ -572,6 +635,12 @@ public class IcebergService {
                         records);
         commitCoordinator.commit(ctx.tableHandle, unit);
 
+        if (ctx.stage == SyncStage.CDC && ctx.tableHandle.formatVersion() == 1 && stateStore != null) {
+            for (Map.Entry<String, Object> laneOffset : ctx.lastOffsetByLane.entrySet()) {
+                stateStore.markOffsetCommitted(laneOffset.getKey(), laneOffset.getValue());
+            }
+        }
+
         List<MicroBatchCoordinator.CallbackReservation> ready =
                 microBatchCoordinator.markCommitted(target);
         return ctx.stage == SyncStage.CDC ? ready : Collections.emptyList();
@@ -650,6 +719,8 @@ public class IcebergService {
         Object streamOffset = info.get(TapCallbackOffset.KEY_STREAM_OFFSET);
         if (streamOffset != null) {
             writerCtx.lastOffsetText = streamOffset.toString();
+            String lane = extractFirstSourceLane(info.get(TapCallbackOffset.KEY_NODE_IDS));
+            writerCtx.lastOffsetByLane.put(lane, streamOffset);
         }
     }
 

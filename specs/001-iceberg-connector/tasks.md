@@ -130,16 +130,16 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ### Tests for User Story 3 ⚠️
 
-- [ ] T036 [P] [US3] 写测试 `T/service/V1CdcTest.java`：插入、更新、删除各一条，读回三行且标记与 `_tapdata_op_ts` 顺序正确；跨两次提交及重启后 `_tapdata_op_ts` 严格递增；携带 before 镜像修改主键值的更新拆为旧主键 `D` + 新主键 `I` 两行；已有表缺 `_tapdata_op` / `_tapdata_op_ts` 时被自动补上；1000 条不改主键事件读回新增 1000 行
-- [ ] T037 [P] [US3] 写测试 `T/commit/OffsetReplayFilterTest.java`：位点不大于已提交位点的事件被判为已提交；已提交位点按 `sourceLane` 隔离
+- [X] T036 [P] [US3] 写测试 `T/service/V1CdcTest.java`：插入、更新、删除各一条，读回三行且标记与 `_tapdata_op_ts` 顺序正确；跨两次提交及重启后 `_tapdata_op_ts` 严格递增；携带 before 镜像修改主键值的更新拆为旧主键 `D` + 新主键 `I` 两行；已有表缺 `_tapdata_op` / `_tapdata_op_ts` 时被自动补上；1000 条不改主键事件读回新增 1000 行
+- [X] T037 [P] [US3] 写测试 `T/commit/OffsetReplayFilterTest.java`：位点不大于已提交位点的事件被判为已提交；已提交位点按 `sourceLane` 隔离
 
 ### Implementation for User Story 3
 
-- [ ] T038 [US3] 扩展 `M/write/AppendOnlyStrategy.java`：增量阶段 `UPDATE` 追加 after 镜像并标记 `U`，`DELETE` 追加完整 before 镜像并标记 `D`；单微批行数达到 `1 << 24` 前强制切批防止 `_tapdata_op_ts` 低位溢出
-- [ ] T039 [US3] 扩展 `M/schema/OperationMarkerColumn.java`：按 `v1OperationOrderField` 维护可选 `_tapdata_op_ts`（`long`，`required = false`），空串表示关闭；与 `v1OperationField` 或源字段冲突抛 `ICEBERG_OPERATION_FIELD_CONFLICT`
-- [ ] T040 [US3] 实现 `M/commit/OffsetReplayFilter.java` 的判定逻辑骨架：`alreadyCommitted(sourceLane, offset)` 读 `CommitStateStore.committedOffset`（位点的比较方式在 **T051** 确定后填入）
-- [ ] T041 [US3] 在 `M/service/IcebergService.java` 接通版本 1 的增量路径：过滤命中时丢弃数据但保留位点进入 `sourceLane` 确认队列；携带 before 镜像修改主键的 `UPDATE` 拆为旧主键 `D` + 新主键 `I` 两行
-- [ ] T042 [US3] 调整 `M/write/AppendOnlyStrategy.java`、`M/commit/OffsetReplayFilter.java`、`M/service/IcebergService.java` 直到 T036、T037 通过
+- [X] T038 [US3] 扩展 `M/write/AppendOnlyStrategy.java`：增量阶段 `UPDATE` 追加 after 镜像并标记 `U`，`DELETE` 追加完整 before 镜像并标记 `D`；单微批行数达到 `1 << 24` 前强制切批防止 `_tapdata_op_ts` 低位溢出
+- [X] T039 [US3] 扩展 `M/schema/OperationMarkerColumn.java`：按 `v1OperationOrderField` 维护可选 `_tapdata_op_ts`（`long`，`required = false`），空串表示关闭；与 `v1OperationField` 或源字段冲突抛 `ICEBERG_OPERATION_FIELD_CONFLICT`
+- [X] T040 [US3] 实现 `M/commit/OffsetReplayFilter.java` 的判定逻辑骨架：`alreadyCommitted(sourceLane, offset)` 读 `CommitStateStore.committedOffset`（位点的比较方式在 **T051** 确定后填入）
+- [X] T041 [US3] 在 `M/service/IcebergService.java` 接通版本 1 的增量路径：过滤命中时丢弃数据但保留位点进入 `sourceLane` 确认队列；携带 before 镜像修改主键的 `UPDATE` 拆为旧主键 `D` + 新主键 `I` 两行
+- [X] T042 [US3] 调整 `M/write/AppendOnlyStrategy.java`、`M/commit/OffsetReplayFilter.java`、`M/service/IcebergService.java` 直到 T036、T037 通过
 
 **Checkpoint**: 三种格式版本的表都能持续同步变更
 
