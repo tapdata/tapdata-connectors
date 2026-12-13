@@ -41,7 +41,7 @@
 
 ## R-4 删除方式
 
-**Decision**: 版本 2、3 在增量阶段统一使用 equality delete；不生成 deletion vector；不读取或修改表的行级操作属性。
+**Decision**: 版本 2、3 在增量阶段跨提交统一使用 equality delete，不读取或修改表的行级操作属性；同一提交内同主键去重产生的位置删除在 V2 表走位置删除文件（`useDv = false`），在 V3 表按 Iceberg 1.12.0 规范走 Puffin deletion vector（`useDv = true`，否则 `MergingSnapshotProducer` 拒绝 V3 写 Parquet 位置删除文件）。
 
 **Rationale**: deletion vector 是位置删除，流式写入要重写文件才能生成。Flink 的流式 upsert 也只写 equality delete（`RowDataTaskWriterFactory.create()` 给 delta 写入器的 `dvFileWriter` 传 `null`）。同一提交内同主键的去重由 `BaseEqualityDeltaWriter.write()` 用位置删除完成。
 
