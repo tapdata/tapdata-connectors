@@ -456,6 +456,7 @@ public class IcebergService {
     public CreateTableOptions createTable(
             TapConnectorContext connectorContext, TapCreateTableEvent event) throws Exception {
         checkStickyFailure();
+        bindContextIfNeeded(connectorContext);
         TapTable tapTable = event.getTable();
         TableIdentifier id = tableResolver.identifierOf(tapTable.getName());
         CreateTableOptions options = new CreateTableOptions();
@@ -474,6 +475,7 @@ public class IcebergService {
     public void dropTable(TapConnectorContext connectorContext, TapDropTableEvent event)
             throws Exception {
         checkStickyFailure();
+        bindContextIfNeeded(connectorContext);
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         String tableKey = id.toString();
         List<MicroBatchCoordinator.CallbackReservation> readyCallbacks;
@@ -495,18 +497,29 @@ public class IcebergService {
     public void clearTable(TapConnectorContext connectorContext, TapClearTableEvent event)
             throws Exception {
         checkStickyFailure();
+        bindContextIfNeeded(connectorContext);
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         String tableKey = id.toString();
         List<MicroBatchCoordinator.CallbackReservation> readyCallbacks;
         synchronized (tableLock(id)) {
             readyCallbacks = commitTableLocked(tableKey, CommitTrigger.DDL);
             TableHandle handle = tableResolver.load(id);
+            handle.table().refresh();
             handle.table()
                     .newDelete()
                     .deleteFromRowFilter(Expressions.alwaysTrue())
                     .commit();
         }
         executeCallbacks(readyCallbacks);
+    }
+
+    private void bindContextIfNeeded(TapConnectorContext connectorContext) {
+        if (connectorContext != null) {
+            if (flushOffsetCallback == null) {
+                flushOffsetCallback = connectorContext.getFlushOffsetCallback();
+            }
+            bindStateStore(connectorContext.getStateMap());
+        }
     }
 
     public void createIndex(

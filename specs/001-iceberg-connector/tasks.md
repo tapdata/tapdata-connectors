@@ -218,14 +218,14 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ### Tests for User Story 6 ⚠️
 
-- [ ] T063 [P] [US6] 写测试 `T/service/TableManagementTest.java`：库不存在时建库建表；新表的 `format-version`、主键（`required` + `identifier-field-ids`）、分区、表属性等于配置；已有表写入后结构、分区、属性、格式版本不变；清表后 V1/V2/V3（含分区表）数据全空、结构保留；删表后数据文件被删除且缓存清理；`TapCreateIndexEvent` 被忽略；加/删/改字段事件触发粘性失败 `ICEBERG_DDL_UNSUPPORTED` 且不写入半批数据
+- [X] T063 [P] [US6] 写测试 `T/service/TableManagementTest.java`：库不存在时建库建表；新表的 `format-version`、主键（`required` + `identifier-field-ids`）、分区、表属性等于配置；已有表写入后结构、分区、属性、格式版本不变；清表后 V1/V2/V3（含分区表）数据全空、结构保留；删表后数据文件被删除且缓存清理；`TapCreateIndexEvent` 被忽略；加/删/改字段事件触发粘性失败 `ICEBERG_DDL_UNSUPPORTED` 且不写入半批数据
 
 ### Implementation for User Story 6
 
-- [ ] T064 [US6] 在 `M/table/TableResolver.java` 实现 `create`：按需经 `CatalogHandle.namespaces()` 建库，设置 `TableProperties.FORMAT_VERSION`（`defaultFormatVersion`）、`identifier-field-ids`、`partitionSpec`、`tableProperties`，新建表默认带 `write.metadata.delete-after-commit.enabled=true`、`write.metadata.previous-versions-max=100`（对象存储仓库同时带 `write.object-storage.enabled=true`）
-- [ ] T065 [US6] 在 `M/service/IcebergService.java` 实现 `dropTable`（表锁内先完成未决提交 → `catalog.dropTable(id, true)` → 清理缓存与状态）与 `clearTable`（表锁内先完成未决提交 → V1/V2/V3 分区与非分区表统一用 `table.newDelete().deleteFromRowFilter(Expressions.alwaysTrue()).commit()`）
-- [ ] T066 [US6] 在 `M/service/IcebergService.java` 与 `M/IcebergConnector.java` 接通 DDL 事件：`TapCreateTableEvent`、`TapDropTableEvent`、`TapClearTableEvent`、`TapCreateIndexEvent`（`supportCreateIndex` 接受并忽略）；字段级 DDL（`supportNewFieldFunction`、`supportDropFieldFunction`、`supportAlterFieldNameFunction`、`supportAlterFieldAttributesFunction`）及任何其他未支持 DDL 记为粘性失败并抛 `ICEBERG_DDL_UNSUPPORTED`
-- [ ] T067 [US6] 调整 `M/table/TableResolver.java`、`M/service/IcebergService.java` 直到 T063 通过
+- [X] T064 [US6] 在 `M/table/TableResolver.java` 实现 `create`：按需经 `CatalogHandle.namespaces()` 建库，设置 `TableProperties.FORMAT_VERSION`（`defaultFormatVersion`）、`identifier-field-ids`、`partitionSpec`、`tableProperties`，新建表默认带 `write.metadata.delete-after-commit.enabled=true`、`write.metadata.previous-versions-max=100`（对象存储仓库同时带 `write.object-storage.enabled=true`）
+- [X] T065 [US6] 在 `M/service/IcebergService.java` 实现 `dropTable`（表锁内先完成未决提交 → `catalog.dropTable(id, true)` → 清理缓存与状态）与 `clearTable`（表锁内先完成未决提交 → V1/V2/V3 分区与非分区表统一用 `table.newDelete().deleteFromRowFilter(Expressions.alwaysTrue()).commit()`）
+- [X] T066 [US6] 在 `M/service/IcebergService.java` 与 `M/IcebergConnector.java` 接通 DDL 事件：`TapCreateTableEvent`、`TapDropTableEvent`、`TapClearTableEvent`、`TapCreateIndexEvent`（`supportCreateIndex` 接受并忽略）；字段级 DDL（`supportNewFieldFunction`、`supportDropFieldFunction`、`supportAlterFieldNameFunction`、`supportAlterFieldAttributesFunction`）及任何其他未支持 DDL 记为粘性失败并抛 `ICEBERG_DDL_UNSUPPORTED`
+- [X] T067 [US6] 调整 `M/table/TableResolver.java`、`M/service/IcebergService.java` 直到 T063 通过
 
 **Checkpoint**: 用户故事 6 可独立验证
 
