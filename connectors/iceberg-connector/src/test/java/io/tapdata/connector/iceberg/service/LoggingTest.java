@@ -248,8 +248,8 @@ class LoggingTest {
                                                     && l.contains("seq=")
                                                     && l.contains("dataFiles=")
                                                     && l.contains("deleteFiles=")
-                                                    && l.contains("records=")
-                                                    && l.contains("bytes=")
+                                                    && l.matches(".*records=[1-9]\\d*.*")
+                                                    && l.matches(".*bytes=[1-9]\\d*.*")
                                                     && l.contains("durationMs=")
                                                     && l.contains("trigger=" + trigger)),
                     "Missing iceberg_commit with trigger=" + trigger + " in logs: " + capturingLog.lines);
@@ -281,5 +281,20 @@ class LoggingTest {
             assertFalse(line.contains(ACCESS_KEY), "accessKey leaked into log: " + line);
             assertFalse(line.contains(SECRET_KEY), "secretKey leaked into log: " + line);
         }
+    }
+
+    @Test
+    void secretRedactorMasksUriCredentialsAwsKeysAndPreservesShortStrings() {
+        io.tapdata.connector.iceberg.exception.SecretRedactor redactor =
+                new io.tapdata.connector.iceberg.exception.SecretRedactor(List.of("a", "AKIA_LONG_SECRET"));
+        String msg =
+                "Failed s3a://myuser:mysecret@bucket/wh aws_secret_access_key=XYZ123 sessionToken=TOK999 raw=AKIA_LONG_SECRET";
+        String redacted = redactor.redact(msg);
+        assertFalse(redacted.contains("myuser:mysecret"));
+        assertFalse(redacted.contains("XYZ123"));
+        assertFalse(redacted.contains("TOK999"));
+        assertFalse(redacted.contains("AKIA_LONG_SECRET"));
+        assertTrue(redacted.contains("Failed"), "Short literal secret 'a' must not mangle normal text");
+        assertTrue(redacted.contains("s3a://***:***@bucket/wh"));
     }
 }

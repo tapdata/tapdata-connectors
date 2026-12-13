@@ -78,6 +78,36 @@ class CdcUpsertTest {
                 assertEquals("o1", ((TapCallbackOffset) flushedOffsets.get(0)).get(TapCallbackOffset.KEY_STREAM_OFFSET));
                 assertEquals("o2", ((TapCallbackOffset) flushedOffsets.get(1)).get(TapCallbackOffset.KEY_STREAM_OFFSET));
 
+                // Verify physical delete file formats: V2 uses PARQUET pos-delete, V3 uses PUFFIN DV
+                table.refresh();
+                java.util.List<org.apache.iceberg.DeleteFile> snap1Deletes = new ArrayList<>();
+                table.currentSnapshot().addedDeleteFiles(table.io()).forEach(snap1Deletes::add);
+                assertTrue(
+                        snap1Deletes.stream()
+                                .anyMatch(
+                                        d ->
+                                                d.content() == org.apache.iceberg.FileContent.EQUALITY_DELETES
+                                                        && d.format() == org.apache.iceberg.FileFormat.PARQUET),
+                        "V" + version + " must emit PARQUET equality delete file");
+                if (version == 2) {
+                    assertTrue(
+                            snap1Deletes.stream()
+                                    .anyMatch(
+                                            d ->
+                                                    d.content() == org.apache.iceberg.FileContent.POSITION_DELETES
+                                                            && d.format() == org.apache.iceberg.FileFormat.PARQUET),
+                            "V2 same-commit dedup must emit PARQUET position delete file");
+                } else {
+                    assertTrue(
+                            snap1Deletes.stream()
+                                    .anyMatch(
+                                            d ->
+                                                    d.content() == org.apache.iceberg.FileContent.POSITION_DELETES
+                                                            && d.format() == org.apache.iceberg.FileFormat.PUFFIN
+                                                            && d.referencedDataFile() != null),
+                            "V3 same-commit dedup must emit PUFFIN deletion vector with referencedDataFile");
+                }
+
                 // Batch 2: PK-only DELETE 1 + re-INSERT 1
                 service.writeRecords(
                         null,
@@ -171,6 +201,242 @@ class CdcUpsertTest {
                     ta);
             assertEquals(List.of("100", "101", "102", "103"), flushed);
             service.stop();
+        }
+    }
+
+    @Test
+    void backgroundTimedCommitFlushesLowTrafficTableAndQueuedHeartbeat(@TempDir Path tempDir)
+            throws Exception {
+        try (CatalogHandle handle = TestFixtures.newInMemoryCatalog(tempDir, "db")) {
+            IcebergConfig config = TestFixtures.newTestConfig(tempDir, "db", 100, 80);
+            CommitStateStore stateStore = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            String commitUser = stateStore.commitUser();
+            TableCommitter committer = new TableCommitter(new CommitPlanner(commitUser), commitUser);
+            MicroBatchCoordinator mbc = new MicroBatchCoordinator(100, 80L);
+            List<String> flushed = java.util.Collections.synchronizedList(new ArrayList<>());
+
+            IcebergService service =
+                    new IcebergService(
+                            config,
+                            handle,
+                            stateStore,
+                            committer,
+                            mbc,
+                            o -> flushed.add((String) ((TapCallbackOffset) o).get(TapCallbackOffset.KEY_STREAM_OFFSET)),
+                            null);
+
+            Schema schema =
+                    new Schema(
+                            List.of(
+                                    Types.NestedField.required(1, "id", Types.LongType.get()),
+                                    Types.NestedField.optional(2, "name", Types.StringType.get())),
+                            Set.of(1));
+            Table table =
+                    TestFixtures.createTableWithVersion(
+                            handle, "db", "low_traffic", schema, PartitionSpec.unpartitioned(), 2, Map.of());
+            TapTable tapTable = TestFixtures.simpleTapTable("low_traffic");
+
+            // Write 1 row (< microBatchMaxRecords=100) and send NO subsequent writeRecords
+            service.writeRecords(
+                    null,
+                    List.of(TestFixtures.cdcInsert("low_traffic", Map.of("id", 1L, "name", "solo"), "lane-1", "o1", 10L)),
+                    tapTable);
+            io.tapdata.entity.event.control.HeartbeatEvent hb =
+                    new io.tapdata.entity.event.control.HeartbeatEvent();
+            hb.setReferenceTime(20L);
+            hb.addInfo(TapCallbackOffset.KEY_SYNC_STAGE, "CDC");
+            hb.addInfo(TapCallbackOffset.KEY_NODE_IDS, List.of("lane-1"));
+            hb.addInfo(TapCallbackOffset.KEY_STREAM_OFFSET, "hb-1");
+            hb.addInfo(TapCallbackOffset.KEY_SOURCE_TIME, 20L);
+            service.processControl(null, hb);
+
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (flushed.size() < 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25);
+            }
+            assertEquals(List.of("o1", "hb-1"), flushed, "Background scheduler must commit and release queued heartbeat");
+            List<Record> rows = TestFixtures.readAllRows(table);
+            assertEquals(1, rows.size());
+            assertEquals("solo", rows.get(0).getField("name"));
+            service.stop();
+        }
+    }
+
+    @Test
+    void enforcesWriteSchemaCompatibilityPartitionPkConstraintAndPkPrecedence(@TempDir Path tempDir)
+            throws Exception {
+        try (CatalogHandle handle = TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {
+            // 1. Write schema incompatibility rejected before writing any row
+            Schema intSchema =
+                    new Schema(
+                            List.of(
+                                    Types.NestedField.required(1, "id", Types.LongType.get()),
+                                    Types.NestedField.optional(2, "age", Types.IntegerType.get())),
+                            Set.of(1));
+            Table intTable =
+                    TestFixtures.createTableWithVersion(
+                            handle, "db", "strict_schema", intSchema, PartitionSpec.unpartitioned(), 2, Map.of());
+            TapTable badTapTable = new TapTable("strict_schema", "strict_schema");
+            java.util.LinkedHashMap<String, io.tapdata.entity.schema.TapField> fields =
+                    new java.util.LinkedHashMap<>();
+            io.tapdata.entity.schema.TapField idF =
+                    new io.tapdata.entity.schema.TapField("id", "BIGINT").isPrimaryKey(true);
+            idF.setTapType(new io.tapdata.entity.schema.type.TapNumber().bit(64));
+            io.tapdata.entity.schema.TapField ageF =
+                    new io.tapdata.entity.schema.TapField("age", "VARCHAR");
+            ageF.setTapType(new io.tapdata.entity.schema.type.TapString());
+            fields.put("id", idF);
+            fields.put("age", ageF);
+            badTapTable.setNameFieldMap(fields);
+
+            IcebergConfig cfg = TestFixtures.newTestConfig(tempDir, "db", 1, 60000);
+            CommitStateStore st1 = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            IcebergService svc1 =
+                    new IcebergService(
+                            cfg,
+                            TestFixtures.newLocalHadoopCatalog(tempDir, "db"),
+                            st1,
+                            new TableCommitter(new CommitPlanner(st1.commitUser()), st1.commitUser()),
+                            new MicroBatchCoordinator(1, 60000L),
+                            o -> {},
+                            null);
+            io.tapdata.connector.iceberg.exception.IcebergConnectorException schemaEx =
+                    org.junit.jupiter.api.Assertions.assertThrows(
+                            io.tapdata.connector.iceberg.exception.IcebergConnectorException.class,
+                            () ->
+                                    svc1.writeRecords(
+                                            null,
+                                            List.of(TestFixtures.initialInsert("strict_schema", Map.of("id", 1L, "age", "not-int"))),
+                                            badTapTable));
+            assertEquals(
+                    io.tapdata.connector.iceberg.exception.IcebergErrorCode.ICEBERG_BATCH_INVALID,
+                    schemaEx.getErrorCode());
+            assertEquals(0, TestFixtures.readAllRows(intTable).size());
+            svc1.stop();
+
+            // 2. Partition source column NOT in PK rejected on V2 writeRecords
+            Schema partSchema =
+                    new Schema(
+                            List.of(
+                                    Types.NestedField.required(1, "id", Types.LongType.get()),
+                                    Types.NestedField.optional(2, "dt", Types.DateType.get())),
+                            Set.of(1));
+            PartitionSpec badSpec = PartitionSpec.builderFor(partSchema).day("dt").build();
+            TestFixtures.createTableWithVersion(handle, "db", "bad_part", partSchema, badSpec, 2, Map.of());
+            TapTable partTap = new TapTable("bad_part", "bad_part");
+            java.util.LinkedHashMap<String, io.tapdata.entity.schema.TapField> pFields =
+                    new java.util.LinkedHashMap<>();
+            pFields.put("id", idF);
+            io.tapdata.entity.schema.TapField dtF = new io.tapdata.entity.schema.TapField("dt", "DATE");
+            dtF.setTapType(new io.tapdata.entity.schema.type.TapDate());
+            pFields.put("dt", dtF);
+            partTap.setNameFieldMap(pFields);
+
+            CommitStateStore st2 = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            IcebergService svc2 =
+                    new IcebergService(
+                            cfg,
+                            TestFixtures.newLocalHadoopCatalog(tempDir, "db"),
+                            st2,
+                            new TableCommitter(new CommitPlanner(st2.commitUser()), st2.commitUser()),
+                            new MicroBatchCoordinator(1, 60000L),
+                            o -> {},
+                            null);
+            io.tapdata.connector.iceberg.exception.IcebergConnectorException partEx =
+                    org.junit.jupiter.api.Assertions.assertThrows(
+                            io.tapdata.connector.iceberg.exception.IcebergConnectorException.class,
+                            () ->
+                                    svc2.writeRecords(
+                                            null,
+                                            List.of(
+                                                    TestFixtures.cdcInsert(
+                                                            "bad_part",
+                                                            Map.of("id", 1L, "dt", java.time.LocalDate.of(2026, 12, 13)),
+                                                            "lane-1",
+                                                            "o1",
+                                                            1L)),
+                                            partTap));
+            assertEquals(
+                    io.tapdata.connector.iceberg.exception.IcebergErrorCode.ICEBERG_PARTITION_UPSERT_UNSUPPORTED,
+                    partEx.getErrorCode());
+            svc2.stop();
+
+            // 3. PK resolution precedence: settings.primaryKeys > table identifierFields > TapTable PK
+            Schema dualKeySchema =
+                    new Schema(
+                            List.of(
+                                    Types.NestedField.required(1, "id", Types.LongType.get()),
+                                    Types.NestedField.required(2, "biz_id", Types.LongType.get()),
+                                    Types.NestedField.optional(3, "val", Types.StringType.get())),
+                            Set.of(1));
+            Table dualTable =
+                    TestFixtures.createTableWithVersion(
+                            handle, "db", "pk_prec", dualKeySchema, PartitionSpec.unpartitioned(), 2, Map.of());
+            TapTable tapWithoutPk = new TapTable("pk_prec", "pk_prec");
+            java.util.LinkedHashMap<String, io.tapdata.entity.schema.TapField> dkFields =
+                    new java.util.LinkedHashMap<>();
+            io.tapdata.entity.schema.TapField f1 = new io.tapdata.entity.schema.TapField("id", "BIGINT");
+            f1.setTapType(new io.tapdata.entity.schema.type.TapNumber().bit(64));
+            io.tapdata.entity.schema.TapField f2 = new io.tapdata.entity.schema.TapField("biz_id", "BIGINT");
+            f2.setTapType(new io.tapdata.entity.schema.type.TapNumber().bit(64));
+            io.tapdata.entity.schema.TapField f3 = new io.tapdata.entity.schema.TapField("val", "VARCHAR");
+            f3.setTapType(new io.tapdata.entity.schema.type.TapString());
+            dkFields.put("id", f1);
+            dkFields.put("biz_id", f2);
+            dkFields.put("val", f3);
+            tapWithoutPk.setNameFieldMap(dkFields);
+
+            // Without settings.primaryKeys and without TapTable PK, falls back to Iceberg table identifierFields ([id])
+            CommitStateStore st3 = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            IcebergService svc3 =
+                    new IcebergService(
+                            cfg,
+                            TestFixtures.newLocalHadoopCatalog(tempDir, "db"),
+                            st3,
+                            new TableCommitter(new CommitPlanner(st3.commitUser()), st3.commitUser()),
+                            new MicroBatchCoordinator(2, 60000L),
+                            o -> {},
+                            null);
+            svc3.writeRecords(
+                    null,
+                    List.of(
+                            TestFixtures.cdcInsert("pk_prec", Map.of("id", 1L, "biz_id", 10L, "val", "a"), "lane-1", "1", 1L),
+                            TestFixtures.cdcUpdate("pk_prec", Map.of("id", 1L, "biz_id", 10L), Map.of("id", 1L, "biz_id", 10L, "val", "b"), "lane-1", "2", 2L)),
+                    tapWithoutPk);
+            List<Record> precRows = TestFixtures.readAllRows(dualTable);
+            assertEquals(1, precRows.size());
+            assertEquals("b", precRows.get(0).getField("val"));
+            svc3.stop();
+
+            // With explicit settings.primaryKeys=["biz_id"], settings overrides table identifierFields ([id])
+            Map<String, Object> connMap = Map.of("catalogType", "hadoop", "warehouse", tempDir.toUri().toString(), "namespace", "db");
+            Map<String, Object> nodeMap = Map.of("microBatchMaxRecords", 2, "commitIntervalMs", 60000);
+            Map<String, Object> tblMap = Map.of("pk_prec", Map.of("primaryKeys", List.of("biz_id")));
+            IcebergConfig overrideCfg = IcebergConfig.fromMaps(connMap, nodeMap, tblMap);
+            CommitStateStore st4 = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            IcebergService svc4 =
+                    new IcebergService(
+                            overrideCfg,
+                            TestFixtures.newLocalHadoopCatalog(tempDir, "db"),
+                            st4,
+                            new TableCommitter(new CommitPlanner(st4.commitUser()), st4.commitUser()),
+                            new MicroBatchCoordinator(2, 60000L),
+                            o -> {},
+                            null);
+            svc4.writeRecords(
+                    null,
+                    List.of(
+                            TestFixtures.cdcInsert("pk_prec", Map.of("id", 2L, "biz_id", 10L, "val", "override-by-biz"), "lane-1", "3", 3L),
+                            TestFixtures.cdcInsert("pk_prec", Map.of("id", 3L, "biz_id", 20L, "val", "second"), "lane-1", "4", 4L)),
+                    tapWithoutPk);
+            List<Record> overrideRows = TestFixtures.readAllRows(dualTable);
+            assertEquals(2, overrideRows.size());
+            Map<Long, String> byBiz = new java.util.HashMap<>();
+            for (Record r : overrideRows) {
+                byBiz.put((Long) r.getField("biz_id"), (String) r.getField("val"));
+            }
+            assertEquals(Map.of(10L, "override-by-biz", 20L, "second"), byBiz);
+            svc4.stop();
         }
     }
 }

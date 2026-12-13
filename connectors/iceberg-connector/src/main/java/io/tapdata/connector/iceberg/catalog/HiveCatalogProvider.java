@@ -4,6 +4,7 @@ import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.hive.HiveCatalog;
 
@@ -17,7 +18,7 @@ import java.util.Map;
  */
 public class HiveCatalogProvider implements CatalogProvider {
 
-    public static final String PROP_HIVE_LOCK_ENABLED = "hive.lock-enabled";
+    private static final String PROP_HIVE_METASTORE_URIS = "hive.metastore.uris";
 
     @Override
     public String type() {
@@ -33,8 +34,7 @@ public class HiveCatalogProvider implements CatalogProvider {
         }
         try {
             Configuration hadoopConf = HadoopCatalogProvider.buildHadoopConfiguration(config);
-            hadoopConf.set("hive.metastore.uris", config.getHiveMetastoreUris());
-            hadoopConf.setBoolean(PROP_HIVE_LOCK_ENABLED, config.isHiveLockEnabled());
+            applyHiveSettings(hadoopConf, config);
 
             HiveCatalog rawCatalog = new HiveCatalog();
             rawCatalog.setConf(hadoopConf);
@@ -74,11 +74,16 @@ public class HiveCatalogProvider implements CatalogProvider {
         }
     }
 
+    /** Iceberg reads the lock switch from {@code iceberg.engine.hive.lock-enabled} in the Hadoop conf. */
+    static void applyHiveSettings(Configuration hadoopConf, CatalogConfig config) {
+        hadoopConf.set(PROP_HIVE_METASTORE_URIS, config.getHiveMetastoreUris());
+        hadoopConf.setBoolean(ConfigProperties.LOCK_HIVE_ENABLED, config.isHiveLockEnabled());
+    }
+
     public static Map<String, String> buildCatalogProperties(CatalogConfig config) {
         Map<String, String> props = new LinkedHashMap<>();
         props.put(CatalogProperties.URI, config.getHiveMetastoreUris());
         props.put(CatalogProperties.WAREHOUSE_LOCATION, config.getWarehouse());
-        props.put(PROP_HIVE_LOCK_ENABLED, Boolean.toString(config.isHiveLockEnabled()));
         return props;
     }
 }

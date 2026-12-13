@@ -778,13 +778,13 @@ spec.json 声明 configOptions.capabilities 必须包含 { "id": "flush_offset_c
 
 > 目标表格式版本为 4 或更高时，连接器拒绝写入：`ICEBERG_FORMAT_VERSION_UNSUPPORTED`。Iceberg 1.12.0 的 `TableMetadata` 已经为格式版本 4 预留了常量，本 Spec 只承诺 1、2、3。
 
-#### 7.1 V2/V3 的删除方式：equality delete，不用 deletion vector
+#### 7.1 V2/V3 的删除方式：跨提交 equality delete，V3 同提交去重使用 deletion vector
 
-流式写入下，deletion vector 是**位置删除**，必须知道被删的行在哪个数据文件的哪一行，这要求重写包含该主键的文件。Flink 的流式 upsert 同样只写 equality delete，把 equality delete 转成 deletion vector 放在提交后的维护步骤里。因此本 Spec 规定：
+流式写入下，跨提交删除必须走 **equality delete**（位置删除或 deletion vector 需要知道历史数据文件的行号，会退化为重写文件）。同一提交内的同主键去重则由 `iceberg-core` 的 `BaseEqualityDeltaWriter` 自动写出：V2 表产出 Parquet 位置删除文件，V3 表按 Iceberg 1.12.0 格式规范自动产出 Puffin Deletion Vector（`useDv = formatVersion >= 3`）。因此本 Spec 规定：
 
-- 第一版 V2 与 V3 **统一使用 equality delete**（merge-on-read），表的 `write.delete.mode` 等行级操作属性与本连接器无关，连接器不读取也不修改它们。
-- 对 V3 表，格式版本带来的收益是：新列可带默认值、时间戳可保留纳秒精度、未来可启用 row lineage。连接器对这些能力的取舍见 §7.4。
-- "equality delete 转 deletion vector"列入后续（§20 F-2）。
+- 第一版 V2 与 V3 跨提交**统一使用 equality delete**（merge-on-read），V3 同提交内同主键去重使用 Puffin DV；表的 `write.delete.mode` 等行级操作属性与本连接器无关，连接器不读取也不修改它们。
+- 对 V3 表，格式版本带来的收益是：同提交去重产出 Puffin DV、新列可带默认值、时间戳可保留纳秒精度、未来可启用 row lineage。连接器对这些能力的取舍见 §7.4。
+- "将历史 equality delete 压缩为 deletion vector"列入后续（§20 F-2）。
 
 #### 7.2 同一提交内的同主键去重：由 `iceberg-core` 负责，连接器不做
 

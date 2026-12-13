@@ -18,8 +18,10 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -85,6 +87,9 @@ public class TableResolver {
         if (config.isObjectStorageWarehouse()) {
             props.put(TableProperties.OBJECT_STORE_ENABLED, "true");
         }
+        if (IcebergConfig.CATALOG_HIVE.equals(config.getCatalogType())) {
+            props.put(TableProperties.HIVE_LOCK_ENABLED, String.valueOf(config.isHiveLockEnabled()));
+        }
         props.putAll(settings.getTableProperties());
 
         Catalog.TableBuilder builder =
@@ -111,7 +116,11 @@ public class TableResolver {
     }
 
     public List<TableIdentifier> listTables(Namespace namespace) {
-        return catalogHandle.catalog().listTables(namespace);
+        try {
+            return catalogHandle.catalog().listTables(namespace);
+        } catch (NoSuchNamespaceException e) {
+            return Collections.emptyList();
+        }
     }
 
     public int formatVersion(Table table) {
@@ -136,7 +145,11 @@ public class TableResolver {
     private void ensureNamespaceExists(Namespace namespace) {
         SupportsNamespaces ns = catalogHandle.namespaces();
         if (ns != null && !ns.namespaceExists(namespace)) {
-            ns.createNamespace(namespace);
+            try {
+                ns.createNamespace(namespace);
+            } catch (AlreadyExistsException ignored) {
+                // Created concurrently by another writer
+            }
         }
     }
 }

@@ -40,6 +40,7 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.Log;
+import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.utils.cache.KVMap;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
@@ -53,17 +54,23 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.WriteResult;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -86,6 +93,7 @@ public class IcebergService {
     private final ConcurrentHashMap<String, Object> tableLocks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, OpenTableWriter> openWriters = new ConcurrentHashMap<>();
     private final Set<String> recoveredTables = ConcurrentHashMap.newKeySet();
+    private final Set<String> verifiedV1MarkerTables = ConcurrentHashMap.newKeySet();
     private final Object callbackExecutionLock = new Object();
     private final AtomicReference<Throwable> stickyFailure = new AtomicReference<>();
 
@@ -98,6 +106,7 @@ public class IcebergService {
     private MicroBatchCoordinator microBatchCoordinator;
     private OffsetReplayFilter offsetReplayFilter;
     private StopController stopController;
+    private ScheduledExecutorService timedCommitScheduler;
     private Consumer<Object> flushOffsetCallback;
 
     public IcebergService(TapConnectionContext connectionContext) {
@@ -135,6 +144,7 @@ public class IcebergService {
                         config.getWriteOptions().getStopTimeoutSeconds(),
                         config.getSecretRedactor());
         this.flushOffsetCallback = flushOffsetCallback;
+        startTimedCommitScheduler();
     }
 
     public void start() throws Exception {
@@ -159,6 +169,7 @@ public class IcebergService {
         if (connectionContext instanceof TapConnectorContext) {
             bindStateStore(((TapConnectorContext) connectionContext).getStateMap());
         }
+        startTimedCommitScheduler();
     }
 
     protected synchronized void bindStateStore(KVMap<Object> stateMap) {
@@ -180,6 +191,7 @@ public class IcebergService {
     }
 
     public void stop() throws Exception {
+        shutdownTimedCommitScheduler();
         if (stopController == null) {
             abortAndClearAllOpenWritersQuietly();
             if (commitCoordinator != null) {
@@ -201,6 +213,88 @@ public class IcebergService {
                 catalogHandle);
     }
 
+    private void startTimedCommitScheduler() {
+        if (microBatchCoordinator == null || config == null) {
+            return;
+        }
+        long intervalMs = config.getWriteOptions().getCommitIntervalMs();
+        long pollMs = Math.max(25L, Math.min(1000L, intervalMs / 4L));
+        ScheduledExecutorService scheduler =
+                Executors.newSingleThreadScheduledExecutor(
+                        r -> {
+                            Thread t = new Thread(r, "iceberg-timed-commit");
+                            t.setDaemon(true);
+                            return t;
+                        });
+        this.timedCommitScheduler = scheduler;
+        scheduler.scheduleAtFixedRate(this::flushTimedOutTables, pollMs, pollMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void shutdownTimedCommitScheduler() {
+        ScheduledExecutorService scheduler = this.timedCommitScheduler;
+        this.timedCommitScheduler = null;
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            try {
+                scheduler.awaitTermination(2, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void flushTimedOutTables() {
+        if (stickyFailure.get() != null
+                || (stopController != null && stopController.isStopping())
+                || microBatchCoordinator == null
+                || commitCoordinator == null) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        for (String tableKey : new ArrayList<>(openWriters.keySet())) {
+            if (stickyFailure.get() != null
+                    || (stopController != null && stopController.isStopping())) {
+                return;
+            }
+            if (!microBatchCoordinator.shouldCommit(tableKey, nowMs)) {
+                continue;
+            }
+            OpenTableWriter ctx = openWriters.get(tableKey);
+            if (ctx == null) {
+                continue;
+            }
+            List<MicroBatchCoordinator.CallbackReservation> ready = Collections.emptyList();
+            try {
+                synchronized (tableLock(ctx.tableHandle.id())) {
+                    if (stickyFailure.get() != null
+                            || (stopController != null && stopController.isStopping())) {
+                        return;
+                    }
+                    if (!microBatchCoordinator.shouldCommit(tableKey, System.currentTimeMillis())) {
+                        continue;
+                    }
+                    ready = commitTableLocked(tableKey, CommitTrigger.TIME);
+                }
+                executeCallbacks(ready);
+            } catch (IcebergConnectorException e) {
+                abortOpenWriterQuietly(tableKey);
+                recordStickyFailure(e);
+                return;
+            } catch (Exception e) {
+                abortOpenWriterQuietly(tableKey);
+                IcebergConnectorException wrapped =
+                        new IcebergConnectorException(
+                                IcebergErrorCode.ICEBERG_COMMIT_FAILED,
+                                "Background timed commit failed for table " + tableKey + ": " + e.getMessage(),
+                                e,
+                                config == null ? null : config.getSecretRedactor());
+                logWriteRejected(tableKey, wrapped.getErrorCode(), 0, wrapped.getMessage());
+                recordStickyFailure(wrapped);
+                return;
+            }
+        }
+    }
+
     public void closeQuietly() {
         try {
             stop();
@@ -219,6 +313,7 @@ public class IcebergService {
         }
         IcebergConfig testConfig;
         CatalogProvider provider;
+        SecretRedactor fallbackRedactor = buildConnectionRedactor(connectionContext.getConnectionConfig());
         try {
             testConfig =
                     IcebergConfig.fromMaps(
@@ -228,7 +323,8 @@ public class IcebergService {
             provider = CatalogProviderFactory.create(testConfig.getCatalogType());
             consumer.accept(new TestItem("Configuration", TestItem.RESULT_SUCCESSFULLY, null));
         } catch (IcebergConnectorException e) {
-            consumer.accept(new TestItem("Configuration", TestItem.RESULT_FAILED, e.getMessage()));
+            consumer.accept(
+                    new TestItem("Configuration", TestItem.RESULT_FAILED, fallbackRedactor.redact(e.getMessage())));
             throw e;
         }
         try {
@@ -286,13 +382,14 @@ public class IcebergService {
             try {
                 TableHandle tableHandle = tableResolver.load(id);
                 ensureTableRecoveredLocked(tableHandle);
-                if (tableHandle.formatVersion() == 1) {
+                if (tableHandle.formatVersion() == 1 && !verifiedV1MarkerTables.contains(tableKey)) {
                     Set<String> sourceCols =
                             tapTable.getNameFieldMap() == null
                                     ? Collections.emptySet()
                                     : tapTable.getNameFieldMap().keySet();
                     OperationMarkerColumn.ensureOnV1Table(
                             tableHandle, sourceCols, config.getWriteOptions());
+                    verifiedV1MarkerTables.add(tableKey);
                 }
                 BatchMetadata meta = validateBatchAdmission(events, tapTable, tableHandle);
                 SyncStage stage = meta.cdc ? SyncStage.CDC : SyncStage.INITIAL_SYNC;
@@ -515,6 +612,7 @@ public class IcebergService {
             tableResolver.drop(id, true);
             openWriters.remove(tableKey);
             recoveredTables.remove(tableKey);
+            verifiedV1MarkerTables.remove(tableKey);
             if (microBatchCoordinator != null) {
                 microBatchCoordinator.removeTable(tableKey);
             }
@@ -610,6 +708,16 @@ public class IcebergService {
             logWriteRejected("_control", e.getErrorCode(), 1, e.getMessage());
             recordStickyFailure(e);
             throw e;
+        } catch (RuntimeException e) {
+            IcebergConnectorException wrapped =
+                    new IcebergConnectorException(
+                            IcebergErrorCode.ICEBERG_WRITE_FAILED,
+                            "Failed processing control event: " + e.getMessage(),
+                            e,
+                            config == null ? null : config.getSecretRedactor());
+            logWriteRejected("_control", wrapped.getErrorCode(), 1, wrapped.getMessage());
+            recordStickyFailure(wrapped);
+            throw wrapped;
         }
     }
 
@@ -946,9 +1054,13 @@ public class IcebergService {
 
     protected PrimaryKeyResolution resolveAndValidatePrimaryKeys(
             TableHandle tableHandle, TapTable tapTable, TableSettings settings) {
-        Set<String> pks = new LinkedHashSet<>(tableHandle.identifierFields());
-        if (pks.isEmpty() && settings != null && !settings.getPrimaryKeys().isEmpty()) {
+        // Explicit table settings override table-registered identifier fields, matching connector-config.md & TapSchemaMapper.
+        Set<String> pks = new LinkedHashSet<>();
+        if (settings != null && !settings.getPrimaryKeys().isEmpty()) {
             pks.addAll(settings.getPrimaryKeys());
+        }
+        if (pks.isEmpty()) {
+            pks.addAll(tableHandle.identifierFields());
         }
         if (pks.isEmpty()) {
             pks.addAll(TapSchemaMapper.resolvePrimaryKeys(tapTable, settings));
@@ -978,12 +1090,46 @@ public class IcebergService {
     }
 
     private void validateWriteSchemaCompatibility(TapTable tapTable, TableHandle tableHandle) {
+        Schema tableSchema = tableHandle.schema();
+        for (Types.NestedField col : tableSchema.columns()) {
+            TapTypeMapper.validateSupportedColumnType(col.name(), col.type());
+        }
         if (tapTable == null || tapTable.getNameFieldMap() == null || tapTable.getNameFieldMap().isEmpty()) {
             return;
         }
+        Set<String> v1SysCols =
+                OperationMarkerColumn.systemColumns(
+                        config.getWriteOptions(), tableHandle.formatVersion());
+        AtomicInteger nestedIdGen = new AtomicInteger(Math.max(1000, tableSchema.highestFieldId() + 1));
+        List<Types.NestedField> writeFields = new ArrayList<>();
+        for (Types.NestedField col : tableSchema.columns()) {
+            if (v1SysCols.contains(col.name())) {
+                continue;
+            }
+            TapField tapField = tapTable.getNameFieldMap().get(col.name());
+            if (tapField == null) {
+                if (col.isRequired()) {
+                    throw new IcebergConnectorException(
+                            IcebergErrorCode.ICEBERG_BATCH_INVALID,
+                            "Source table '"
+                                    + tapTable.getName()
+                                    + "' missing required target column '"
+                                    + col.name()
+                                    + "' on table "
+                                    + tableHandle.id());
+                }
+                continue;
+            }
+            Type sourceType = TapTypeMapper.toIcebergType(tapField, nestedIdGen);
+            Type effectiveType = alignCompatibleTargetType(sourceType, col.type());
+            writeFields.add(
+                    col.isOptional()
+                            ? Types.NestedField.optional(col.fieldId(), col.name(), effectiveType)
+                            : Types.NestedField.required(col.fieldId(), col.name(), effectiveType));
+        }
         try {
-            Schema tableSchema = tableHandle.schema();
-            TypeUtil.validateWriteSchema(tableSchema, tableSchema, true, true);
+            Schema writeSchema = new Schema(writeFields);
+            TypeUtil.validateWriteSchema(tableSchema, writeSchema, false, false);
         } catch (IllegalArgumentException e) {
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_BATCH_INVALID,
@@ -993,6 +1139,39 @@ public class IcebergService {
                             + e.getMessage(),
                     e);
         }
+    }
+
+    private static Type alignCompatibleTargetType(Type sourceType, Type targetType) {
+        if (sourceType.typeId() == Type.TypeID.LIST && targetType.typeId() == Type.TypeID.LIST) {
+            return targetType;
+        }
+        if (sourceType.typeId() == Type.TypeID.MAP
+                && (targetType.typeId() == Type.TypeID.MAP || targetType.typeId() == Type.TypeID.STRUCT)) {
+            return targetType;
+        }
+        if (sourceType.typeId() == Type.TypeID.BINARY && targetType.typeId() == Type.TypeID.FIXED) {
+            return targetType;
+        }
+        if (sourceType.typeId() == Type.TypeID.STRING && targetType.typeId() == Type.TypeID.UUID) {
+            return targetType;
+        }
+        if (sourceType.typeId() == Type.TypeID.TIMESTAMP
+                && targetType.typeId() == Type.TypeID.TIMESTAMP_NANO
+                && ((Types.TimestampType) sourceType).shouldAdjustToUTC()
+                        == ((Types.TimestampNanoType) targetType).shouldAdjustToUTC()) {
+            return targetType;
+        }
+        return sourceType;
+    }
+
+    private static SecretRedactor buildConnectionRedactor(Map<String, ?> connectionConfig) {
+        if (connectionConfig == null) {
+            return SecretRedactor.empty();
+        }
+        Object ak = connectionConfig.get("accessKey");
+        Object sk = connectionConfig.get("secretKey");
+        return new SecretRedactor(
+                Arrays.asList(ak == null ? null : ak.toString(), sk == null ? null : sk.toString()));
     }
 
     protected void executeCallbacks(List<MicroBatchCoordinator.CallbackReservation> reservations) {
@@ -1079,13 +1258,6 @@ public class IcebergService {
 
     protected IcebergConnectorException rejectBatch(
             TableIdentifier tableId, int batchSize, IcebergErrorCode code, String message) {
-        if (log != null) {
-            log.warn(
-                    "event=iceberg_write_rejected table={} errorCode={} batchSize={}",
-                    tableId,
-                    code.name(),
-                    batchSize);
-        }
         return new IcebergConnectorException(code, message);
     }
 

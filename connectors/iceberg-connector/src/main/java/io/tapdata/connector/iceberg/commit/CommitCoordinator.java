@@ -135,6 +135,11 @@ public class CommitCoordinator {
 
     public void shutdown() {
         commitExecutor.shutdownNow();
+        try {
+            commitExecutor.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private CommitOutcome executeCommitWithTimeout(TableHandle tableHandle, CommitUnit unit) {
@@ -147,10 +152,12 @@ public class CommitCoordinator {
         try {
             return future.get(commitTimeoutMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
+            future.cancel(true);
             return CommitOutcome.outcomeUnknown(
                     new TimeoutException(
                             "Commit timed out after " + commitTimeoutMs + " ms"));
         } catch (InterruptedException e) {
+            future.cancel(true);
             Thread.currentThread().interrupt();
             return CommitOutcome.outcomeUnknown(e);
         } catch (Exception e) {

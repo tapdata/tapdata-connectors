@@ -15,6 +15,7 @@ import io.tapdata.entity.schema.type.TapNumber;
 import io.tapdata.entity.schema.type.TapString;
 import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.type.TapType;
+import io.tapdata.entity.schema.type.TapYear;
 import io.tapdata.entity.schema.value.DateTime;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.types.Type;
@@ -32,6 +33,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
@@ -40,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -78,6 +81,9 @@ public final class TapTypeMapper {
         }
         if (tapType instanceof TapBinary) {
             return Types.BinaryType.get();
+        }
+        if (tapType instanceof TapYear) {
+            return Types.IntegerType.get();
         }
         if (tapType instanceof TapDate) {
             return Types.DateType.get();
@@ -201,6 +207,12 @@ public final class TapTypeMapper {
         if (upper.startsWith("BINARY") || upper.startsWith("VARBINARY") || upper.startsWith("BLOB")) {
             return Types.BinaryType.get();
         }
+        if (upper.startsWith("YEAR")) {
+            return Types.IntegerType.get();
+        }
+        if (upper.equals("UUID")) {
+            return Types.UUIDType.get();
+        }
         if (upper.equals("DATE")) {
             return Types.DateType.get();
         }
@@ -214,6 +226,45 @@ public final class TapTypeMapper {
             return Types.TimestampType.withoutZone();
         }
         return Types.StringType.get();
+    }
+
+    public static void validateSupportedColumnType(String fieldName, Type type) {
+        if (type == null) {
+            return;
+        }
+        switch (type.typeId()) {
+            case BOOLEAN:
+            case INTEGER:
+            case LONG:
+            case FLOAT:
+            case DOUBLE:
+            case DECIMAL:
+            case STRING:
+            case UUID:
+            case BINARY:
+            case FIXED:
+            case DATE:
+            case TIME:
+            case TIMESTAMP:
+            case TIMESTAMP_NANO:
+                return;
+            case LIST:
+                validateSupportedColumnType(fieldName + "[]", type.asListType().elementType());
+                return;
+            case MAP:
+                validateSupportedColumnType(fieldName + ".key", type.asMapType().keyType());
+                validateSupportedColumnType(fieldName + ".value", type.asMapType().valueType());
+                return;
+            case STRUCT:
+                for (Types.NestedField f : type.asStructType().fields()) {
+                    validateSupportedColumnType(fieldName + "." + f.name(), f.type());
+                }
+                return;
+            default:
+                throw new IcebergConnectorException(
+                        IcebergErrorCode.ICEBERG_VALUE_OUT_OF_RANGE,
+                        "Unsupported Iceberg column type '" + type + "' for field '" + fieldName + "'");
+        }
     }
 
     public static void validatePrimaryKeyType(String fieldName, Type type) {
@@ -253,6 +304,8 @@ public final class TapTypeMapper {
                 return toDecimal(fieldName, (Types.DecimalType) targetType, raw);
             case STRING:
                 return toStringValue(raw);
+            case UUID:
+                return toUuid(fieldName, raw);
             case BINARY:
                 return toByteBuffer(fieldName, raw);
             case FIXED:
@@ -272,7 +325,9 @@ public final class TapTypeMapper {
             case STRUCT:
                 return toStruct(fieldName, (Types.StructType) targetType, raw);
             default:
-                return toStringValue(raw);
+                throw new IcebergConnectorException(
+                        IcebergErrorCode.ICEBERG_VALUE_OUT_OF_RANGE,
+                        "Unsupported Iceberg column type '" + targetType + "' for field '" + fieldName + "'");
         }
     }
 
@@ -300,6 +355,9 @@ public final class TapTypeMapper {
     }
 
     private static Integer toInteger(String fieldName, Object raw) {
+        if (raw instanceof DateTime) {
+            return extractYear((DateTime) raw);
+        }
         BigInteger bi = toBigIntegerExact(fieldName, raw);
         if (bi.compareTo(MIN_INT_BI) < 0 || bi.compareTo(MAX_INT_BI) > 0) {
             throw new IcebergConnectorException(
@@ -421,6 +479,44 @@ public final class TapTypeMapper {
         return raw.toString();
     }
 
+    private static UUID toUuid(String fieldName, Object raw) {
+        if (raw instanceof UUID) {
+            return (UUID) raw;
+        }
+        if (raw instanceof byte[]) {
+            byte[] bytes = (byte[]) raw;
+            if (bytes.length != 16) {
+                throw new IcebergConnectorException(
+                        IcebergErrorCode.ICEBERG_VALUE_OUT_OF_RANGE,
+                        "Field '" + fieldName + "' UUID byte[] must be 16 bytes, got " + bytes.length);
+            }
+            ByteBuffer bb = ByteBuffer.wrap(bytes);
+            return new UUID(bb.getLong(), bb.getLong());
+        }
+        if (raw instanceof ByteBuffer) {
+            ByteBuffer bb = ((ByteBuffer) raw).duplicate();
+            if (bb.remaining() != 16) {
+                throw new IcebergConnectorException(
+                        IcebergErrorCode.ICEBERG_VALUE_OUT_OF_RANGE,
+                        "Field '" + fieldName + "' UUID ByteBuffer must be 16 bytes, got " + bb.remaining());
+            }
+            return new UUID(bb.getLong(), bb.getLong());
+        }
+        try {
+            return UUID.fromString(raw.toString().trim());
+        } catch (IllegalArgumentException e) {
+            throw new IcebergConnectorException(
+                    IcebergErrorCode.ICEBERG_VALUE_OUT_OF_RANGE,
+                    "Field '" + fieldName + "' invalid UUID: " + raw,
+                    e);
+        }
+    }
+
+    public static int extractYear(DateTime dt) {
+        ZoneId zone = dt.getTimeZone() != null ? dt.getTimeZone().toZoneId() : ZoneId.systemDefault();
+        return dt.toInstant().atZone(zone).getYear();
+    }
+
     private static ByteBuffer toByteBuffer(String fieldName, Object raw) {
         if (raw instanceof ByteBuffer) {
             return ((ByteBuffer) raw).duplicate();
@@ -458,6 +554,29 @@ public final class TapTypeMapper {
         return bytes;
     }
 
+    private static ZoneId resolveDateZone(DateTime dt) {
+        if (dt.getTimeZone() != null) {
+            return dt.getTimeZone().toZoneId();
+        }
+        // DateTime(java.sql.Date) (originType=40) and DateTime(java.util.Date) (30) store local midnight epoch.
+        int origin = dt.getOriginType();
+        if (origin == 40 || origin == 30) {
+            return ZoneId.systemDefault();
+        }
+        return ZoneOffset.UTC;
+    }
+
+    private static ZoneId resolveTimestampZone(DateTime dt) {
+        if (dt.getTimeZone() != null) {
+            return dt.getTimeZone().toZoneId();
+        }
+        // DateTime(java.sql.Timestamp) (originType=60) stores JVM-local wall clock via Timestamp.getTime().
+        if (dt.getOriginType() == 60) {
+            return ZoneId.systemDefault();
+        }
+        return ZoneOffset.UTC;
+    }
+
     private static LocalDate toLocalDate(String fieldName, Object raw) {
         if (raw instanceof LocalDate) {
             return (LocalDate) raw;
@@ -470,7 +589,8 @@ public final class TapTypeMapper {
             if (dt.isContainsIllegal()) {
                 return null;
             }
-            return dt.toInstant().atOffset(ZoneOffset.UTC).toLocalDate();
+            ZoneId zone = resolveDateZone(dt);
+            return dt.toInstant().atZone(zone).toLocalDate();
         }
         if (raw instanceof Number) {
             return LocalDate.ofEpochDay(((Number) raw).longValue());
@@ -521,9 +641,15 @@ public final class TapTypeMapper {
                         IcebergErrorCode.ICEBERG_VALUE_OUT_OF_RANGE,
                         "Field '" + fieldName + "' TIME contains illegal value");
             }
+            // DateTime(java.sql.Time) sets originType=50 with epoch seconds anchored to 1970-01-01 in JVM/declared zone;
+            // DateTime.withTimeStr sets originType=1 (NONE) with raw seconds-of-day.
+            if (dt.getOriginType() == 50) {
+                ZoneId zone = dt.getTimeZone() != null ? dt.getTimeZone().toZoneId() : ZoneId.systemDefault();
+                return dt.toInstant().atZone(zone).toLocalTime();
+            }
             long sec = dt.getSeconds();
             long nano = dt.getNano();
-            if (sec < 0L || sec >= 86_400L || nano < 0L) {
+            if (sec < 0L || sec >= 86_400L || nano < 0L || nano >= 1_000_000_000L) {
                 throw new IcebergConnectorException(
                         IcebergErrorCode.ICEBERG_VALUE_OUT_OF_RANGE,
                         "Field '" + fieldName + "' TIME out of [00:00:00, 24:00:00) range: sec=" + sec);
@@ -601,7 +727,8 @@ public final class TapTypeMapper {
             if (dt.isContainsIllegal()) {
                 return null;
             }
-            return LocalDateTime.ofInstant(dt.toInstant(), ZoneOffset.UTC);
+            ZoneId zone = resolveTimestampZone(dt);
+            return LocalDateTime.ofInstant(dt.toInstant(), zone);
         }
         if (raw instanceof java.util.Date) {
             return LocalDateTime.ofInstant(((java.util.Date) raw).toInstant(), ZoneOffset.UTC);

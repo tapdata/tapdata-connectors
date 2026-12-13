@@ -33,8 +33,9 @@ import java.util.Set;
  * {@code BaseDeltaTaskWriter} / {@code UnpartitionedDeltaWriter} / {@code PartitionedDeltaWriter}
  * to {@link Record} + {@link InternalRecordWrapper} (Spec §4.6.2 & §22.2).
  *
- * <p>Uses {@code useDv = false} (equality deletes + same-commit position deletes via
- * {@link BaseTaskWriter.BaseEqualityDeltaWriter}). Partitioned tables route via
+ * <p>Uses {@code useDv = tableHandle.formatVersion() >= 3} so V3 tables emit Puffin deletion
+ * vectors for same-commit deduplication while V2 tables emit Parquet position deletes, with
+ * equality deletes for cross-commit updates/deletes. Partitioned tables route via
  * {@code new PartitionKey(spec, deleteSchema)} so PK-only {@code DELETE} events work seamlessly.
  */
 public final class RecordDeltaTaskWriter extends BaseTaskWriter<Record> {
@@ -86,9 +87,9 @@ public final class RecordDeltaTaskWriter extends BaseTaskWriter<Record> {
                         .writerProperties(writerProps)
                         .build();
 
+        // Omit operationId so OutputFileFactory assigns a fresh UUID per writer and retries never overwrite files.
         OutputFileFactory outputFileFactory =
                 OutputFileFactory.builderFor(table, 0, commitSeq)
-                        .operationId(commitUser)
                         .format(FileFormat.PARQUET)
                         .build();
 

@@ -24,7 +24,8 @@ public final class IcebergConfig {
     public static final String DEFAULT_NAMESPACE = "default";
 
     private static final Set<String> SUPPORTED_CATALOG_TYPES = Set.of(CATALOG_HADOOP, CATALOG_HIVE);
-    private static final Set<String> OBJECT_STORE_SCHEMES = Set.of("s3", "s3a", "s3n", "oss", "cosn", "gcs", "gs", "abfs", "abfss");
+    private static final Set<String> OBJECT_STORE_SCHEMES = Set.of("s3", "s3a", "s3n");
+    private static final Set<String> SUPPORTED_SCHEMES = Set.of("file", "hdfs", "s3", "s3a", "s3n");
 
     private final String catalogType;
     private final String warehouse;
@@ -35,6 +36,7 @@ public final class IcebergConfig {
     private final String secretKey;
     private final String endpoint;
     private final String region;
+    private final boolean pathStyleAccess;
     private final IcebergWriteOptions writeOptions;
     private final Map<String, TableSettings> tableSettingsMap;
     private final SecretRedactor secretRedactor;
@@ -49,6 +51,7 @@ public final class IcebergConfig {
             String secretKey,
             String endpoint,
             String region,
+            boolean pathStyleAccess,
             IcebergWriteOptions writeOptions,
             Map<String, TableSettings> tableSettingsMap) {
         this.catalogType = catalogType;
@@ -60,6 +63,7 @@ public final class IcebergConfig {
         this.secretKey = secretKey;
         this.endpoint = endpoint;
         this.region = region;
+        this.pathStyleAccess = pathStyleAccess;
         this.writeOptions = writeOptions;
         this.tableSettingsMap = Collections.unmodifiableMap(tableSettingsMap);
         this.secretRedactor = new SecretRedactor(Arrays.asList(accessKey, secretKey));
@@ -100,6 +104,20 @@ public final class IcebergConfig {
                     IcebergErrorCode.ICEBERG_CONFIG_INVALID, "warehouse is required");
         }
         warehouse = warehouse.trim();
+        int schemeEnd = warehouse.indexOf("://");
+        if (schemeEnd <= 0) {
+            throw new IcebergConnectorException(
+                    IcebergErrorCode.ICEBERG_CONFIG_INVALID,
+                    "warehouse must be a URI with a scheme (file://, hdfs://, s3a://), got: " + warehouse);
+        }
+        String scheme = warehouse.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
+        if (!SUPPORTED_SCHEMES.contains(scheme)) {
+            throw new IcebergConnectorException(
+                    IcebergErrorCode.ICEBERG_CONFIG_INVALID,
+                    "Unsupported warehouse scheme '" + scheme + "://'; supported: "
+                            + String.join(", ", SUPPORTED_SCHEMES)
+                            + " (oss://, cosn://, gs://, abfs(s):// need a Hadoop FileSystem implementation that is not bundled)");
+        }
 
         String namespace = getString(connectionConfig, "database",
                 getString(connectionConfig, "namespace", DEFAULT_NAMESPACE));
@@ -122,6 +140,7 @@ public final class IcebergConfig {
         String secretKey = getString(connectionConfig, "secretKey", null);
         String endpoint = getString(connectionConfig, "endpoint", null);
         String region = getString(connectionConfig, "region", null);
+        boolean pathStyleAccess = getBoolean(connectionConfig, "pathStyleAccess", true);
 
         Map<String, Object> mergedNode = new LinkedHashMap<>();
         mergedNode.putAll(connectionConfig);
@@ -193,6 +212,7 @@ public final class IcebergConfig {
                 secretKey,
                 endpoint == null ? null : endpoint.trim(),
                 region == null ? null : region.trim(),
+                pathStyleAccess,
                 writeOptions,
                 perTable);
     }
@@ -268,17 +288,34 @@ public final class IcebergConfig {
         if (raw == null) {
             return Collections.emptyMap();
         }
-        if (!(raw instanceof Map)) {
-            throw new IcebergConnectorException(
-                    IcebergErrorCode.ICEBERG_CONFIG_INVALID, "tableProperties must be an object");
-        }
         Map<String, String> out = new LinkedHashMap<>();
-        for (Map.Entry<?, ?> entry : ((Map<?, ?>) raw).entrySet()) {
-            if (entry.getKey() != null && entry.getValue() != null) {
-                out.put(entry.getKey().toString(), entry.getValue().toString());
+        if (raw instanceof Map) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) raw).entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    out.put(entry.getKey().toString(), entry.getValue().toString());
+                }
             }
+            return out;
         }
-        return out;
+        if (raw instanceof List) {
+            for (Object item : (List<?>) raw) {
+                if (!(item instanceof Map)) {
+                    throw new IcebergConnectorException(
+                            IcebergErrorCode.ICEBERG_CONFIG_INVALID,
+                            "tableProperties list entries must be key/value objects");
+                }
+                Map<?, ?> entry = (Map<?, ?>) item;
+                Object k = entry.containsKey("propKey") ? entry.get("propKey") : entry.get("key");
+                Object v = entry.containsKey("propValue") ? entry.get("propValue") : entry.get("value");
+                if (k != null && !k.toString().trim().isEmpty() && v != null) {
+                    out.put(k.toString().trim(), v.toString());
+                }
+            }
+            return out;
+        }
+        throw new IcebergConnectorException(
+                IcebergErrorCode.ICEBERG_CONFIG_INVALID,
+                "tableProperties must be an object or key/value array");
     }
 
     private static int parsePositiveInt(Object raw, int defaultValue, String key) {
@@ -378,6 +415,10 @@ public final class IcebergConfig {
 
     public String getRegion() {
         return region;
+    }
+
+    public boolean isPathStyleAccess() {
+        return pathStyleAccess;
     }
 
     public IcebergWriteOptions getWriteOptions() {

@@ -25,6 +25,7 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RecoveryTest {
@@ -101,6 +102,79 @@ class RecoveryTest {
             } finally {
                 coord.shutdown();
             }
+        }
+    }
+
+    @Test
+    void tableCommitterClassifiesRealIcebergExceptionsAndRejectsCorruptedSeq(@TempDir Path tempDir)
+            throws Exception {
+        try (CatalogHandle handle = TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {
+            Schema schema =
+                    new Schema(
+                            List.of(Types.NestedField.required(1, "id", Types.LongType.get())),
+                            Set.of(1));
+            Table table =
+                    TestFixtures.createTableWithVersion(
+                            handle, "db", "exc_t", schema, PartitionSpec.unpartitioned(), 2, Map.of());
+            TableHandle th = new TableHandle(TableIdentifier.of("db", "exc_t"), table);
+            CommitUnit dummyUnit =
+                    new CommitUnit(
+                            th,
+                            1L,
+                            WriteResult.builder().build(),
+                            null,
+                            null,
+                            CommitTrigger.SIZE,
+                            1L);
+
+            TableCommitter unknownCommitter =
+                    new TableCommitter(
+                            new CommitPlanner("job-x") {
+                                @Override
+                                public org.apache.iceberg.SnapshotUpdate<?> plan(
+                                        TableHandle t, CommitUnit u) {
+                                    throw new org.apache.iceberg.exceptions.CommitStateUnknownException(
+                                            new RuntimeException("network dropped"));
+                                }
+                            },
+                            "job-x");
+            assertEquals(CommitStatus.OUTCOME_UNKNOWN, unknownCommitter.commit(th, dummyUnit).getStatus());
+
+            TableCommitter failedCommitter =
+                    new TableCommitter(
+                            new CommitPlanner("job-x") {
+                                @Override
+                                public org.apache.iceberg.SnapshotUpdate<?> plan(
+                                        TableHandle t, CommitUnit u) {
+                                    throw new org.apache.iceberg.exceptions.CommitFailedException(
+                                            "conflict");
+                                }
+                            },
+                            "job-x");
+            assertEquals(CommitStatus.FAILED, failedCommitter.commit(th, dummyUnit).getStatus());
+
+            // Corrupted non-numeric tapdata.commit-seq in snapshot summary throws ICEBERG_STATE_CORRUPTED
+            RecordAppendTaskWriter w =
+                    new RecordAppendTaskWriter(th, "job-corrupt", 1L, IcebergWriteOptions.defaults());
+            GenericRecord r = GenericRecord.create(schema);
+            r.setField("id", 1L);
+            w.write(r);
+            WriteResult wr = w.complete();
+            org.apache.iceberg.AppendFiles append = table.newAppend();
+            append.appendFile(wr.dataFiles()[0]);
+            append.set(CommitPlanner.PROP_JOB_ID, "job-corrupt");
+            append.set(CommitPlanner.PROP_COMMIT_SEQ, "not-a-number");
+            append.commit();
+
+            TableCommitter corruptReader =
+                    new TableCommitter(new CommitPlanner("job-corrupt"), "job-corrupt");
+            io.tapdata.connector.iceberg.exception.IcebergConnectorException ex =
+                    assertThrows(
+                            io.tapdata.connector.iceberg.exception.IcebergConnectorException.class,
+                            () -> corruptReader.recover(th, 1L));
+            assertEquals(
+                    io.tapdata.connector.iceberg.exception.IcebergErrorCode.ICEBERG_STATE_CORRUPTED,
+                    ex.getErrorCode());
         }
     }
 }
