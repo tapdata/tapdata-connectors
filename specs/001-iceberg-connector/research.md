@@ -72,7 +72,7 @@
   - 源码证据：`../tapdata/iengine/iengine-common/src/main/java/io/tapdata/flow/engine/V2/entity/PdkStateMap.java:70-88,249-250` 经 `ConstructIMap` 写 Hazelcast `IMap`，`ExternalStorageUtil.java:56,140` 默认 `DEFAULT_WRITE_DELAY_SECONDS = 0`，`PersistenceStorage.java:139-144` 将 `MapStoreConfig.setWriteDelaySeconds(0)` 配为同步 write-through（直写 MongoDB / RocksDB / HttpTM）。
   - 风险边界：`PdkStateMap` 未强制覆盖 `writeDelaySeconds`，若运维将默认 `ExternalStorage` 配为 `memory` 或 `writeDelaySeconds > 0`（write-behind），`SIGKILL` 时内存态会丢失。
   - Failsafe 实测（`StateDurabilityIT`，1/1 通过，真实子 JVM `SIGKILL`）：write-through 下 `commitUser`/`nextSeq`/`pending`/`lane.offset` 全部存活；write-behind / `memory` 下全部丢失。
-- **影响与下一步（T054）**：版本 2、3 不依赖 `OffsetReplayFilter`，仍完整满足 Exactly-Once；版本 1 增量无法在全源连接器上依赖 `OffsetReplayFilter` 做到严格去重，进入 **T054** 由用户确认版本 1 是否降级为"至少一次"（保留下游 `ROW_NUMBER() ... ORDER BY _tapdata_op_ts DESC` 幂等合并）。
+- **影响与最终决策（T054 已由用户确认，2026-12-13）**：版本 2、3 不依赖 `OffsetReplayFilter`，仍完整满足 Exactly-Once；用户已确认版本 1 增量降级为**至少一次（At-Least-Once）**——仅对精确相等的已提交位点或严格可比较的纯整数标量位点执行过滤，对 MySQL/PostgreSQL/MongoDB 等不透明源位点输出 `iceberg_replay_filter_bypassed` 告警并放行（绝不误丢数据），下游按 `ROW_NUMBER() OVER (PARTITION BY <pk> ORDER BY _tapdata_op_ts DESC)` 合并仍天然幂等。Spec FR-016 的 O-2 待澄清标记已关闭。
 
 ## R-7 版本 1 的标记列与排序辅助列
 
