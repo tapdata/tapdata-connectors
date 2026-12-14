@@ -55,6 +55,10 @@ public abstract class KafkaSchemaDdlIT {
 
     protected abstract KafkaEnhancedCoreConnector connector();
 
+    protected String localKafkaSetting(String key) {
+        return null;
+    }
+
     @Test
     void should_stream_composite_add_columns_ddl() throws Throwable {
         captureSchemaChanges(true);
@@ -248,8 +252,10 @@ public abstract class KafkaSchemaDdlIT {
         return -1;
     }
 
-    private static String setting(String key, String environment) {
-        String value = System.getProperty("connector.it.kafka." + key, System.getenv(environment));
+    private String setting(String key, String environment) {
+        String value = System.getProperty("connector.it.kafka." + key);
+        if (value == null || value.isBlank()) value = System.getenv(environment);
+        if (value == null || value.isBlank()) value = localKafkaSetting(key);
         return value == null || value.isBlank() ? null : value;
     }
 }
