@@ -130,7 +130,7 @@ final class MysqlCdcCapabilityProbe {
 
     private static CdcEventEmission serverEmission(Connection db, boolean fast, long deadline) throws SQLException {
         try (Statement statement = db.createStatement(); ResultSet server = statement.executeQuery(SERVER_SQL)) {
-            if (!server.next() || !server.getString(1).matches("(5[.]7|8[.](0|4))[.][0-9]+.*")
+            if (!server.next() || !server.getString(1).matches("(5[.]7|8[.](0|4))[.][0-9]+.*|9[.]0[.]1")
                     || server.getString(1).contains("MariaDB") || !GTID_MODES.contains(server.getString(5))) {
                 return CdcEventEmission.UNKNOWN;
             }
@@ -173,7 +173,7 @@ final class MysqlCdcCapabilityProbe {
             List<String> batch = tables.subList(i, Math.min(i + BATCH_SIZE, tables.size()));
             String placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
             // A writer can enable PARTIAL_JSON independently. Both readers skip those UPDATEs.
-            String sql = "SELECT t.TABLE_NAME, VERSION() LIKE '8.%' AND EXISTS ("
+            String sql = "SELECT t.TABLE_NAME, VERSION() NOT LIKE '5.7.%' AND EXISTS ("
                     + "SELECT 1 FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA "
                     + "AND c.TABLE_NAME = t.TABLE_NAME AND c.DATA_TYPE = 'json') "
                     + "FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE() "

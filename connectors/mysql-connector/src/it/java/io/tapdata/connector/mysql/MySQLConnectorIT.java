@@ -256,7 +256,7 @@ public class MySQLConnectorIT extends TpccConnectorIT {
             assertTrue(both.getTableOverrides().isEmpty());
             assertEvidence(both.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
             try (Connection db = connection()) {
-                if (db.getMetaData().getDatabaseMajorVersion() == 8) {
+                if (db.getMetaData().getDatabaseMajorVersion() >= 8) {
                     execute("ALTER TABLE " + qualified(other) + " ADD COLUMN doc JSON");
                     CdcEventCapabilitiesResult withJson = cold.getCdcEventCapabilitiesFunction().probe(input, request);
                     assertEvidence(withJson.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
