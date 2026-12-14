@@ -214,7 +214,8 @@ public class MysqlConnector extends CommonDbConnector {
             this.dbZoneId = dbTimeZone.toZoneId();
             this.zoneId = timeZone.toZoneId();
             this.zoneOffsetHour = timeZone.getRawOffset() / 1000 / 60 / 60;
-            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap());
+            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap(),
+                    table -> loadRenameTarget(tapConnectionContext, table));
         }
         fieldDDLHandlers = new BiClassHandlers<>();
         fieldDDLHandlers.register(TapNewFieldEvent.class, this::newField);
@@ -222,6 +223,16 @@ public class MysqlConnector extends CommonDbConnector {
         fieldDDLHandlers.register(TapAlterFieldNameEvent.class, this::alterFieldName);
         fieldDDLHandlers.register(TapDropFieldEvent.class, this::dropField);
         started.set(true);
+    }
+
+    private TapTable loadRenameTarget(TapConnectionContext context, String tableId) {
+        List<TapTable> tables = new ArrayList<>();
+        try {
+            discoverSchema(context, Collections.singletonList(tableId), 1, tables::addAll);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read target schema for " + tableId, e);
+        }
+        return tables.stream().filter(table -> tableId.equals(table.getId())).findFirst().orElse(null);
     }
 
     @Override
@@ -277,7 +288,8 @@ public class MysqlConnector extends CommonDbConnector {
             this.dbTimeZone = TimeZone.getTimeZone(dbZoneId);
             this.timeZone = dbTimeZone;
             this.zoneOffsetHour = timeZone.getRawOffset() / 1000 / 60 / 60;
-            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap());
+            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap(),
+                    table -> loadRenameTarget(tapConnectionContext, table));
         }
         fieldDDLHandlers = new BiClassHandlers<>();
         fieldDDLHandlers.register(TapNewFieldEvent.class, this::newField);

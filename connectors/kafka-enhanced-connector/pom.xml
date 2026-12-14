@@ -29,6 +29,13 @@
             <scope>test</scope>
         </dependency>
 
+        <!-- 集成测试（src/it）：failsafe 需要 JUnit5 引擎 -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+
         <dependency>
             <groupId>io.tapdata</groupId>
             <artifactId>tapdata-pdk-api</artifactId>
@@ -193,8 +200,11 @@
                     <execution>
                         <id>add-integration-test-source</id>
                         <phase>generate-test-sources</phase>
-                        <goals><goal>add-test-source</goal></goals>
-                        <configuration><sources><source>src/it/java</source></sources></configuration>
+                        <goals><goal>add-test-source</goal><goal>add-test-resource</goal></goals>
+                        <configuration>
+                            <sources><source>src/it/java</source></sources>
+                            <resources><resource><directory>src/it/resources</directory></resource></resources>
+                        </configuration>
                     </execution>
                 </executions>
             </plugin>
