@@ -4,9 +4,14 @@ import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 
+import java.io.IOException;
+import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -49,7 +54,13 @@ public class HadoopCatalogProvider implements CatalogProvider {
     @Override
     public void testConnection(CatalogConfig config) {
         try (CatalogHandle handle = create(config)) {
-            handle.namespaces().listNamespaces();
+            try {
+                handle.namespaces().listNamespaces();
+            } catch (NoSuchNamespaceException emptyWarehouse) {
+                // An object-store prefix that has never been written to does not exist yet; the
+                // connection is still valid as long as the storage root itself is reachable.
+                requireStorageRootAccessible(config);
+            }
         } catch (IcebergConnectorException e) {
             throw e;
         } catch (Exception e) {
@@ -62,6 +73,17 @@ public class HadoopCatalogProvider implements CatalogProvider {
                     e,
                     config.getSecretRedactor());
         }
+    }
+
+    private static void requireStorageRootAccessible(CatalogConfig config) throws IOException {
+        Path warehouse = new Path(config.getWarehouse());
+        URI warehouseUri = warehouse.toUri();
+        Path storageRoot =
+                warehouseUri.getAuthority() == null
+                        ? warehouse
+                        : new Path(warehouseUri.getScheme() + "://" + warehouseUri.getAuthority() + "/");
+        FileSystem fs = storageRoot.getFileSystem(buildHadoopConfiguration(config));
+        fs.getFileStatus(storageRoot);
     }
 
     public static Configuration buildHadoopConfiguration(CatalogConfig config) {
