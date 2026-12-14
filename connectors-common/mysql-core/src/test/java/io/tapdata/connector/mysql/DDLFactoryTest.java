@@ -1,5 +1,7 @@
 package io.tapdata.connector.mysql;
 
+import io.tapdata.common.CommonDbConfig;
+import io.tapdata.connector.mysql.ddl.sqlmaker.MysqlDDLSqlGenerator;
 import io.tapdata.common.ddl.DDLFactory;
 import io.tapdata.common.ddl.ccj.CCJBaseDDLWrapper;
 import io.tapdata.common.ddl.type.DDLParserType;
@@ -165,5 +167,38 @@ public class DDLFactoryTest {
 		Assertions.assertEquals(ConnectionOptions.DDL_ALTER_FIELD_NAME_EVENT, capabilities.get(1).getId());
 		Assertions.assertEquals(ConnectionOptions.DDL_ALTER_FIELD_ATTRIBUTES_EVENT, capabilities.get(2).getId());
 		Assertions.assertEquals(ConnectionOptions.DDL_DROP_FIELD_EVENT, capabilities.get(3).getId());
+	}
+	@Test
+	void compoundAddFirst() throws Throwable {
+		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE,
+				"alter table TEST.DDL_TEST add column a int FIRST, add column b int",
+				DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add);
+		List<String> names = new ArrayList<>();
+		for (TapDDLEvent event : tapDDLEvents) {
+			((TapNewFieldEvent) event).getNewFields().forEach(field -> names.add(field.getName()));
+		}
+		Assertions.assertEquals(java.util.Arrays.asList("a", "b"), names);
+	}
+
+	@Test
+	void renameWithUpdatedSnapshotOn57() throws Throwable {
+		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE,
+				"alter table TEST.DDL_TEST change column f2 renamed varchar(50)",
+				DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add);
+		TapTable table = tableMap.get("DDL_TEST");
+		TapField field = table.getNameFieldMap().remove("f2");
+		field.setNullable(true);
+		field.setName("renamed");
+		table.putField("renamed", field);
+		CommonDbConfig config = new CommonDbConfig();
+		config.setDatabase("TEST");
+		String sql = new MysqlDDLSqlGenerator("5.7.44", tableMap)
+				.alterColumnName(config, (TapAlterFieldNameEvent) tapDDLEvents.get(0)).get(0);
+		Assertions.assertTrue(sql.contains("change `f2` `renamed` varchar(50) null"), sql);
+		table.getNameFieldMap().remove("renamed");
+		field.setName("f2");
+		TapTable target = new TapTable("DDL_TEST").add(field);
+		Assertions.assertEquals(sql, new MysqlDDLSqlGenerator("5.7.44", tableMap, id -> target)
+				.alterColumnName(config, (TapAlterFieldNameEvent) tapDDLEvents.get(0)).get(0));
 	}
 }
