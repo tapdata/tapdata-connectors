@@ -7,8 +7,6 @@ import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.DefaultConsumer;
 import com.rabbitmq.client.Envelope;
 import com.rabbitmq.client.GetResponse;
-import com.rabbitmq.http.client.Client;
-import com.rabbitmq.http.client.domain.QueueInfo;
 import io.tapdata.common.AbstractMqService;
 import io.tapdata.common.constant.MqOp;
 import io.tapdata.connector.rabbitmq.config.RabbitmqConfig;
@@ -30,7 +28,14 @@ import io.tapdata.pdk.apis.entity.TestItem;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.connection.ConnectionCheckItem;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -50,7 +55,8 @@ public class RabbitmqService extends AbstractMqService {
     private static final JsonParser jsonParser = InstanceFactory.instance(JsonParser.class);
     private final ConnectionFactory connectionFactory;
     private Connection rabbitmqConnection;
-    private static final String RABBITMQ_URL = "http://%s:%s/api";
+    private static final int MANAGEMENT_CONNECT_TIMEOUT_MS = 10_000;
+    private static final int MANAGEMENT_READ_TIMEOUT_MS = 30_000;
     protected static final String RABBIT_CONTENT_TYPE_JSON = "application/json";
     protected static final String RABBIT_CONTENT_ENCODE = "utf-8";
     public static final String MQ_OP = "mqOp";
@@ -123,9 +129,7 @@ public class RabbitmqService extends AbstractMqService {
     @Override
     public int countTables() throws Throwable {
         if (EmptyKit.isEmpty(mqConfig.getMqQueueSet())) {
-            Client client = new Client(String.format(RABBITMQ_URL, mqConfig.getMqHost(), ((RabbitmqConfig) mqConfig).getApiPort()),
-                    mqConfig.getMqUsername(), mqConfig.getMqPassword());
-            return client.getQueues().size();
+            return getManagementQueueNames().size();
         } else {
             return mqConfig.getMqQueueSet().size();
         }
@@ -133,10 +137,8 @@ public class RabbitmqService extends AbstractMqService {
 
     @Override
     public void loadTables(int tableSize, Consumer<List<TapTable>> consumer) throws Throwable {
-        Client client = new Client(String.format(RABBITMQ_URL, mqConfig.getMqHost(), ((RabbitmqConfig) mqConfig).getApiPort()),
-                mqConfig.getMqUsername(), mqConfig.getMqPassword());
+        Set<String> existQueueSet = new HashSet<>(getManagementQueueNames());
         try (Channel channel = rabbitmqConnection.createChannel()) {
-            Set<String> existQueueSet = client.getQueues().stream().map(QueueInfo::getName).collect(Collectors.toSet());
             Set<String> destinationSet = new HashSet<>();
             Set<String> existQueueNameSet = new HashSet<>();
             if (EmptyKit.isEmpty(mqConfig.getMqQueueSet())) {
@@ -161,6 +163,59 @@ public class RabbitmqService extends AbstractMqService {
             }
             submitTables(tableSize, consumer, channel, destinationSet);
         }
+    }
+
+    private List<String> getManagementQueueNames() throws IOException {
+        int port = ((RabbitmqConfig) mqConfig).getApiPort();
+        URL url = new URL("http", mqConfig.getMqHost(), port, "/api/queues");
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        connection.setConnectTimeout(MANAGEMENT_CONNECT_TIMEOUT_MS);
+        connection.setReadTimeout(MANAGEMENT_READ_TIMEOUT_MS);
+        connection.setInstanceFollowRedirects(false);
+        connection.setRequestProperty("Accept", RABBIT_CONTENT_TYPE_JSON);
+        String credentials = mqConfig.getMqUsername() + ":" + mqConfig.getMqPassword();
+        connection.setRequestProperty("Authorization", "Basic " + Base64.getEncoder()
+                .encodeToString(credentials.getBytes(StandardCharsets.UTF_8)));
+
+        try {
+            int status = connection.getResponseCode();
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw new IOException("RabbitMQ Management API queue listing failed (HTTP " + status + ")");
+            }
+            try (InputStream response = connection.getInputStream();
+                 ByteArrayOutputStream body = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                int bytesRead;
+                while ((bytesRead = response.read(buffer)) != -1) {
+                    body.write(buffer, 0, bytesRead);
+                }
+                return parseManagementQueueNames(body.toByteArray());
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private List<String> parseManagementQueueNames(byte[] body) throws IOException {
+        List<?> queues;
+        try {
+            queues = jsonParser.fromJsonBytes(body, List.class);
+        } catch (RuntimeException e) {
+            throw new IOException("Invalid RabbitMQ Management API queue listing");
+        }
+        if (queues == null) {
+            throw new IOException("Invalid RabbitMQ Management API queue listing");
+        }
+
+        List<String> names = new ArrayList<>(queues.size());
+        for (Object queue : queues) {
+            Object name = queue instanceof Map ? ((Map<?, ?>) queue).get("name") : null;
+            if (!(name instanceof String) || ((String) name).isEmpty()) {
+                throw new IOException("RabbitMQ Management API returned a queue without a name");
+            }
+            names.add((String) name);
+        }
+        return names;
     }
 
     @Override
