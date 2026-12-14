@@ -43,6 +43,7 @@ jobs:
             --output "$archive"
           echo "09c970742b84209af5fe7e8f38ad8eaa9d074b798056bbe7dc83a7a32df3d9af  $archive" | sha256sum --check
           tar -xJf "$archive" -C "$fixture" --strip-components=1
+          chmod a+rx "$fixture"
           printf '[rabbitmq_management].\n' > "$fixture/enabled_plugins"
 
           # Use the 3.8.34 management image for its compatible Erlang runtime.
@@ -52,8 +53,16 @@ jobs:
             --publish "127.0.0.1:$RABBITMQ_IT_HTTP_PORT:15672" \
             --volume "$fixture:/opt/rabbitmq:ro" \
             --env RABBITMQ_ENABLED_PLUGINS_FILE=/opt/rabbitmq/enabled_plugins \
+            --env RABBITMQ_MNESIA_BASE=/var/lib/rabbitmq/mnesia \
+            --env RABBITMQ_PID_FILE=/var/lib/rabbitmq/rabbitmq.pid \
             rabbitmq:3.8.34-management
-          timeout 90 bash -c 'until docker exec rabbitmq-it rabbitmq-diagnostics -q check_running; do sleep 2; done'
+          if ! timeout 90 bash -c 'until docker exec rabbitmq-it rabbitmq-diagnostics -q check_running; do
+            test "$(docker inspect -f "{{.State.Running}}" rabbitmq-it)" = true || exit 1
+            sleep 2
+          done'; then
+            docker logs rabbitmq-it
+            exit 1
+          fi
           version=$(docker exec rabbitmq-it rabbitmq-diagnostics -q server_version)
           echo "RabbitMQ server version: $version"
           test "$version" = 3.8.35
