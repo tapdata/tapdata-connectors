@@ -19,6 +19,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -39,6 +40,13 @@ final class MysqlCdcCapabilityProbe {
     private static final Set<String> GTID_MODES = Set.of("OFF", "ON", "OFF_PERMISSIVE", "ON_PERMISSIVE");
     private static final String SERVER_SQL = "SELECT VERSION(), @@GLOBAL.log_bin, @@GLOBAL.binlog_format, "
             + "@@GLOBAL.binlog_row_image, @@GLOBAL.gtid_mode";
+    // A writer can enable PARTIAL_JSON independently. Both readers skip those UPDATEs.
+    private static final String TABLE_SQL = "SELECT t.TABLE_NAME, VERSION() NOT LIKE '5.7.%' AND EXISTS ("
+            + "SELECT 1 FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA "
+            + "AND c.TABLE_NAME = t.TABLE_NAME AND c.DATA_TYPE = 'json') "
+            + "FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE() "
+            + "AND t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB' AND t.TABLE_NAME IN ("
+            + "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
     private static final Map<String, CdcEventCapability> UNKNOWN = events(CdcEventEmission.UNKNOWN);
     private static final Map<String, CdcEventCapability> SUPPORTED = events(CdcEventEmission.SUPPORTED);
 
@@ -137,10 +145,18 @@ final class MysqlCdcCapabilityProbe {
         }
     }
 
+    private static boolean knownServer(String version) {
+        if ("9.0.1".equals(version)) {
+            return true;
+        }
+        return version.length() > 4 && (version.startsWith("5.7.") || version.startsWith("8.0.")
+                || version.startsWith("8.4.")) && version.charAt(4) >= '0' && version.charAt(4) <= '9'
+                && !version.contains("MariaDB");
+    }
+
     private static CdcEventEmission serverEmission(Connection db, boolean fast, long deadline) throws SQLException {
         try (Statement statement = db.createStatement(); ResultSet server = statement.executeQuery(SERVER_SQL)) {
-            if (!server.next() || !server.getString(1).matches("(5[.]7|8[.](0|4))[.][0-9]+.*|9[.]0[.]1")
-                    || server.getString(1).contains("MariaDB") || !GTID_MODES.contains(server.getString(5))) {
+            if (!server.next() || !knownServer(server.getString(1)) || !GTID_MODES.contains(server.getString(5))) {
                 return CdcEventEmission.UNKNOWN;
             }
             if (!server.getBoolean(2)) {
@@ -180,33 +196,36 @@ final class MysqlCdcCapabilityProbe {
         tables.forEach(id -> evidence.put(id, UNKNOWN));
         for (int i = 0; i < tables.size() && System.nanoTime() < deadline; i += BATCH_SIZE) {
             List<String> batch = tables.subList(i, Math.min(i + BATCH_SIZE, tables.size()));
-            String placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
-            // A writer can enable PARTIAL_JSON independently. Both readers skip those UPDATEs.
-            String sql = "SELECT t.TABLE_NAME, VERSION() NOT LIKE '5.7.%' AND EXISTS ("
-                    + "SELECT 1 FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA "
-                    + "AND c.TABLE_NAME = t.TABLE_NAME AND c.DATA_TYPE = 'json') "
-                    + "FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE() "
-                    + "AND t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB' AND t.TABLE_NAME IN (" + placeholders + ")";
-            try (PreparedStatement statement = db.prepareStatement(sql)) {
+            try (PreparedStatement statement = db.prepareStatement(TABLE_SQL)) {
                 for (int j = 0; j < batch.size(); j++) {
                     statement.setString(j + 1, batch.get(j));
                 }
-                try (ResultSet result = statement.executeQuery()) {
-                    while (result.next()) {
-                        String table = result.getString(1);
-                        if (batch.contains(table)) {
-                            evidence.put(table, result.getBoolean(2) ? JSON_TABLE : SUPPORTED);
-                        }
-                    }
+                for (int j = batch.size(); j < BATCH_SIZE; j++) {
+                    statement.setNull(j + 1, Types.VARCHAR);
                 }
+                readBatch(statement, batch, evidence);
             } catch (SQLException unavailable) {
                 // Keep the unknown entries for this batch and the evidence from completed batches.
             }
         }
-        Map<String, CdcEventCapability> defaults = evidence.containsValue(SUPPORTED) ? SUPPORTED
-                : evidence.containsValue(JSON_TABLE) ? JSON_TABLE : UNKNOWN;
+        Map<String, CdcEventCapability> defaults = evidence.containsValue(JSON_TABLE) ? JSON_TABLE : UNKNOWN;
+        if (evidence.containsValue(SUPPORTED)) {
+            defaults = SUPPORTED;
+        }
         evidence.values().removeIf(defaults::equals);
         return new CdcEventCapabilitiesResult(SCHEMA_VERSION, defaults, evidence);
+    }
+
+    private static void readBatch(PreparedStatement statement, List<String> batch,
+                                  Map<String, Map<String, CdcEventCapability>> evidence) throws SQLException {
+        try (ResultSet result = statement.executeQuery()) {
+            while (result.next()) {
+                String table = result.getString(1);
+                if (batch.contains(table)) {
+                    evidence.put(table, result.getBoolean(2) ? JSON_TABLE : SUPPORTED);
+                }
+            }
+        }
     }
 
     private static CdcEventCapabilitiesResult uniform(Map<String, CdcEventCapability> events) {

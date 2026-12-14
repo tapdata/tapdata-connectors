@@ -115,7 +115,7 @@ final class PostgresCdcCapabilityProbe {
             String plugin = config.getLogPluginName();
             return WAL2JSON.contains(plugin) ? "wal2json" : plugin;
         }
-        if (config.getPartPublication()) {
+        if (Boolean.TRUE.equals(config.getPartPublication())) {
             return StringUtils.defaultIfBlank(config.getCustomPublicationName(), slot);
         }
         return config.getGlobalPublicationName() + (Boolean.TRUE.equals(config.getPartitionRoot()) ? "_root" : "");
@@ -197,7 +197,7 @@ final class PostgresCdcCapabilityProbe {
         }
         if (!row.getBoolean("member")) {
             // A filtered publication may be extended by the reader during initialization.
-            return config.getPartPublication() ? UNRESOLVED : DISABLED;
+            return Boolean.TRUE.equals(config.getPartPublication()) ? UNRESOLVED : DISABLED;
         }
         if (!row.getBoolean("has_pk")) {
             // The reader attempts ALTER TABLE ... REPLICA IDENTITY FULL for keyless models.
@@ -215,6 +215,11 @@ final class PostgresCdcCapabilityProbe {
         if (row.getBoolean("projected") && image != KEY) {
             image = UNKNOWN;
         }
+        return publishedEvents(row, config, image);
+    }
+
+    private static Map<String, CdcEventCapability> publishedEvents(ResultSet row, PostgresConfig config,
+                                                                  CdcEventCapability image) throws SQLException {
         boolean update = row.getBoolean("pubupdate");
         CdcEventCapability delete = row.getBoolean("pubdelete") ? image : OFF;
         if (update && delete == OFF && (row.getBoolean("filtered") || !Boolean.FALSE.equals(config.getSplitUpdatePk()))) {
