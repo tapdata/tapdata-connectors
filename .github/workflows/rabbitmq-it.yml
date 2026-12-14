@@ -32,6 +32,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Maven 3.9.9
+        run: |
+          archive="$RUNNER_TEMP/apache-maven-3.9.9-bin.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.tar.gz \
+            --output "$archive"
+          echo "a555254d6b53d267965a3404ecb14e53c3827c09c3b94b5678835887ab404556bfaf78dcfe03ba76fa2508649dca8531c74bca4d5846513522404d48e8c4ac8b  $archive" | sha512sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.9.9/bin" >> "$GITHUB_PATH"
+
       - name: Start isolated RabbitMQ 3.8.35
         shell: bash
         run: |
@@ -86,8 +96,12 @@ jobs:
             echo "RABBITMQ_IT_AMQP_ONLY_PASSWORD=$amqp_password"
           } >> "$GITHUB_ENV"
 
+      - name: Build RabbitMQ and reactor dependencies
+        run: mvn -B -pl connectors/rabbitmq-connector -am -DskipTests -DskipITs=true install
+
       - name: Run RabbitMQ Schema IT
-        run: mvn -B -pl connectors/rabbitmq-connector -am -Prabbitmq-it -DskipITs=false verify
+        working-directory: connectors/rabbitmq-connector
+        run: mvn -B -Prabbitmq-it -DskipITs=false test-compile failsafe:integration-test failsafe:verify
 
       - name: Verify all five cases ran
         run: |
