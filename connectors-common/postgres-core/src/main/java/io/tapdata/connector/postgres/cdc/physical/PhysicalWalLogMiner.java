@@ -3478,6 +3478,14 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
 
     private TapEvent toEvent(NormalRedo r) {
         TapRecordEvent ev;
+        Map<String, Object> after = r.getRedoRecord();
+        Map<String, Object> before = r.getUndoRecord();
+        if (("UPDATE".equals(r.getOperation()) && (after == null || after.isEmpty()))
+                || ("DELETE".equals(r.getOperation()) && (before == null || before.isEmpty())
+                    && (after == null || after.isEmpty()))) {
+            throw new IllegalStateException("Missing WAL row for " + r.getOperation() + " on "
+                    + r.getNameSpace() + "." + r.getTableName() + " at " + lsnStr(redoLsn(r)));
+        }
         switch (NormalRedo.OperationEnum.valueOf(r.getOperation())) {
             case INSERT:
                 ev = new TapInsertRecordEvent().init().after(r.getRedoRecord());
@@ -3486,7 +3494,7 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
                 ev = new TapUpdateRecordEvent().init().after(r.getRedoRecord()).before(r.getUndoRecord());
                 break;
             case DELETE:
-                ev = new TapDeleteRecordEvent().init().before(r.getUndoRecord() != null ? r.getUndoRecord() : r.getRedoRecord());
+                ev = new TapDeleteRecordEvent().init().before(before != null && !before.isEmpty() ? before : after);
                 break;
             default:
                 return null;

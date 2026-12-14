@@ -268,6 +268,9 @@ public class MySqlStreamingChangeEventSource implements StreamingChangeEventSour
         };
 
         // Add our custom deserializers ...
+        // Partial updates share the six-byte table id prefix with ordinary row events.
+        eventDeserializer.setEventDataDeserializer(EventType.PARTIAL_UPDATE_ROWS_EVENT,
+                input -> tableMapEventByTableId.get(input.readLong(6)));
         eventDeserializer.setEventDataDeserializer(EventType.STOP, new StopEventDataDeserializer());
         eventDeserializer.setEventDataDeserializer(EventType.GTID, new GtidEventDataDeserializer());
         eventDeserializer.setEventDataDeserializer(EventType.WRITE_ROWS,
@@ -322,7 +325,20 @@ public class MySqlStreamingChangeEventSource implements StreamingChangeEventSour
             return;
         }
 
+        if (errorHandler.getProducerThrowable() != null) {
+            return;
+        }
         final EventHeader eventHeader = event.getHeader();
+        if (eventHeader.getEventType() == EventType.PARTIAL_UPDATE_ROWS_EVENT) {
+            TableMapEventData source = event.getData();
+            if (source != null && !connectorConfig.getTableFilters().dataCollectionFilter()
+                    .isIncluded(new TableId(source.getDatabase(), null, source.getTable()))) {
+                return;
+            }
+            errorHandler.setProducerThrowable(new UnsupportedOperationException(
+                    "Unsupported PARTIAL_JSON binlog update. Disable binlog_row_value_options=PARTIAL_JSON and resnapshot affected data."));
+            return;
+        }
         // Update the source offset info. Note that the client returns the value in *milliseconds*, even though the binlog
         // contains only *seconds* precision ...
         // HEARTBEAT events have no timestamp; only set the timestamp if the event is not a HEARTBEAT
