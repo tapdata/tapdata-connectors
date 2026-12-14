@@ -486,4 +486,13 @@ class TapEventBuilderTest {
 		assertInstanceOf(String.class, after.get("lstr100"));
 		assertEquals(100, after.get("lstr100").toString().length());
 	}
+
+	@Test
+	void firstDeleteUsesConfiguredSerial() {
+		tapEventBuilder.reset(null, SyncStage.Incremental);
+		TapTable source = new TapTable("t").add(new TapField("id", "serial(8,2)"));
+		assertEquals(8L, tapEventBuilder.generateDeleteRecordEvent(source, null,
+				TypeMappingUtils.toFieldCodes(source.getNameFieldMap())).getBefore().get("id"));
+	}
+
 }
