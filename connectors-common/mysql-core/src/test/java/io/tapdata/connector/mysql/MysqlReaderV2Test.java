@@ -1,5 +1,7 @@
 package io.tapdata.connector.mysql;
 
+import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import com.github.shyiko.mysql.binlog.event.*;
 import io.tapdata.connector.mysql.config.MysqlConfig;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.logger.Log;
@@ -177,6 +179,26 @@ class MysqlReaderV2Test {
                 row, types.get("orders"), java.util.Collections.emptyMap());
         for (String name : expectedOrder) {
             org.junit.jupiter.api.Assertions.assertEquals(name, decoded.get(name));
+        }
+    }
+
+
+    @Test
+    void partialUpdateStopsReaderBeforeMarker() throws Throwable {
+        io.tapdata.pdk.apis.consumer.StreamReadConsumer consumer = mock(io.tapdata.pdk.apis.consumer.StreamReadConsumer.class);
+        mysqlReader.init(null, tableMap, null, 1, consumer);
+        EventHeaderV4 header = new EventHeaderV4();
+        header.setEventType(EventType.PARTIAL_UPDATE_ROWS_EVENT);
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try (org.mockito.MockedConstruction<BinaryLogClient> ignored = org.mockito.Mockito.mockConstruction(BinaryLogClient.class,
+                (client, context) -> org.mockito.Mockito.doAnswer(call -> {
+                    BinaryLogClient.EventListener listener = call.getArgument(0);
+                    listener.onEvent(new Event(header, null));
+                    return null;
+                }).when(client).registerEventListener(org.mockito.Mockito.any()))) {
+            org.junit.jupiter.api.Assertions.assertThrows(UnsupportedOperationException.class,
+                    () -> mysqlReader.startMiner(() -> running.getAndSet(false)));
+            org.mockito.Mockito.verify(consumer, org.mockito.Mockito.never()).accept(org.mockito.Mockito.any(), org.mockito.Mockito.any());
         }
     }
 

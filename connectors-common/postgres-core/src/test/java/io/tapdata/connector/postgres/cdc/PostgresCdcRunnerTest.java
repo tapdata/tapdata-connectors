@@ -80,4 +80,21 @@ class PostgresCdcRunnerTest {
         assertEquals(((Number) expected.get("lsn")).longValue(), ((Number) actual.get("lsn")).longValue());
         verifyNoMoreInteractions(consumer);
     }
+
+    @Test
+    void refusesAlternateReplicaIdentityBeforeStartingReader() throws Exception {
+        PostgresJdbcContext jdbc = (PostgresJdbcContext) ReflectionTestUtils.getField(runner, "postgresJdbcContext");
+        java.sql.ResultSet rows = mock(java.sql.ResultSet.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getString(1)).thenReturn("t");
+        when(rows.getString(2)).thenReturn("i");
+        doAnswer(call -> {
+            io.tapdata.common.ResultSetConsumer receiver = call.getArgument(1);
+            receiver.accept(rows);
+            return null;
+        }).when(jdbc).query(contains("relreplident"), any(io.tapdata.common.ResultSetConsumer.class));
+        org.junit.jupiter.api.Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> ReflectionTestUtils.invokeMethod(runner, "getReplicaFullTables", "public", java.util.Collections.singletonList("t")));
+    }
+
 }

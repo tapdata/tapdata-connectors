@@ -505,6 +505,19 @@ public class MysqlConnector extends CommonDbConnector {
     }
 
     @Override
+    protected TapField makeTapField(TapTable table, DataMap dataMap) {
+        TapField field = makeTapField(dataMap);
+        String collation = dataMap.getString("columnCollation");
+        if (collation != null) {
+            if (table.getTableAttr() == null) {
+                table.setTableAttr(new HashMap<>());
+            }
+            table.getTableAttr().put("mysql.collation." + field.getName(), collation);
+        }
+        return field;
+    }
+
+    @Override
     protected TapField makeTapField(DataMap dataMap) {
         return new MysqlColumn(dataMap).withVersion(version)
                 .withSeedValue(autoStartValue)

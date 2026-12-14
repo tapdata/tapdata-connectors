@@ -30,4 +30,31 @@ public class MysqlMakerTest {
 		String sql = mysqlMaker.selectSql(tapConnectorContext, tapTable, tapPartitionFilter);
 		Assertions.assertEquals("SELECT * FROM `test`.`USERS` WHERE `id`>1 AND `id`<=null AND `gender`<=>'m'", sql);
 	}
+
+    @Test
+    void mariaDbMonitorGrantSatisfiesReplicationClient() {
+        String grants = "GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO user";
+        Assertions.assertTrue(java.util.Arrays.stream(MysqlConnectionTest.CdcPrivilege.REPLICATION_CLIENT
+                .getPrivileges().split("[|]")).anyMatch(grants::contains));
+    }
+
+    @Test
+    void preservesDifferentColumnCollations() throws Throwable {
+        DataMap config = DataMap.create();
+        config.put("database", "test");
+        TapConnectorContext context = new TapConnectorContext(new TapNodeSpecification(), config, DataMap.create(), new TapLog());
+        TapTable table = new TapTable("t");
+        table.setTableAttr(new java.util.HashMap<>());
+        for (String charset : new String[]{"latin1", "utf8mb4"}) {
+            table.add(new io.tapdata.entity.schema.TapField(charset, "varchar(20)"));
+            table.getTableAttr().put("mysql.collation." + charset, charset + "_bin");
+        }
+        io.tapdata.entity.event.ddl.table.TapCreateTableEvent event = new io.tapdata.entity.event.ddl.table.TapCreateTableEvent();
+        event.setTable(table);
+        String ddl = new MysqlMaker().createTable(context, event, "8.0.35")[0];
+        for (String charset : new String[]{"latin1", "utf8mb4"}) {
+            Assertions.assertTrue(ddl.contains("CHARACTER SET " + charset + " COLLATE " + charset + "_bin"), ddl);
+        }
+    }
+
 }

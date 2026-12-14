@@ -251,6 +251,7 @@ public class MysqlJdbcContextV2 extends JdbcContext {
     private static final String MYSQL_ALL_COLUMN =
             "SELECT TABLE_NAME `tableName`,\n" +
                     "       COLUMN_NAME `columnName`,\n" +
+                    "       COLLATION_NAME `columnCollation`,\n" +
                     "       COLUMN_TYPE `dataType`,\n" +
                     "       IS_NULLABLE `nullable`,\n" +
                     "       COLUMN_COMMENT `columnComment`,\n" +
