@@ -1,0 +1,104 @@
+name: RabbitMQ Integration Tests
+
+on:
+  pull_request:
+    paths:
+      - 'connectors/rabbitmq-connector/**'
+      - 'connectors-common/mq-core/**'
+      - 'connectors-common/pom.xml'
+      - 'connectors/pom.xml'
+      - 'pom.xml'
+      - '.github/workflows/rabbitmq-it.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rabbitmq-it:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RABBITMQ_IT_HOST: 127.0.0.1
+      RABBITMQ_IT_AMQP_PORT: 5672
+      RABBITMQ_IT_HTTP_PORT: 15672
+      RABBITMQ_IT_VHOST: rabbitmq_it
+      RABBITMQ_IT_USER: rabbitmq_it
+      RABBITMQ_IT_AMQP_ONLY_USER: rabbitmq_it_amqp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Start isolated RabbitMQ 3.8.35
+        shell: bash
+        run: |
+          fixture="$RUNNER_TEMP/rabbitmq-3.8.35"
+          mkdir -p "$fixture"
+          archive="$fixture/rabbitmq.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/rabbitmq/rabbitmq-server/releases/download/v3.8.35/rabbitmq-server-generic-unix-3.8.35.tar.xz \
+            --output "$archive"
+          echo "09c970742b84209af5fe7e8f38ad8eaa9d074b798056bbe7dc83a7a32df3d9af  $archive" | sha256sum --check
+          tar -xJf "$archive" -C "$fixture" --strip-components=1
+          printf '[rabbitmq_management].\n' > "$fixture/enabled_plugins"
+
+          # Use the 3.8.34 management image for its compatible Erlang runtime.
+          # The mounted official release supplies the 3.8.35 broker and plugins.
+          docker run --detach --name rabbitmq-it \
+            --publish "127.0.0.1:$RABBITMQ_IT_AMQP_PORT:5672" \
+            --publish "127.0.0.1:$RABBITMQ_IT_HTTP_PORT:15672" \
+            --volume "$fixture:/opt/rabbitmq:ro" \
+            --env RABBITMQ_ENABLED_PLUGINS_FILE=/opt/rabbitmq/enabled_plugins \
+            rabbitmq:3.8.34-management
+          timeout 90 bash -c 'until docker exec rabbitmq-it rabbitmq-diagnostics -q check_running; do sleep 2; done'
+          version=$(docker exec rabbitmq-it rabbitmq-diagnostics -q server_version)
+          echo "RabbitMQ server version: $version"
+          test "$version" = 3.8.35
+
+          password=$(openssl rand -hex 24)
+          amqp_password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "::add-mask::$amqp_password"
+          docker exec rabbitmq-it rabbitmqctl add_vhost "$RABBITMQ_IT_VHOST"
+          docker exec rabbitmq-it rabbitmqctl add_user "$RABBITMQ_IT_USER" "$password"
+          docker exec rabbitmq-it rabbitmqctl set_user_tags "$RABBITMQ_IT_USER" management
+          docker exec rabbitmq-it rabbitmqctl add_user "$RABBITMQ_IT_AMQP_ONLY_USER" "$amqp_password"
+          for user in "$RABBITMQ_IT_USER" "$RABBITMQ_IT_AMQP_ONLY_USER"; do
+            docker exec rabbitmq-it rabbitmqctl set_permissions -p "$RABBITMQ_IT_VHOST" "$user" '.*' '.*' '.*'
+          done
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --user "$RABBITMQ_IT_USER:$password" "http://$RABBITMQ_IT_HOST:$RABBITMQ_IT_HTTP_PORT/api/overview" \
+            | jq -e '.rabbitmq_version == "3.8.35"'
+          {
+            echo "RABBITMQ_IT_PASSWORD=$password"
+            echo "RABBITMQ_IT_AMQP_ONLY_PASSWORD=$amqp_password"
+          } >> "$GITHUB_ENV"
+
+      - name: Run RabbitMQ Schema IT
+        run: mvn -B -pl connectors/rabbitmq-connector -am -Prabbitmq-it -DskipITs=false verify
+
+      - name: Verify all five cases ran
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path("connectors/rabbitmq-connector/target/failsafe-reports/TEST-io.tapdata.connector.rabbitmq.RabbitmqSchemaIT.xml")
+          suite = ElementTree.parse(report).getroot()
+          cases = suite.findall("testcase")
+          if len(cases) != 5 or any(case.find(state) is not None for case in cases for state in ("failure", "error", "skipped")):
+              raise SystemExit("Expected all five RabbitmqSchemaIT cases to pass")
+          for case in cases:
+              print("PASS", case.attrib["name"])
+          PY
+
+      - name: Upload RabbitMQ Failsafe reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rabbitmq-it-failsafe
+          path: connectors/rabbitmq-connector/target/failsafe-reports/
+          if-no-files-found: error
