@@ -278,7 +278,7 @@ public final class KafkaItSupport implements AutoCloseable {
         if (notBlank(leased)) {
             return leased.trim();
         }
-        String configured = readConfig().getString("clusterURI");
+        String configured = localConnectionSetting("clusterURI");
         if (notBlank(configured)) {
             return configured.trim();
         }
@@ -305,12 +305,13 @@ public final class KafkaItSupport implements AutoCloseable {
         }
     }
 
-    private static JSONObject readConfig() {
+    public static String localConnectionSetting(String key) {
         try (InputStream input = KafkaItSupport.class.getClassLoader().getResourceAsStream(CONFIG_RESOURCE)) {
             if (null == input) {
-                return new JSONObject();
+                return null;
             }
-            return JSON.parseObject(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            JSONObject config = JSON.parseObject(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            return config.getString(key);
         } catch (Exception e) {
             throw new IllegalStateException("Failed to read " + CONFIG_RESOURCE, e);
         }
