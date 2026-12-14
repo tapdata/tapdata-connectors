@@ -16,10 +16,13 @@ import org.junit.jupiter.api.Test;
 
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -52,6 +55,24 @@ class MysqlCdcCapabilityProbeTest {
     void stalledHandshakeReturnsUnknownWithinTheHostBudget() throws Throwable {
         try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             DataMap config = endpoint(listener.getLocalPort());
+            DataMap slow = new DataMap() {
+                private boolean delayed;
+
+                @Override
+                public Object get(Object key) {
+                    if (!delayed && "deploymentMode".equals(key)) {
+                        delayed = true;
+                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(600));
+                    }
+                    return super.get(key);
+                }
+            };
+            slow.putAll(config);
+            assertUnknown(slow, CdcEventCapabilitiesRequest.STREAM_READ, LATEST);
+            listener.setSoTimeout(100);
+            assertThrows(SocketTimeoutException.class, listener::accept);
+
+            // With the full budget available the driver must connect and close the stalled socket.
             assertUnknown(config, CdcEventCapabilitiesRequest.STREAM_READ, LATEST);
             listener.setSoTimeout(500);
             try (java.net.Socket peer = listener.accept()) {

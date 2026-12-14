@@ -35,6 +35,7 @@ import static io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesResult.UPDATE;
 
 final class MysqlCdcCapabilityProbe {
     private static final int BATCH_SIZE = 32;
+    private static final int IO_TIMEOUT_MS = 350;
     private static final Set<String> GTID_MODES = Set.of("OFF", "ON", "OFF_PERMISSIVE", "ON_PERMISSIVE");
     private static final String SERVER_SQL = "SELECT VERSION(), @@GLOBAL.log_bin, @@GLOBAL.binlog_format, "
             + "@@GLOBAL.binlog_row_image, @@GLOBAL.gtid_mode";
@@ -66,16 +67,24 @@ final class MysqlCdcCapabilityProbe {
             return uniform(UNKNOWN);
         }
         // Use a private connection. The reader's pooled session also initializes SQL mode and state.
-        config.setExtParams("connectTimeout=350&socketTimeout=350&autoReconnect=false");
+        config.setExtParams("connectTimeout=" + IO_TIMEOUT_MS + "&socketTimeout=" + IO_TIMEOUT_MS + "&autoReconnect=false");
         Properties credentials = new Properties();
         credentials.setProperty("user", config.getUser());
         credentials.setProperty("password", config.getPassword() == null ? "" : config.getPassword());
-        try (Connection db = new com.mysql.cj.jdbc.Driver().connect(config.getDatabaseUrl(), credentials)) {
-            CdcEventEmission emission = serverEmission(db, fast, deadline);
-            if (emission != CdcEventEmission.SUPPORTED) {
-                return uniform(events(emission));
+        try {
+            com.mysql.cj.jdbc.Driver driver = new com.mysql.cj.jdbc.Driver();
+            String url = config.getDatabaseUrl();
+            // Reserve both the connection and handshake read timeouts after cold configuration and driver setup.
+            if (deadline - System.nanoTime() < TimeUnit.MILLISECONDS.toNanos(2L * IO_TIMEOUT_MS)) {
+                return uniform(UNKNOWN);
             }
-            return tableEvidence(db, request.getTableIds(), deadline);
+            try (Connection db = driver.connect(url, credentials)) {
+                CdcEventEmission emission = serverEmission(db, fast, deadline);
+                if (emission != CdcEventEmission.SUPPORTED) {
+                    return uniform(events(emission));
+                }
+                return tableEvidence(db, request.getTableIds(), deadline);
+            }
         } catch (SQLException unavailable) {
             return uniform(UNKNOWN);
         }
