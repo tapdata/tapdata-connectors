@@ -22,7 +22,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -47,7 +46,7 @@ class MysqlCdcCapabilityProbeTest {
             config.put("useSSL", true);
             assertUnknown(config, CdcEventCapabilitiesRequest.STREAM_READ, LATEST);
             listener.setSoTimeout(100);
-            assertThrows(java.net.SocketTimeoutException.class, listener::accept);
+            assertThrows(SocketTimeoutException.class, listener::accept);
         }
     }
 
@@ -62,7 +61,12 @@ class MysqlCdcCapabilityProbeTest {
                 public Object get(Object key) {
                     if (!delayed && "deploymentMode".equals(key)) {
                         delayed = true;
-                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(600));
+                        try {
+                            TimeUnit.MILLISECONDS.sleep(600);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(interrupted);
+                        }
                     }
                     return super.get(key);
                 }
