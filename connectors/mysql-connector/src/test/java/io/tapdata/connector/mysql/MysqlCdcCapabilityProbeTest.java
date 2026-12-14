@@ -49,10 +49,10 @@ class MysqlCdcCapabilityProbeTest {
     }
 
     @Test
-    void stalledHandshakeReturnsUnknownWithinTheHostBudget() throws Exception {
+    void stalledHandshakeReturnsUnknownWithinTheHostBudget() throws Throwable {
         try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             DataMap config = endpoint(listener.getLocalPort());
-            assertTimeout(Duration.ofMillis(1800), () -> assertUnknown(config, CdcEventCapabilitiesRequest.STREAM_READ, LATEST));
+            assertUnknown(config, CdcEventCapabilitiesRequest.STREAM_READ, LATEST);
             listener.setSoTimeout(500);
             try (java.net.Socket peer = listener.accept()) {
                 peer.setSoTimeout(500);
@@ -71,7 +71,8 @@ class MysqlCdcCapabilityProbeTest {
         new MysqlConnector().registerCapabilities(functions, TapCodecsRegistry.create());
         CdcEventCapabilitiesRequest request = new CdcEventCapabilitiesRequest(List.of("Mixed.Name"), variant, position, Map.of());
         Map<String, CdcEventCapability> events =
-                functions.getCdcEventCapabilitiesFunction().probe(context, request).getDefaultCapabilities();
+                assertTimeout(Duration.ofMillis(1800), () -> functions.getCdcEventCapabilitiesFunction().probe(context, request))
+                        .getDefaultCapabilities();
         assertEquals(Set.of("UPDATE", "DELETE"), events.keySet());
         events.values().forEach(event -> {
             assertEquals(CdcEventEmission.UNKNOWN, event.getEmission());
