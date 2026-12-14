@@ -29,6 +29,7 @@ class OceanbaseBatchCancellationTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    @Timeout(60) // Allow Mockito class instrumentation on shared CI runners.
     void interruptedWaitKeepsCancellationForBothPartitionStrategies(boolean partition) throws Exception {
         TestConnector connector = mock(TestConnector.class, CALLS_REAL_METHODS);
         CommonDbConfig config = mock(CommonDbConfig.class);
@@ -37,10 +38,12 @@ class OceanbaseBatchCancellationTest {
         doReturn(mock(HashReadOffset.class)).when(connector).resolveHashReadOffset(null);
         MysqlJdbcContextV2 jdbc = mock(MysqlJdbcContextV2.class);
         ReflectionTestUtils.setField(connector, "mysqlJdbcContext", jdbc);
+        TapConnectorContext context = mock(TapConnectorContext.class);
+        TapTable table = mock(TapTable.class);
+        ResultSet result = mock(ResultSet.class);
+        when(result.next()).thenReturn(true, false);
+        when(result.getString(2)).thenReturn("p0");
         doAnswer(call -> {
-            ResultSet result = mock(ResultSet.class);
-            when(result.next()).thenReturn(true, false);
-            when(result.getString(2)).thenReturn("p0");
             ((ResultSetConsumer) call.getArgument(1)).accept(result);
             return null;
         }).when(jdbc).queryWithTimeout(anyString(), any(), any());
@@ -50,11 +53,9 @@ class OceanbaseBatchCancellationTest {
             Thread.currentThread().interrupt();
             RuntimeException failure = assertThrows(RuntimeException.class, () -> {
                 if (partition) {
-                    connector.batchReadWithPartition(mock(TapConnectorContext.class),
-                            mock(TapTable.class), null, 10, (events, offset) -> {});
+                    connector.batchReadWithPartition(context, table, null, 10, (events, offset) -> {});
                 } else {
-                    connector.batchReadWithHashSplit(mock(TapConnectorContext.class),
-                            mock(TapTable.class), null, 10, (events, offset) -> {});
+                    connector.batchReadWithHashSplit(context, table, null, 10, (events, offset) -> {});
                 }
             });
             assertInstanceOf(InterruptedException.class, failure.getCause());

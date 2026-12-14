@@ -19,6 +19,9 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.stream.Stream;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Iterator;
@@ -41,8 +44,10 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
     private static final int NATIVE_LOG_TAIL_LINES = 80;
 
     private final Log tapLogger;
-    private final java.util.concurrent.atomic.AtomicReference<Process> process = new java.util.concurrent.atomic.AtomicReference<>();
+    private Process process;
+    private boolean reading;
     private File workDir;
+    private Thread cleanupRetry;
 
     public OceanbaseNativeReader(OceanbaseConfig oceanbaseConfig, String connectorId, Log tapLogger) {
         super(oceanbaseConfig, connectorId);
@@ -56,11 +61,46 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
 
     @Override
     public void start(BooleanSupplier isAlive) throws Throwable {
-        File helper = extractHelper();
-        ProcessBuilder pb = new ProcessBuilder(helper.getAbsolutePath()).directory(workDir);
-        Process helperProcess = pb.start();
-        process.set(helperProcess);
-        tapLogger.info("obcdc-helper started, pid dir: {}", workDir.getAbsolutePath());
+        final File directory;
+        final Process helperProcess;
+        synchronized (this) {
+            if (reading || process != null || workDir != null) {
+                throw new IllegalStateException("Previous obcdc-helper session has not finished: " + workDir);
+            }
+            if (!isAlive.get()) {
+                return;
+            }
+            directory = Files.createTempDirectory("obcdc-" + connectorId).toFile();
+            workDir = directory;
+            try {
+                File helper = extractHelper(directory);
+                helperProcess = new ProcessBuilder(helper.getAbsolutePath()).directory(directory).start();
+                process = helperProcess;
+                reading = true;
+            } catch (Throwable failure) {
+                stop();
+                throw failure;
+            }
+        }
+        Thread cancellation = watchCancellation(isAlive, helperProcess);
+        try {
+            readHelper(isAlive, directory, helperProcess);
+        } finally {
+            cancellation.interrupt();
+            synchronized (this) {
+                try {
+                    if (workDir == directory) {
+                        stop();
+                    }
+                } finally {
+                    reading = false;
+                }
+            }
+        }
+    }
+
+    private void readHelper(BooleanSupplier isAlive, File directory, Process helperProcess) throws Throwable {
+        tapLogger.info("obcdc-helper started, pid dir: {}", directory.getAbsolutePath());
         CountDownLatch ready = new CountDownLatch(1);
 
         Thread stderrPump = new Thread(() -> {
@@ -80,35 +120,46 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
         stderrPump.setDaemon(true);
         stderrPump.start();
 
-        try {
-            // configuration goes through stdin so credentials never appear on argv
-            try (Writer writer = new OutputStreamWriter(helperProcess.getOutputStream(), StandardCharsets.UTF_8)) {
-                writeConf(writer, "_task_id", connectorId);
-                writeConf(writer, "_start_timestamp", String.valueOf(offsetState));
-                writeConf(writer, "_conf_template", new File(workDir, "obcdc/etc/libobcdc.conf").getAbsolutePath());
-                writeConf(writer, "_launch_timeout_sec", String.valueOf(HELPER_LAUNCH_TIMEOUT_SECONDS));
-                writeConf(writer, "cluster_user", oceanbaseConfig.getCdcUser());
-                writeConf(writer, "cluster_password", oceanbaseConfig.getCdcPassword());
-                writeConf(writer, "rootserver_list", oceanbaseConfig.getRootServerList());
-                writeConf(writer, "memory_limit", oceanbaseConfig.getCdcMemoryLimit());
-                writeConf(writer, "tb_white_list", tableList.stream()
-                        .map(table -> oceanbaseConfig.getTenant() + "." + oceanbaseConfig.getDatabase() + "." + table)
-                        .collect(Collectors.joining("|")));
-            } catch (IOException e) {
-                throw helperEarlyExit(helperProcess, e);
+        // configuration goes through stdin so credentials never appear on argv
+        try (Writer writer = new OutputStreamWriter(helperProcess.getOutputStream(), StandardCharsets.UTF_8)) {
+            writeConf(writer, "_task_id", connectorId);
+            writeConf(writer, "_start_timestamp", String.valueOf(offsetState));
+            writeConf(writer, "_conf_template", new File(directory, "obcdc/etc/libobcdc.conf").getAbsolutePath());
+            writeConf(writer, "_launch_timeout_sec", String.valueOf(HELPER_LAUNCH_TIMEOUT_SECONDS));
+            writeConf(writer, "cluster_user", oceanbaseConfig.getCdcUser());
+            writeConf(writer, "cluster_password", oceanbaseConfig.getCdcPassword());
+            writeConf(writer, "rootserver_list", oceanbaseConfig.getRootServerList());
+            writeConf(writer, "memory_limit", oceanbaseConfig.getCdcMemoryLimit());
+            writeConf(writer, "tb_white_list", tableList.stream()
+                    .map(table -> oceanbaseConfig.getTenant() + "." + oceanbaseConfig.getDatabase() + "." + table)
+                    .collect(Collectors.joining("|")));
+        } catch (IOException e) {
+            if (!isAlive.get()) {
+                return;
             }
+            throw helperEarlyExit(helperProcess, e);
+        }
 
-            if (!ready.await(HELPER_READY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                dumpNativeLogTail();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HELPER_READY_TIMEOUT_SECONDS);
+        while (!ready.await(100, TimeUnit.MILLISECONDS)) {
+            if (!isAlive.get()) {
+                return;
+            }
+            if (!helperProcess.isAlive()) {
+                throw helperEarlyExit(helperProcess, null);
+            }
+            if (System.nanoTime() >= deadline) {
+                dumpNativeLogTail(directory);
                 throw new IllegalStateException("obcdc-helper did not become ready within "
                         + HELPER_READY_TIMEOUT_SECONDS + " seconds; see preceding [obcdc-helper] and [libobcdc] log lines");
             }
-            DataInputStream dataIn = new DataInputStream(helperProcess.getInputStream());
-            run(new FrameIterator(dataIn), isAlive);
-            checkUnexpectedExit(isAlive);
-        } finally {
-            stop();
         }
+        if (!isAlive.get()) {
+            return;
+        }
+        DataInputStream dataIn = new DataInputStream(helperProcess.getInputStream());
+        run(new FrameIterator(dataIn, isAlive), isAlive);
+        checkUnexpectedExit(isAlive, helperProcess);
     }
 
     /** Build a descriptive error for a helper that exited before reading its config. */
@@ -127,8 +178,8 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                 + " The packaged OceanBase CDC runtime may be missing, corrupted, or unsupported on this host", cause);
     }
 
-    private void dumpNativeLogTail() {
-        File nativeLog = new File(workDir, "log/libobcdc.log");
+    private void dumpNativeLogTail(File directory) {
+        File nativeLog = new File(directory, "log/libobcdc.log");
         if (!nativeLog.isFile()) {
             tapLogger.warn("[libobcdc] native log not found: {}", nativeLog.getAbsolutePath());
             return;
@@ -152,13 +203,12 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
     }
 
     /** Raise an error when the helper closed its stdout while the task is still running. */
-    private void checkUnexpectedExit(BooleanSupplier isAlive) throws Throwable {
+    private void checkUnexpectedExit(BooleanSupplier isAlive, Process p) throws Throwable {
         if (!isAlive.get()) {
             return; // task is stopping, helper exit is expected
         }
-        Process p = process.get();
         Integer exitCode = null;
-        if (p != null && p.waitFor(3, TimeUnit.SECONDS)) {
+        if (p.waitFor(3, TimeUnit.SECONDS)) {
             exitCode = p.exitValue();
         }
         throw new IllegalStateException("obcdc-helper exited unexpectedly"
@@ -167,31 +217,144 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
     }
 
     @Override
-    public void stop() {
-        Process p = process.getAndSet(null);
-        if (p == null) {
+    public synchronized void stop() {
+        // Terminate the helper before closing pipes: closing a pipe can wait on a blocked reader.
+        // Keep the identity check and cleanup under the same lock to protect subsequent sessions.
+        try {
+            stopHelper();
+        } catch (RuntimeException failure) {
+            retryCleanup();
+            throw failure;
+        }
+        if (process != null) {
             return;
         }
-        p.destroy(); // SIGTERM, helper stops obcdc and exits
-        try {
-            if (!p.waitFor(30, TimeUnit.SECONDS)) {
-                tapLogger.warn("obcdc-helper did not exit within 30s, killing");
-                p.destroyForcibly();
+        if (workDir != null) {
+            try {
+                deleteDirectory(workDir);
+                workDir = null;
+            } catch (IOException | RuntimeException e) {
+                tapLogger.warn("Failed to remove obcdc helper directory {}; cleanup will retry: {}", workDir, e.getMessage());
+                retryCleanup();
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            p.destroyForcibly();
         }
+        if (workDir == null && cleanupRetry != null) {
+            cleanupRetry.interrupt();
+            cleanupRetry = null;
+        }
+    }
+
+    private void stopHelper() {
+        if (process != null) {
+            process.destroy();
+            try {
+                if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                    tapLogger.warn("obcdc-helper did not exit within 30s, killing");
+                    process.destroyForcibly();
+                    process.waitFor(5, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                try {
+                    process.destroyForcibly();
+                    process.waitFor(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interruptedAgain) {
+                    // Check liveness below before touching the directory.
+                } finally {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (process.isAlive()) {
+                tapLogger.warn("obcdc-helper is still alive; retaining and retrying cleanup of {}", workDir);
+                retryCleanup();
+                return;
+            }
+            process = null;
+        }
+    }
+
+    void deleteDirectory(File directory) throws IOException {
+        // Do not follow the obcdc symlink: other readers own the shared runtime too.
+        try (Stream<Path> paths = Files.walk(directory.toPath())) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).collect(Collectors.toList())) {
+                Files.deleteIfExists(path);
+            }
+        } catch (java.nio.file.NoSuchFileException missing) {
+            if (Files.exists(directory.toPath())) {
+                throw missing;
+            }
+        }
+    }
+
+    /** Stop a silent helper even when the engine only changes its liveness flag. */
+    private Thread watchCancellation(BooleanSupplier isAlive, Process helperProcess) {
+        Thread watcher = new Thread(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        if (!isAlive.get()) {
+                            synchronized (this) {
+                                if (process == helperProcess) {
+                                    stop();
+                                }
+                            }
+                            return;
+                        }
+                    } catch (Exception failure) {
+                        tapLogger.warn("Failed to observe obcdc-helper cancellation; will retry: {}", failure.getMessage());
+                    }
+                    Thread.sleep(100);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }, "OceanBaseNativeReader-Cancellation");
+        watcher.setDaemon(true);
+        watcher.start();
+        return watcher;
+    }
+
+    /** Keep ownership after the connector drops its reader, until cleanup really completes. */
+    private synchronized void retryCleanup() {
+        if (cleanupRetry != null) {
+            return;
+        }
+        Thread retry = new Thread(() -> {
+            try {
+                while (true) {
+                    Thread.sleep(1000);
+                    synchronized (this) {
+                        if (cleanupRetry != Thread.currentThread()) {
+                            return;
+                        }
+                        try {
+                            stop();
+                        } catch (RuntimeException failure) {
+                            tapLogger.warn("Failed to clean up obcdc-helper; will retry: {}", failure.getMessage());
+                        }
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                synchronized (this) {
+                    if (cleanupRetry == Thread.currentThread()) {
+                        cleanupRetry = null;
+                    }
+                }
+            }
+        }, "OceanBaseNativeReader-Cleanup");
+        cleanupRetry = retry;
+        retry.setDaemon(true);
+        retry.start();
     }
 
     private static void writeConf(Writer writer, String key, String value) throws IOException {
         writer.write(key + "=" + (value == null ? "" : value) + "\n");
     }
 
-    private File extractHelper() throws IOException {
-        workDir = Files.createTempDirectory("obcdc-" + connectorId).toFile();
+    File extractHelper(File directory) throws IOException {
         File runtimeHome = OceanbaseCdcRuntime.prepare(OceanbaseNativeReader.class);
-        Files.createSymbolicLink(new File(workDir, "obcdc").toPath(), runtimeHome.toPath());
+        Files.createSymbolicLink(new File(directory, "obcdc").toPath(), runtimeHome.toPath());
         String helperResource = OceanbaseCdcRuntime.resourcePath(HELPER_NAME);
         ClassLoader classLoader = OceanbaseNativeReader.class.getClassLoader();
         if (classLoader == null) {
@@ -204,7 +367,7 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
         if (in == null) {
             throw new IOException(helperResource + " not found in connector package");
         }
-        File helper = new File(workDir, HELPER_NAME);
+        File helper = new File(directory, HELPER_NAME);
         try (OutputStream out = new FileOutputStream(helper)) {
             byte[] buffer = new byte[8192];
             int n;
@@ -226,11 +389,17 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
      */
     private static class FrameIterator implements Iterator<ReadLogPayload> {
         private final DataInputStream in;
+        private final BooleanSupplier isAlive;
         private ReadLogPayload next;
         private boolean eof;
 
         FrameIterator(DataInputStream in) {
+            this(in, () -> true);
+        }
+
+        FrameIterator(DataInputStream in, BooleanSupplier isAlive) {
             this.in = in;
+            this.isAlive = isAlive;
         }
 
         @Override
@@ -255,6 +424,13 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
                 return false;
             } catch (IOException e) {
                 eof = true;
+                try {
+                    if (!isAlive.get()) {
+                        return false; // Process.destroy may close the pipe instead of delivering EOF.
+                    }
+                } catch (Exception failure) {
+                    e.addSuppressed(failure);
+                }
                 throw new RuntimeException("failed to read frame from obcdc-helper", e);
             }
         }

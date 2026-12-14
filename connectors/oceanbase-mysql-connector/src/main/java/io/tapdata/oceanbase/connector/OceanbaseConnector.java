@@ -57,6 +57,8 @@ import java.util.stream.Collectors;
 @TapConnectorClass("oceanbase-spec.json")
 public class OceanbaseConnector extends MysqlConnector {
 
+    private OceanbaseReaderV2 oceanbaseReader;
+    private final Object readerLock = new Object();
     private String connectionTimezone;
     private ArrayList<String> prepareSqlBeforeQuery;
 
@@ -235,7 +237,20 @@ public class OceanbaseConnector extends MysqlConnector {
 
     @Override
     public void onStop(TapConnectionContext connectionContext) {
-        EmptyKit.closeQuietly(mysqlJdbcContext);
+        OceanbaseReaderV2 reader;
+        synchronized (readerLock) {
+            reader = oceanbaseReader;
+            oceanbaseReader = null;
+        }
+        try {
+            if (reader != null) {
+                reader.stop();
+            }
+        } catch (RuntimeException e) {
+            connectionContext.getLog().warn("Failed to stop OceanBase log reader", e);
+        } finally {
+            EmptyKit.closeQuietly(mysqlJdbcContext);
+        }
     }
 
     private TableInfo getOceanbaseTableInfo(TapConnectionContext tapConnectorContext, String tableName) throws Throwable {
@@ -257,14 +272,34 @@ public class OceanbaseConnector extends MysqlConnector {
 
     private void oceanbaseStreamRead(TapConnectorContext nodeContext, List<String> tableList, Object offsetState, int recordSize, StreamReadConsumer consumer) throws Throwable {
         OceanbaseConfig oceanbaseConfig = (OceanbaseConfig) mysqlConfig;
-        OceanbaseReaderV2 oceanbaseReader;
-        if (Boolean.TRUE.equals(oceanbaseConfig.getUseNativeCdc())) {
-            oceanbaseReader = new OceanbaseNativeReader(oceanbaseConfig, firstConnectorId, tapLogger);
-        } else {
-            oceanbaseReader = new OceanbaseReaderV2(oceanbaseConfig, firstConnectorId);
+        OceanbaseReaderV2 reader = Boolean.TRUE.equals(oceanbaseConfig.getUseNativeCdc())
+                ? new OceanbaseNativeReader(oceanbaseConfig, firstConnectorId, tapLogger)
+                : new OceanbaseReaderV2(oceanbaseConfig, firstConnectorId);
+        synchronized (readerLock) {
+            if (!isAlive()) {
+                return;
+            }
+            if (oceanbaseReader != null) {
+                throw new IllegalStateException("An OceanBase stream reader is already running");
+            }
+            reader.init(tableList, nodeContext.getTableMap(), offsetState, recordSize, consumer);
+            oceanbaseReader = reader;
         }
-        oceanbaseReader.init(tableList, nodeContext.getTableMap(), offsetState, recordSize, consumer);
-        oceanbaseReader.start(this::isAlive);
+        try {
+            reader.start(this::isAlive);
+        } finally {
+            try {
+                reader.stop();
+            } catch (RuntimeException cleanupFailure) {
+                tapLogger.warn("Failed to stop OceanBase log reader", cleanupFailure);
+            } finally {
+                synchronized (readerLock) {
+                    if (oceanbaseReader == reader) {
+                        oceanbaseReader = null;
+                    }
+                }
+            }
+        }
     }
 
     private List<String> getTablePartitions(TapConnectorContext tapConnectorContext, TapTable tapTable) {

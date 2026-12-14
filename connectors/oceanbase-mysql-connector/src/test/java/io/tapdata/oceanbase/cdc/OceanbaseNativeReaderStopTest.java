@@ -5,7 +5,6 @@ import io.tapdata.oceanbase.bean.OceanbaseConfig;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -78,7 +77,7 @@ class OceanbaseNativeReaderStopTest {
         when(process.exitValue()).thenReturn(7);
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> ReflectionTestUtils.invokeMethod(reader, "checkUnexpectedExit",
-                        (io.netty.util.BooleanSupplier) () -> true));
+                        (io.netty.util.BooleanSupplier) () -> true, process));
         assertTrue(failure.getMessage().contains("exit code 7"));
     }
 
@@ -86,10 +85,9 @@ class OceanbaseNativeReaderStopTest {
         return new OceanbaseNativeReader(new OceanbaseConfig(), "sonar-regression", mock(Log.class));
     }
 
-    @SuppressWarnings("unchecked")
     private Process process(OceanbaseNativeReader reader) {
         Process process = mock(Process.class);
-        ((AtomicReference<Process>) ReflectionTestUtils.getField(reader, "process")).set(process);
+        ReflectionTestUtils.setField(reader, "process", process);
         return process;
     }
 }
