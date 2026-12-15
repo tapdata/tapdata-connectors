@@ -42,6 +42,7 @@ jobs:
       connectors_override: ${{ inputs.connectors || '' }}
       dbforge_url: ${{ vars.CONNECTOR_IT_DBFORGE_URL }}
       dbforge_connectors: >-
+        connectors/mongodb-atlas-connector,
         connectors/mysql-connector,
         connectors/postgres-connector,
         connectors/mariadb-connector,

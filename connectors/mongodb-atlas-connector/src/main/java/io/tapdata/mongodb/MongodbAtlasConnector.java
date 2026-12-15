@@ -2,6 +2,7 @@ package io.tapdata.mongodb;
 
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
+import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.conversion.TableFieldTypesGenerator;
 import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.schema.TapIndex;
@@ -17,6 +18,7 @@ import io.tapdata.pdk.apis.entity.ConnectionOptions;
 import io.tapdata.pdk.apis.entity.FilterResults;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
 import io.tapdata.pdk.apis.entity.TestItem;
+import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import org.apache.commons.collections4.ListUtils;
 import org.bson.BsonDocument;
 import org.bson.BsonValue;
@@ -41,6 +43,14 @@ import static java.util.Collections.singletonList;
 public class MongodbAtlasConnector extends MongodbConnector {
 
     private boolean canListCollections = false;
+
+    @Override
+    public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
+        super.registerCapabilities(functions, codecs);
+        if (getClass() == MongodbAtlasConnector.class) {
+            functions.supportCdcEventCapabilities(MongodbCdcCapabilityProbe::probeAtlas);
+        }
+    }
 
     @Override
     public ConnectionOptions connectionTest(TapConnectionContext connectionContext, Consumer<TestItem> consumer) throws Throwable {

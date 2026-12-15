@@ -27,6 +27,13 @@ import io.tapdata.it.tpcc.TpccAdapter;
 import io.tapdata.it.tpcc.TpccConnectorIT;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
+import io.tapdata.pdk.apis.entity.cdc.CdcBeforeImage;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesRequest;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesResult;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapability;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventEmission;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPosition;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPositionKind;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.AfterAll;
@@ -222,6 +229,101 @@ public class MySQLConnectorIT extends TpccConnectorIT {
             assertNotNull(capture.lastOffset.get(), "stream callback should provide a resumable offset");
         } finally {
             capture.stop();
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    @UnderTest(value = "cdcEventCapabilities", requiresVerifier = true)
+    void should_probe_before_start_and_compare_with_real_changes() throws Throwable {
+        String table = spec.getTableName();
+        String other = table + "_Other";
+        createTransactionTable(table);
+        createTransactionTable(other);
+        try {
+            ConnectorFunctions cold = new ConnectorFunctions();
+            new MysqlConnector().registerCapabilities(cold, TapCodecsRegistry.create());
+            assertNotNull(cold.getCdcEventCapabilitiesFunction());
+            DataMap config = DataMap.create();
+            config.putAll(context.getConfig());
+            TapConnectorContext input = new TapConnectorContext(loadSpecification("mysql-spec.json"),
+                    config, DataMap.create(), new TapLog());
+            List<String> tables = List.of(table, other);
+            CdcStartPosition latest = new CdcStartPosition(CdcStartPositionKind.LATEST, null, null);
+            CdcEventCapabilitiesRequest request = new CdcEventCapabilitiesRequest(tables, CdcEventCapabilitiesRequest.STREAM_READ, latest, Map.of());
+            CdcEventCapabilitiesResult both = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertEquals(1, both.getSchemaVersion());
+            assertTrue(both.getTableOverrides().isEmpty());
+            assertEvidence(both.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            try (Connection db = connection()) {
+                if (db.getMetaData().getDatabaseMajorVersion() >= 8) {
+                    execute("ALTER TABLE " + qualified(other) + " ADD COLUMN doc JSON");
+                    CdcEventCapabilitiesResult withJson = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+                    assertEvidence(withJson.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+                    Map<String, CdcEventCapability> json = withJson.getTableOverrides().get(other);
+                    assertNotNull(json);
+                    assertEquals(CdcEventEmission.UNKNOWN, json.get("UPDATE").getEmission());
+                    assertEquals(CdcEventEmission.SUPPORTED, json.get("DELETE").getEmission());
+                    assertEquals(CdcBeforeImage.UNKNOWN, json.get("UPDATE").getBefore());
+                    assertEquals(CdcBeforeImage.UNKNOWN, json.get("DELETE").getBefore());
+                }
+            }
+            execute("DROP TABLE " + qualified(other));
+            CdcEventCapabilitiesResult mixed = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertEvidence(mixed.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            assertEquals(Set.of(other), mixed.getTableOverrides().keySet());
+            assertEvidence(mixed.getTableOverrides().get(other), CdcEventEmission.UNKNOWN);
+            CdcEventCapabilitiesResult missing = cold.getCdcEventCapabilitiesFunction().probe(input,
+                    new CdcEventCapabilitiesRequest(List.of(other), request.getReadVariant(), latest, Map.of()));
+            assertEvidence(missing.getDefaultCapabilities(), CdcEventEmission.UNKNOWN);
+            assertTrue(missing.getTableOverrides().isEmpty());
+            for (CdcStartPosition position : List.of(new CdcStartPosition(CdcStartPositionKind.EARLIEST, null, null),
+                    new CdcStartPosition(CdcStartPositionKind.TIMESTAMP, 0L, null))) {
+                assertEvidence(cold.getCdcEventCapabilitiesFunction().probe(input, new CdcEventCapabilitiesRequest(
+                        List.of(table), request.getReadVariant(), position, Map.of())).getDefaultCapabilities(),
+                        CdcEventEmission.SUPPORTED);
+            }
+            assertTrue(input.getNodeConfig().isEmpty());
+            assertEquals(context.getConfig(), config);
+
+            TapTable model = transactionTable(table);
+            registerTable(model);
+            execute("INSERT INTO " + qualified(table) + " VALUES (101, 'u-old'), (102, 'd-old')");
+            Object start = functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), null);
+            Capture capture = startCapture(model, start);
+            try {
+                execute("UPDATE " + qualified(table) + " SET value='changed' WHERE id=101");
+                execute("DELETE FROM " + qualified(table) + " WHERE id=102");
+                execute("INSERT INTO " + qualified(table) + " VALUES (103, 'marker')");
+                waitForIds(capture, 103L);
+                TapUpdateRecordEvent update = eventForRow(capture, TapUpdateRecordEvent.class, 101L);
+                TapDeleteRecordEvent delete = eventForRow(capture, TapDeleteRecordEvent.class, 102L);
+                assertNotNull(update);
+                assertNotNull(delete);
+                assertEquals("u-old", value(update.getBefore(), "value"));
+                assertEquals("d-old", value(delete.getBefore(), "value"));
+                Object saved = capture.lastOffset.get();
+                assertNotNull(saved);
+                CdcStartPosition resume = new CdcStartPosition(CdcStartPositionKind.RESUME, null, saved);
+                for (Map<String, Object> options : List.of(Map.<String, Object>of(),
+                        Map.<String, Object>of("cutoffEpochMillis", System.currentTimeMillis()))) {
+                    CdcEventCapabilitiesResult result = cold.getCdcEventCapabilitiesFunction().probe(input,
+                            new CdcEventCapabilitiesRequest(List.of(table), request.getReadVariant(), resume, options));
+                    assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+                }
+            } finally {
+                capture.stop();
+            }
+        } finally {
+            execute("DROP TABLE IF EXISTS " + qualified(other));
+        }
+    }
+
+    private static void assertEvidence(Map<String, CdcEventCapability> events, CdcEventEmission emission) {
+        assertEquals(Set.of("UPDATE", "DELETE"), events.keySet());
+        for (CdcEventCapability event : events.values()) {
+            assertEquals(emission, event.getEmission());
+            assertEquals(CdcBeforeImage.UNKNOWN, event.getBefore());
         }
     }
 

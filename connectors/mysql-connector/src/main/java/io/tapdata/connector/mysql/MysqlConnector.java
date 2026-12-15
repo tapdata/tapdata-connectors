@@ -347,6 +347,9 @@ public class MysqlConnector extends CommonDbConnector {
         connectorFunctions.supportBatchCount(this::batchCount);
         connectorFunctions.supportBatchRead(this::batchReadWithoutOffset);
         connectorFunctions.supportStreamRead(this::streamRead);
+        if (getClass() == MysqlConnector.class) {
+            connectorFunctions.supportCdcEventCapabilities(MysqlCdcCapabilityProbe::probe);
+        }
         connectorFunctions.supportStreamReadMultiConnectionFunction(this::streamReadMultiConnection);
         connectorFunctions.supportTimestampToStreamOffset(this::timestampToStreamOffset);
         connectorFunctions.supportQueryByAdvanceFilter(this::queryByAdvanceFilterWithOffset);
