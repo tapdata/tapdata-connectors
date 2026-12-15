@@ -90,19 +90,19 @@ class KafkaEnhancedConnectionIT {
     @DisplayName("getTableNames lists user topics in batches and excludes internal topics")
     void should_list_topics_in_batches_and_skip_internal_topics() throws Throwable {
         String first = KafkaEnhancedITSupport.newTopicName();
-        String second = KafkaEnhancedITSupport.newTopicName();
+        String prefixedTopic = "__" + KafkaEnhancedITSupport.newTopicName();
         TapTable table = table(first);
-        List<String> extra = List.of(second);
         try (KafkaEnhancedITSupport it = KafkaEnhancedITSupport.start(KafkaEnhancedITSupport.newOptions()
-                .table(table).extraTopics(extra))) {
+                .table(table).extraTopics(List.of(prefixedTopic)))) {
+            Set<String> internalTopics = it.internalTopicNames();
             List<List<String>> batches = new ArrayList<>();
             it.functions().getGetTableNamesFunction().tableNames(it.context(), 1, batches::add);
 
             List<String> names = batches.stream().flatMap(List::stream).collect(Collectors.toList());
             assertTrue(names.contains(first), "own topic must be listed: " + names);
-            assertTrue(names.contains(second), "extra topic must be listed: " + names);
-            assertFalse(names.stream().anyMatch(name -> name.startsWith("__")),
-                    "internal topics must be filtered out: " + names);
+            assertTrue(names.contains(prefixedTopic), "user topic with a __ prefix must be listed: " + names);
+            assertFalse(names.stream().anyMatch(internalTopics::contains),
+                    () -> "broker-marked internal topics " + internalTopics + " must be filtered out of " + names);
             assertEquals(names.size(), names.stream().distinct().count(),
                     "no topic may be reported twice: " + names);
             assertTrue(batches.stream().noneMatch(List::isEmpty), "tableNames must not emit empty batches");
