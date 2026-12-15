@@ -15,46 +15,24 @@ class SpecProcessScriptTest {
     void showsLocalizedHelpOnlyForCustomTargets() throws Exception {
         JSONObject spec = readSpec();
         JSONObject props = spec.getJSONObject("configOptions").getJSONObject("node").getJSONObject("properties");
-        JSONObject help = props.getJSONObject("processScriptHelp");
-        assertEquals("void", help.getString("type"));
+        assertFalse(props.containsKey("processScriptHelp"), "Keep help on the editor label");
         JSONObject script = props.getJSONObject("processScript");
+        assertEquals("JsEditor", script.getString("x-component"));
         assertEquals("${processScriptTitle}", script.getString("title"));
         assertEquals("${processScriptTip}", script.getJSONObject("x-decorator-props").getString("tooltip"));
-        assertEquals("FormCollapse", help.getString("x-component"));
-        String activeKey = help.getJSONObject("x-component-props").getString("activeKey");
-        JSONObject panels = help.getJSONObject("properties");
-        assertFalse(activeKey.isBlank() || panels.containsKey(activeKey), "Help should start collapsed");
-        JSONObject panel = panels.getJSONObject("guide");
-        assertEquals("FormCollapse.Item", panel.getString("x-component"));
-        assertEquals("${processScriptHelp}", panel.getJSONObject("x-component-props").getString("title"));
-        JSONObject sections = panel.getJSONObject("properties");
-        for (String key : List.of("processScriptOutput", "processScriptExamples", "processScriptInput")) {
-            JSONObject section = sections.getJSONObject(key);
-            assertEquals("void", section.getString("type"));
-            assertEquals("Text", section.getString("x-component"));
-            assertEquals("${" + key + "}", section.getJSONObject("x-component-props").getString("content"));
-        }
-        assertEquals(69, help.getIntValue("x-index"));
-        assertTrue(help.getIntValue("x-index") < props.getJSONObject("processScript").getIntValue("x-index"));
-        JSONObject reactions = help.getJSONObject("x-reactions");
+        JSONObject reactions = script.getJSONObject("x-reactions");
         assertEquals(List.of("__TAPDATA.connection_type", "$inputs", ".schemaMode"), reactions.getJSONArray("dependencies"));
         assertEquals("{{$deps[0]!=='source' && $deps[1].length && $deps[2]==='CUSTOM'}}",
                 reactions.getJSONObject("fulfill").getJSONObject("state").getString("visible"));
         for (String language : List.of("zh_CN", "zh_TW", "en_US")) {
             JSONObject messages = spec.getJSONObject("messages").getJSONObject(language);
-            assertTrue(messages.getString("processScriptTip").contains("value"));
             assertFalse(messages.getString("processScriptTitle").isBlank());
-            assertTrue(messages.getString("processScriptHelp").length() < 48);
-            String examples = messages.getString("processScriptExamples");
-            assertEquals(3, examples.lines().count());
-            assertTrue(examples.lines().findFirst().orElseThrow().contains("return { value: record.data };"));
-            assertTrue(examples.contains("return record;"));
-            assertTrue(examples.contains("return { value: null };"));
-            for (String term : List.of("process(record, op, conditionKeys)", "before", "after", "DDL", "ddl", "event")) {
-                assertTrue(messages.getString("processScriptInput").contains(term), language + " " + term);
-            }
-            for (String term : List.of("value", "key", "header", "partition")) {
-                assertTrue(messages.getString("processScriptOutput").contains(term), language + " " + term);
+            String tip = messages.getString("processScriptTip");
+            assertTrue(tip.lines().count() >= 6, language);
+            for (String term : List.of("record.tableName", "op", "conditionKeys", "before", "after", "DDL",
+                    "ddl", "event", "key", "header", "partition", "return { value: record.data };",
+                    "return record;", "return { value: null };")) {
+                assertTrue(tip.contains(term), language + " " + term);
             }
         }
     }

@@ -999,81 +999,6 @@
             }
           }
         },
-        "processScriptHelp": {
-          "type": "void",
-          "x-component": "FormCollapse",
-          "x-component-props": {
-            "activeKey": "closed",
-            "style": {
-              "margin": "8px 0 12px"
-            }
-          },
-          "properties": {
-            "guide": {
-              "type": "void",
-              "x-component": "FormCollapse.Item",
-              "x-component-props": {
-                "title": "${processScriptHelp}"
-              },
-              "properties": {
-                "processScriptOutput": {
-                  "type": "void",
-                  "x-component": "Text",
-                  "x-index": 1,
-                  "x-component-props": {
-                    "content": "${processScriptOutput}",
-                    "contentStyle": {
-                      "fontSize": "13px",
-                      "overflowWrap": "anywhere"
-                    }
-                  }
-                },
-                "processScriptExamples": {
-                  "type": "void",
-                  "x-component": "Text",
-                  "x-index": 2,
-                  "x-component-props": {
-                    "content": "${processScriptExamples}",
-                    "contentStyle": {
-                      "fontSize": "13px",
-                      "overflowWrap": "anywhere",
-                      "margin": "10px 0",
-                      "padding": "8px 12px",
-                      "background": "var(--el-fill-color-light)",
-                      "borderRadius": "4px",
-                      "fontFamily": "monospace"
-                    }
-                  }
-                },
-                "processScriptInput": {
-                  "type": "void",
-                  "x-component": "Text",
-                  "x-index": 3,
-                  "x-component-props": {
-                    "content": "${processScriptInput}",
-                    "contentStyle": {
-                      "fontSize": "13px",
-                      "overflowWrap": "anywhere"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "x-index": 69,
-          "x-reactions": {
-            "fulfill": {
-              "state": {
-                "visible": "{{$deps[0]!=='source' && $deps[1].length && $deps[2]==='CUSTOM'}}"
-              }
-            },
-            "dependencies": [
-              "__TAPDATA.connection_type",
-              "$inputs",
-              ".schemaMode"
-            ]
-          }
-        },
         "processScript": {
           "type": "string",
           "title": "${processScriptTitle}",
@@ -1096,10 +1021,12 @@
           "x-reactions": {
             "fulfill": {
               "state": {
-                "visible": "{{$deps[0]==='CUSTOM'}}"
+                "visible": "{{$deps[0]!=='source' && $deps[1].length && $deps[2]==='CUSTOM'}}"
               }
             },
             "dependencies": [
+              "__TAPDATA.connection_type",
+              "$inputs",
               ".schemaMode"
             ]
           }
@@ -1225,11 +1152,7 @@
       "transitive": "transitive",
       "applyDefault": "Apply default value",
       "processScriptTitle": "Message script",
-      "processScriptHelp": "Script parameters and examples",
-      "processScriptTip": "Return an object with a value that is not null.",
-      "processScriptOutput": "Required field   value must be an object or string and cannot be null.\nOptional fields   key sets the message key, header holds key-value pairs and partition specifies a valid integer partition ID.",
-      "processScriptExamples": "Valid     return { value: record.data };\nInvalid   return record;  // missing value\nInvalid   return { value: null };  // null value",
-      "processScriptInput": "process(record, op, conditionKeys) builds a target message.\nSource schema discovery uses a separate parsing script.\n\nrecord.tableName is the target topic. op is the operation.\nconditionKeys lists primary or condition keys and is null for DDL.\n\nContents of record.data by operation\nINSERT   after holds the new row\nUPDATE   before and after hold the old and new rows\nDELETE   before holds the deleted row\nDDL      ddl holds the statement and event holds the event",
+      "processScriptTip": "Return an object with a non-null value (object or string).\nOptional fields include key, header (map) and partition (integer).\n\nValid   return { value: record.data };\nMissing value   return record;\nNull value   return { value: null };\n\nrecord.tableName is the target topic. op is the operation.\nconditionKeys lists primary or condition keys, or null for DDL.\nrecord.data by operation\nINSERT → after     UPDATE → before and after\nDELETE → before     DDL → ddl and event\n\nSource schema discovery uses a separate parser.",
       "applyDefaultTooltip": "When the switch is turned on, the default value is applied to the target. If there are unadapted functions or expressions, it may cause an error"
     },
     "zh_CN": {
@@ -1327,11 +1250,7 @@
       "transitive": "传递兼容",
       "applyDefault": "应用默认值",
       "processScriptTitle": "消息生成脚本",
-      "processScriptHelp": "脚本参数与示例",
-      "processScriptTip": "返回对象必须包含 value，且 value 不能为 null。",
-      "processScriptOutput": "必填　value 为对象或字符串，不能为 null。\n可选　key 为消息键，header 为键值对象，partition 为有效分区号（整数）。",
-      "processScriptExamples": "正确　return { value: record.data };\n错误　return record;  // 缺少 value\n错误　return { value: null };  // value 为空",
-      "processScriptInput": "process(record, op, conditionKeys) 生成目标端消息。\n源端加载 Schema 时使用独立的解析脚本。\n\nrecord.tableName 为目标 Topic，op 为操作类型。\nconditionKeys 为主键或条件键集合，DDL 时为 null。\n\nrecord.data 的内容随操作变化\nINSERT　写入后的数据 after\nUPDATE　更新前的 before 和更新后的 after\nDELETE　删除前的数据 before\nDDL　　  变更语句 ddl 和事件 event",
+      "processScriptTip": "返回对象必须包含 value（对象或字符串），不能为 null。\n可选字段为 key（消息键）、header（键值对象）、\npartition（有效分区号，整数）。\n\n正确　return { value: record.data };\n错误　return record;  // 缺少 value\n错误　return { value: null };\n\nrecord.tableName 为目标 Topic，op 为操作类型。\nconditionKeys 为主键或条件键集合，DDL 时为 null。\nrecord.data 随操作变化\nINSERT 取 after，UPDATE 取 before 和 after。\nDELETE 取 before，DDL 取 ddl 和 event。\n\n此脚本只生成目标消息，源端加载 Schema 使用独立的解析脚本。",
       "applyDefaultTooltip": "开关打开时会将默认值应用到目标，如果有未适配的函数或表达式，可能会导致报错"
     },
     "zh_TW": {
@@ -1429,11 +1348,7 @@
       "transitive": "传递兼容",
       "applyDefault": "應用默認值",
       "processScriptTitle": "訊息產生指令碼",
-      "processScriptHelp": "指令碼參數與範例",
-      "processScriptTip": "回傳物件必須包含 value，且 value 不能為 null。",
-      "processScriptOutput": "必填　value 為物件或字串，不能為 null。\n選填　key 為訊息鍵，header 為鍵值物件，partition 為有效分割區編號（整數）。",
-      "processScriptExamples": "正確　return { value: record.data };\n錯誤　return record;  // 缺少 value\n錯誤　return { value: null };  // value 為空",
-      "processScriptInput": "process(record, op, conditionKeys) 產生目標端訊息。\n來源端載入 Schema 時使用獨立的解析指令碼。\n\nrecord.tableName 為目標 Topic，op 為操作類型。\nconditionKeys 為主鍵或條件鍵集合，DDL 時為 null。\n\nrecord.data 的內容隨操作變化\nINSERT　寫入後的資料 after\nUPDATE　更新前的 before 和更新後的 after\nDELETE　刪除前的資料 before\nDDL　　  變更語句 ddl 和事件 event",
+      "processScriptTip": "回傳物件必須包含 value（物件或字串），不能為 null。\n選填欄位為 key（訊息鍵）、header（鍵值物件）、\npartition（有效分割區編號，整數）。\n\n正確　return { value: record.data };\n錯誤　return record;  // 缺少 value\n錯誤　return { value: null };\n\nrecord.tableName 為目標 Topic，op 為操作類型。\nconditionKeys 為主鍵或條件鍵集合，DDL 時為 null。\nrecord.data 隨操作變化\nINSERT 取 after，UPDATE 取 before 和 after。\nDELETE 取 before，DDL 取 ddl 和 event。\n\n此指令碼只產生目標訊息，來源端載入 Schema 使用獨立的解析指令碼。",
       "applyDefaultTooltip": "開關打開時會將默認值應用到目標，如果有未適配的函數或表達式，可能會導致報錯"
     }
   },
