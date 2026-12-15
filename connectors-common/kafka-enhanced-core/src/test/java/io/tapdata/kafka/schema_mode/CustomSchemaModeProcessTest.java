@@ -96,11 +96,12 @@ class CustomSchemaModeProcessTest {
 
     @Test
     void preservesDefaultRetryForUnrelatedFailures() throws Throwable {
+        TapCodeException scriptFailure = assertThrows(TapCodeException.class, () -> write(false, "return record;"));
         for (Throwable failure : new Throwable[]{
                 new TimeoutException("broker timeout"),
                 new TapCodeException(KafkaErrorCodes.TIME_OUT, "broker timeout"),
                 new NumberFormatException("unrelated"),
-                new RuntimeException("Kafka CUSTOM processScript returned an invalid message: $.value is missing")}) {
+                new RuntimeException(scriptFailure.getMessage())}) {
             RetryOptions options = retryOptions(false, failure);
             assertTrue(options.isNeedRetry());
             assertNotNull(options.getBeforeRetryMethod());
@@ -111,6 +112,9 @@ class CustomSchemaModeProcessTest {
     void scriptResultErrorCodeIsNotRecoverable() throws NoSuchFieldException {
         TapExCode code = KafkaErrorCodes.class.getField("INVALID_PROCESS_SCRIPT_RESULT").getAnnotation(TapExCode.class);
         assertFalse(code.recoverable());
+        assertTrue(code.describeCN().contains("消息生成脚本"));
+        assertTrue(code.solutionCN().contains("消息正文"));
+        assertTrue(code.describe().contains("Message script"));
     }
 
     private static void checkFailure(boolean ddl, String body, String... parts) throws Throwable {
@@ -122,6 +126,9 @@ class CustomSchemaModeProcessTest {
         for (String part : parts) {
             assertTrue(failure.getMessage().contains(part), failure::getMessage);
         }
+        assertTrue(failure.getMessage().contains("Kafka message script"));
+        assertFalse(failure.getMessage().contains("$."));
+        assertFalse(failure.getMessage().contains("processScript"));
         assertFalse(failure.getMessage().contains("private-input"));
         assertFalse(failure.getMessage().contains("2147483648"));
         assertNull(failure.getCause());
@@ -139,25 +146,26 @@ class CustomSchemaModeProcessTest {
     @ValueSource(booleans = {false, true})
     void distinguishesMissingAndNullValue(boolean ddl) throws Throwable {
         for (String body : new String[]{"return record;", "return {};"}) {
-            checkFailure(ddl, body, "$.value", "missing", "return { value: record.data };");
+            checkFailure(ddl, body, "did not include the message body (value)", "return { value: record.data };");
         }
-        checkFailure(ddl, "return {value:null};", "$.value", "is null", "non-null");
+        checkFailure(ddl, "return {value:null};", "returned null for the message body (value)", "return { value: record.data };");
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void reportsOnlyExistingFormatFailures(boolean ddl) throws Throwable {
         checkFailure(ddl, "return {value:1, header:'private-input'};",
-                "$.header", "String", "object", "omit");
-        checkFailure(ddl, "return {value:1, header:null};", "$.header", "null");
+                "a string", "message headers (header)", "key-value object", "header: { op: op }", "omit header");
+        checkFailure(ddl, "return {value:1, header:null};",
+                "null", "message headers (header)", "header: { op: op }", "omit header");
         for (String partition : new String[]{"private-input", "2147483648"}) {
             checkFailure(ddl, "return {value:1, partition:'" + partition + "'};",
-                    "$.partition", "String", "integer", "omit");
+                    "a string", "partition number", "integer", "partition: 0", "omit partition");
         }
         RuntimeException scriptError = assertThrows(RuntimeException.class,
                 () -> write(ddl, "throw new Error('script-failed');"));
         assertTrue(scriptError.getMessage().contains("script-failed"));
-        assertFalse(scriptError.getMessage().contains("$.partition"));
+        assertFalse(scriptError.getMessage().contains("Kafka message script"));
         assertTrue(retryOptions(ddl, scriptError).isNeedRetry());
     }
 

@@ -250,32 +250,35 @@ public class CustomSchemaMode extends AbsSchemaMode {
         events.add(add);
     }
 
-    private static TapCodeException invalidResult(String detail) {
+    private static TapCodeException invalidResult(String message) {
         // The PDK monitor requires the exception class to come from the platform class loader.
-        String message = "Kafka CUSTOM processScript returned an invalid message: " + detail;
         return new TapCodeException(KafkaErrorCodes.INVALID_PROCESS_SCRIPT_RESULT, message)
                 .dynamicDescriptionParameters(message);
     }
 
     private static TapCodeException invalidValue(Map<String, Object> result) {
-        String reason = result.containsKey("value") ? "is null" : "is missing";
-        return invalidResult("$.value " + reason
-                + ". Return an object with a non-null value, e.g. return { value: record.data };");
+        String reason = result.containsKey("value")
+                ? "The Kafka message script returned null for the message body (value)."
+                : "The Kafka message script did not include the message body (value).";
+        return invalidResult(reason + " To send the current record, use return { value: record.data };");
     }
 
     private static TapCodeException invalidHeader(Object header) {
-        return invalidResult("$.header must be a key-value object, got "
-                + typeName(header) + ". Use header: { op: op } or omit header.");
+        return invalidResult("The Kafka message script returned " + resultType(header)
+                + " for the message headers (header). Use a key-value object such as header: { op: op }, or omit header.");
     }
 
     private static TapCodeException invalidPartition(Object partition) {
         // NumberFormatException includes the raw input. Do not expose it in the message or cause.
-        return invalidResult("$.partition cannot be converted to an integer (type: "
-                + typeName(partition) + "). Specify a valid partition number or omit partition.");
+        return invalidResult("The Kafka message script returned " + resultType(partition)
+                + " instead of a valid partition number. Use an integer such as partition: 0, or omit partition.");
     }
 
-    private static String typeName(Object value) {
-        return value == null ? "null" : value.getClass().getSimpleName();
+    private static String resultType(Object value) {
+        if (value == null) {
+            return "null";
+        }
+        return value instanceof String ? "a string" : "a value of type " + value.getClass().getSimpleName();
     }
 
     @Override
