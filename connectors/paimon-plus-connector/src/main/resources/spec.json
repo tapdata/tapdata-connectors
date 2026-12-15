@@ -699,7 +699,7 @@
           "title": "${enableDeduplicateUpdateAfterCompletenessCheck}",
           "x-decorator": "FormItem",
           "x-component": "Switch",
-          "default": false,
+          "default": true,
           "x-index": 150,
           "x-perTable": true,
           "x-decorator-props": {
