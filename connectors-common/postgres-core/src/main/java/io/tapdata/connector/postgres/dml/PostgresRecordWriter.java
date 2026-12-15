@@ -8,6 +8,7 @@ import io.tapdata.utils.ErrorCodeUtils;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.Collections;
 
@@ -63,18 +64,28 @@ public class PostgresRecordWriter extends NormalRecordWriter {
         exceptionCollector.collectViolateNull(null, e);
     }
 
-    public boolean closeConstraintCheck() {
-        String sql = "SET session_replication_role = 'replica'";
+    @Override
+    public boolean closeConstraintCheck() throws SQLException {
+        // Exactly Once can probe the deduplication table after writing business rows.
+        Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
+        boolean replicationRoleSet = true;
         try (Statement statement = connection.createStatement()) {
-            statement.execute(sql);
-        } catch (Exception e) {
             try {
-                connection.rollback();
-            } catch (SQLException ignored) {
+                statement.execute("SET session_replication_role = 'replica'");
+            } catch (SQLException exception) {
+                if (!"42501".equals(exception.getSQLState())) {
+                    throw exception;
+                }
+                if (savepoint != null) {
+                    connection.rollback(savepoint);
+                }
+                replicationRoleSet = false;
             }
-            return false;
         }
-        return true;
+        if (savepoint != null) {
+            connection.releaseSavepoint(savepoint);
+        }
+        return replicationRoleSet;
     }
 
 }
