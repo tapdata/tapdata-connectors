@@ -98,6 +98,7 @@ class CustomSchemaModeProcessTest {
     void preservesDefaultRetryForUnrelatedFailures() throws Throwable {
         for (Throwable failure : new Throwable[]{
                 new TimeoutException("broker timeout"),
+                new TapCodeException(KafkaErrorCodes.TIME_OUT, "broker timeout"),
                 new NumberFormatException("unrelated"),
                 new RuntimeException("Kafka CUSTOM processScript returned an invalid message: $.value is missing")}) {
             RetryOptions options = retryOptions(false, failure);
@@ -113,8 +114,11 @@ class CustomSchemaModeProcessTest {
     }
 
     private static void checkFailure(boolean ddl, String body, String... parts) throws Throwable {
-        InvalidProcessScriptResultException failure = assertThrows(InvalidProcessScriptResultException.class,
-                () -> write(ddl, body));
+        TapCodeException failure = assertThrows(TapCodeException.class, () -> write(ddl, body));
+        // PDKInvocationMonitor rejects connector-defined subclasses loaded by the plugin class loader.
+        assertSame(TapCodeException.class, failure.getClass());
+        assertEquals(KafkaErrorCodes.INVALID_PROCESS_SCRIPT_RESULT, failure.getCode());
+        assertArrayEquals(new String[]{failure.getMessage()}, failure.getDynamicDescriptionParameters());
         for (String part : parts) {
             assertTrue(failure.getMessage().contains(part), failure::getMessage);
         }
@@ -125,9 +129,6 @@ class CustomSchemaModeProcessTest {
             // The target wraps unclassified failures in a recoverable write error before invoking the runner.
             Throwable matched = CommonUtils.matchThrowable(error, TapCodeException.class);
             assertSame(failure, matched);
-            TapCodeException coded = (TapCodeException) matched;
-            assertEquals(KafkaErrorCodes.INVALID_PROCESS_SCRIPT_RESULT, coded.getCode());
-            assertArrayEquals(new String[]{failure.getMessage()}, coded.getDynamicDescriptionParameters());
             RetryOptions options = retryOptions(ddl, error);
             assertFalse(options.isNeedRetry(), failure::getMessage);
             assertNull(options.getBeforeRetryMethod());

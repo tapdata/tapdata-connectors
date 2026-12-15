@@ -1,14 +1,15 @@
 package io.tapdata.kafka;
 
 import io.tapdata.base.ConnectorBase;
+import io.tapdata.connector.error.KafkaErrorCodes;
 import io.tapdata.connector.utils.ErrorHelper;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.ddl.table.TapFieldBaseEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.value.*;
+import io.tapdata.exception.TapCodeException;
 import io.tapdata.kafka.constants.KafkaSchemaMode;
-import io.tapdata.kafka.schema_mode.InvalidProcessScriptResultException;
 import io.tapdata.kafka.service.KafkaService;
 import io.tapdata.kit.EmptyKit;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
@@ -134,7 +135,9 @@ public class KafkaEnhancedCoreConnector extends ConnectorBase {
 
     @Override
     protected RetryOptions errorHandle(TapConnectionContext context, PDKMethod method, Throwable throwable) {
-        if (matchThrowable(throwable, InvalidProcessScriptResultException.class) != null) {
+        Throwable matched = matchThrowable(throwable, TapCodeException.class);
+        if (matched instanceof TapCodeException
+                && KafkaErrorCodes.INVALID_PROCESS_SCRIPT_RESULT.equals(((TapCodeException) matched).getCode())) {
             return RetryOptions.create().needRetry(false);
         }
         return super.errorHandle(context, method, throwable);
