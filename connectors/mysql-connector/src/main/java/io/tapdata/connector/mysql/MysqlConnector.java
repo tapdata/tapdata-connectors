@@ -959,11 +959,7 @@ public class MysqlConnector extends CommonDbConnector {
             return this.mysqlJdbcContext.readBinlogPosition();
         }
         if (Boolean.TRUE.equals(mysqlConfig.getHighPerformance())) {
-            try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(
-                    mysqlConfig.getHost(),
-                    mysqlConfig.getPort(),
-                    mysqlConfig.getUser(),
-                    mysqlConfig.getPassword())) {
+            try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(mysqlConfig)) {
                 MysqlBinlogPosition mysqlBinlogPosition = ins.findByLessTimestamp(startTime, true);
                 if (null == mysqlBinlogPosition) {
                     throw new RuntimeException("Not found binlog of sync time: " + startTime);
