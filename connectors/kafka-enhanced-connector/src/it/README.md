@@ -7,13 +7,15 @@ entry points the engine uses (`KafkaEnhancedCoreConnector#init` + `ConnectorFunc
 calling internals, so serialization, deserialization, offset handling and DDL paths are all exercised
 end to end.
 
-The suite has two parts:
+The suite has three parts:
 
 - **General capability coverage** (`io.tapdata.it.kafka`): connection/topic lifecycle, schema
   discovery, full read, incremental read, offsets, writes, schema modes, field DDL, transactions,
   filtering and error handling.
 - **Attunity numeric-rule coverage** (`io.tapdata.it.numberrule.AttunityNumberRuleIT`): the existing
-  TAP-13399 cases, kept unchanged.
+  TAP-13399 cases.
+- **Registry-based AVRO DDL coverage** (`io.tapdata.it.ddl.KafkaEnhancedDdlIT`): schema evolution
+  through a real Schema Registry.
 
 ## Test suite at a glance
 
@@ -26,10 +28,8 @@ The suite has two parts:
 | `KafkaEnhancedTopicDdlIT` | 2 | all four field DDL events through the target DDL functions and back through streamRead; DDL/DML order |
 | `KafkaEnhancedTransactionIT` | 3 | commit, rollback, transaction spanning multiple writeRecord batches |
 | `AttunityNumberRuleIT` | 15 | existing numeric-rule matrix, boundary, key, error and restart cases |
-| **Total** | **65** | |
-
-`KafkaEnhancedDdlIT` (registry-based, AVRO) is the pre-existing separate suite; it needs a Schema
-Registry and is not part of the 65 tests above.
+| `KafkaEnhancedDdlIT` | 2 | AVRO composite ADD and ADD → DML → DROP → DML through Schema Registry |
+| **Total** | **67** | 65 require only Kafka and 2 also require Schema Registry |
 
 ## Fixed scope: registered capability → test
 
@@ -94,7 +94,8 @@ Broker resolution order (first configured wins), shared with `AttunityNumberRule
 
 `src/it/java` and `src/it/resources` are wired through `build-helper-maven-plugin`; failsafe is
 enabled with `-DskipITs=false`. `src/it/resources/config/kafka-connection.json` currently points at
-`localhost:19092`; pass `-Dconnector.it.kafka.brokers` when the lab broker listens elsewhere.
+`localhost:19092` and `http://127.0.0.1:19081`. The AVRO tests use those defaults when no explicit
+endpoint or DBForge lease is configured.
 
 Every general test creates a unique topic (`tap_kafka_it_*`), a real connector instance, and deletes
 the topic in `close()`. `AttunityNumberRuleIT` keeps its `tap_number_rule_it_*` prefix. Topics are
@@ -116,9 +117,32 @@ tests pass `partitions(3)`).
 
 ## Running
 
-The `-am` flag builds `kafka-enhanced-core` and `source-ddl-it-support` from the reactor, so a
-separate install is not required. If the local Maven repository is warm, every command below runs
-offline (`-o`).
+The `-am` flag builds `kafka-enhanced-core` and `source-ddl-it-support` in the reactor. The Maven
+examples use offline mode (`-o`) and assume dependencies are cached locally.
+
+### Run all 67 tests
+
+From the repository root, start the dedicated single-node Kafka and Schema Registry and wait for
+both health checks. The test stack listens on `127.0.0.1:19092` and `127.0.0.1:19081`.
+
+```bash
+docker compose -f connectors/kafka-enhanced-connector/src/it/docker-compose.yml up -d --wait
+
+mvn -o -pl connectors/kafka-enhanced-connector -am verify \
+  -DskipITs=false -Djacoco.skip=true
+```
+
+Failsafe discovers all eight `*IT` classes when `-Dit.test` is omitted. In IntelliJ IDEA, run
+`src/it/java` as JUnit after the same Compose stack is healthy. The JUnit run can use the bundled
+connection settings without any Maven `-D` flags.
+
+For an existing cluster, pass `-Dconnector.it.kafka.brokers` and `-Dconnector.it.kafka.registry`
+with its endpoints. A single-node broker needs the
+transaction-state replication factor and minimum ISR set to `1` for the transaction cases.
+Use `docker compose -f connectors/kafka-enhanced-connector/src/it/docker-compose.yml down --volumes`
+to remove the local stack and its test data after testing.
+
+### Run selected tests
 
 Run the general suite (no Schema Registry required):
 
@@ -139,7 +163,7 @@ mvn -o -pl connectors/kafka-enhanced-connector -am verify \
   -DfailIfNoTests=false -Dit.test=AttunityNumberRuleIT
 ```
 
-Run the whole 65-test set in one JVM:
+Run all 65 broker-only cases in one JVM:
 
 ```bash
 mvn -o -pl connectors/kafka-enhanced-connector -am verify \
@@ -158,20 +182,19 @@ mvn -o -pl connectors/kafka-enhanced-connector -am verify -DskipITs=false \
   -Dit.test=KafkaEnhancedDdlIT
 ```
 
-The registry suite is intentionally not part of the default selection above: without a registry it
-fails fast with a configuration error, and it separately exercises the AVRO schema-evolution path.
+The AVRO cases require a reachable Schema Registry. When running against the Compose stack, the
+bundled broker and Registry settings are sufficient.
 
 ## Lab result
 
-Recorded on 2026-12-11 against a real single-node Confluent Kafka 7.5.3 broker
-(`localhost:29092`), no Schema Registry:
+The full-suite command ran on 2026-12-14 against the Kafka and Schema Registry 7.5.3 stack above.
 
 ```text
-Tests run: 65, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 67, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
 ```
 
-This is the actual output of the full-suite command above; no test is mocked or skipped in that run.
+The 2026-12-11 broker-only run against `localhost:29092` passed all 65 selected tests.
 
 ## Known limitations observed by this suite
 

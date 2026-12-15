@@ -508,7 +508,11 @@ public class MongodbUtil {
 	}
 
 	public static MongoClientSettings.Builder getMongoClientSettingsBuilder(String mongodbUri, MongodbConfig mongodbConfig,Boolean isStreamRead) {
-		mongodbUri = appendDefaultHaTimeoutOptions(mongodbUri,isStreamRead);
+		return clientSettings(new ConnectionString(appendDefaultHaTimeoutOptions(mongodbUri, isStreamRead)), mongodbConfig);
+	}
+
+	static MongoClientSettings.Builder clientSettings(ConnectionString connection, MongodbConfig mongodbConfig) {
+		String mongodbUri = connection.getConnectionString();
 		CodecRegistry defaultCodecRegistry = MongoClientSettings.getDefaultCodecRegistry();
 		CodecRegistry codecRegistry = CodecRegistries.fromRegistries(CodecRegistries.fromCodecs(
 				new TapdataBigDecimalCodec(),
@@ -523,7 +527,7 @@ public class MongodbUtil {
 			settingBuilder.applySettings(connectionPoolSettings);
 		});
 
-		builder.applyConnectionString(new ConnectionString(mongodbUri));
+		builder.applyConnectionString(connection);
         if (java.util.regex.Pattern.compile(
                 "[?&](?:tlsAllowInvalidCertificates|sslAllowInvalidCertificates|tlsInsecure)=true(?:&|$)",
                 java.util.regex.Pattern.CASE_INSENSITIVE).matcher(mongodbUri).find()) {

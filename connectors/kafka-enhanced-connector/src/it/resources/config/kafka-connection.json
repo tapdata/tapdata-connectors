@@ -1,3 +1,4 @@
 {
-  "clusterURI": "localhost:19092"
+  "clusterURI": "localhost:19092",
+  "schemaRegisterUrl": "http://127.0.0.1:19081"
 }

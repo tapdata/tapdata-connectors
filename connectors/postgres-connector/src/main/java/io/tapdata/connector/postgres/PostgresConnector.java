@@ -225,6 +225,9 @@ public class PostgresConnector extends CommonDbConnector {
         connectorFunctions.supportBatchCount(this::batchCount);
         connectorFunctions.supportBatchRead(this::batchReadWithoutOffset);
         connectorFunctions.supportStreamRead(this::streamRead);
+        if (getClass() == PostgresConnector.class) {
+            connectorFunctions.supportCdcEventCapabilities(PostgresCdcCapabilityProbe::probe);
+        }
         connectorFunctions.supportTimestampToStreamOffset(this::timestampToStreamOffset);
         // query
         connectorFunctions.supportQueryByFilter(this::queryByFilter);

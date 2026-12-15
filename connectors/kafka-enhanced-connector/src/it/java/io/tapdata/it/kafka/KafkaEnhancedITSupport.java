@@ -37,8 +37,10 @@ import io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions;
 import io.tapdata.pdk.apis.spec.TapNodeSpecification;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.ConfigEntry;
+import org.apache.kafka.clients.admin.ListTopicsOptions;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.TopicDescription;
+import org.apache.kafka.clients.admin.TopicListing;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
@@ -628,6 +630,14 @@ public final class KafkaEnhancedITSupport implements AutoCloseable {
 
     public Set<String> listTopics() throws Exception {
         return admin.listTopics().names().get(30, TimeUnit.SECONDS);
+    }
+
+    Set<String> internalTopicNames() throws Exception {
+        return admin.listTopics(new ListTopicsOptions().listInternal(true)).listings()
+                .get(30, TimeUnit.SECONDS).stream()
+                .filter(TopicListing::isInternal)
+                .map(TopicListing::name)
+                .collect(Collectors.toSet());
     }
 
     public boolean topicExists(String topic) throws Exception {

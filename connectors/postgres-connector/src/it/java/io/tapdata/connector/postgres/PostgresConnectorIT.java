@@ -41,6 +41,26 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import org.junit.jupiter.api.DisplayName;
 import java.util.UUID;
+import io.tapdata.it.UnderTest;
+import io.tapdata.it.support.TestTableMap;
+import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
+import io.tapdata.entity.event.dml.TapRecordEvent;
+import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
+import io.tapdata.pdk.apis.entity.cdc.CdcBeforeImage;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesRequest;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesResult;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapability;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventEmission;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPosition;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPositionKind;
+
+import java.util.Set;
+import java.util.HashSet;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class PostgresConnectorIT extends TpccConnectorIT {
@@ -722,6 +742,224 @@ public class PostgresConnectorIT extends TpccConnectorIT {
         PostgresConnector connector = new PostgresConnector();
         connector.init(nodeContext());
         return connector;
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    @UnderTest(value = "cdcEventCapabilities", requiresVerifier = true)
+    void should_probe_before_start_and_compare_with_real_changes() throws Throwable {
+        String prefix = "probe_" + randomSuffix();
+        String a = prefix + "_a";
+        String b = prefix + "_b";
+        String slot = prefix + "_slot";
+        String publication = prefix + "_pub";
+        DataMap config = DataMap.create();
+        config.putAll(context.getConfig());
+        boolean physical = "physical".equals(config.getString("logPluginName"));
+        config.put("customSlotName", slot);
+        config.put("ddlTriggerEnable", false);
+        config.put("globalPublicationName", publication);
+        config.put("customPublicationName", publication);
+        try (Connection db = openJdbc(); Statement sql = db.createStatement()) {
+            config.put("partPublication", db.getMetaData().getDatabaseMajorVersion() >= 13);
+            for (String table : List.of(a, b)) {
+                sql.execute("CREATE TABLE " + qualified(table) + " (id int PRIMARY KEY, score int, label text, payload text)");
+                sql.execute("ALTER TABLE " + qualified(table) + " REPLICA IDENTITY FULL");
+                sql.execute("INSERT INTO " + qualified(table) + " VALUES (101,10,'u-old',NULL),(102,20,'d-old',NULL)");
+            }
+            if (physical) {
+                sql.execute("SELECT pg_create_physical_replication_slot('" + slot + "',true)");
+            } else {
+                sql.execute("CREATE PUBLICATION " + publication + " FOR TABLE " + qualified(a) + "," + qualified(b));
+                sql.execute("SELECT pg_create_logical_replication_slot('" + slot + "','pgoutput')");
+            }
+            TapConnectorContext cold = probeContext(config);
+            ConnectorFunctions registry = new ConnectorFunctions();
+            new PostgresConnector().registerCapabilities(registry, TapCodecsRegistry.create());
+            Assertions.assertNotNull(registry.getCdcEventCapabilitiesFunction());
+            CdcStartPosition latest = new CdcStartPosition(CdcStartPositionKind.LATEST, null, null);
+            CdcEventCapabilitiesRequest request = new CdcEventCapabilitiesRequest(List.of(a, b),
+                    CdcEventCapabilitiesRequest.STREAM_READ, latest, Map.of());
+            String initial = slotState(sql, slot);
+            CdcEventCapabilitiesResult result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
+            Assertions.assertEquals(1, result.getSchemaVersion());
+            Assertions.assertTrue(result.getTableOverrides().isEmpty());
+            assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+            if (!physical) {
+                sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY DEFAULT");
+                result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
+                Assertions.assertEquals(Set.of(b), result.getTableOverrides().keySet());
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+                assertEvidence(result.getTableOverrides().get(b), CdcEventEmission.SUPPORTED, CdcBeforeImage.PARTIAL);
+                sql.execute("ALTER PUBLICATION " + publication + " SET (publish='update')");
+                CdcEventCapability delete = registry.getCdcEventCapabilitiesFunction().probe(cold, request)
+                        .getTableOverrides().get(b).get("DELETE");
+                Assertions.assertEquals(CdcEventEmission.UNSUPPORTED, delete.getEmission());
+                cold.getNodeConfig().put("splitUpdatePk", true);
+                delete = registry.getCdcEventCapabilitiesFunction().probe(cold, request).getTableOverrides().get(b).get("DELETE");
+                Assertions.assertEquals(CdcEventEmission.UNKNOWN, delete.getEmission());
+                Assertions.assertEquals(CdcBeforeImage.PARTIAL, delete.getBefore());
+                cold.getNodeConfig().put("splitUpdatePk", false);
+                sql.execute("ALTER PUBLICATION " + publication + " SET (publish='insert,update,delete')");
+                cold.getStateMap().put("tapdata_pg_slot", prefix + "_missing");
+                assertEvidence(registry.getCdcEventCapabilitiesFunction().probe(cold, request).getDefaultCapabilities(),
+                        CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
+                Assertions.assertEquals(prefix + "_missing", cold.getStateMap().remove("tapdata_pg_slot"));
+            }
+            Assertions.assertEquals(initial, slotState(sql, slot));
+            Assertions.assertFalse(cold.getStateMap().iterator().hasNext());
+            Object saved = verifyProbeStream(sql, config, a, b, physical, null);
+            if (!physical) {
+                // A saved slot still contains the old DEFAULT changes after switching to NOTHING.
+                sql.execute("INSERT INTO " + qualified(b) + " VALUES (201,10,'offline',NULL),(202,20,'offline',NULL)");
+                sql.execute("UPDATE " + qualified(b) + " SET score=11 WHERE id=201");
+                sql.execute("DELETE FROM " + qualified(b) + " WHERE id=202");
+                sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY NOTHING");
+                assertEvidence(registry.getCdcEventCapabilitiesFunction().probe(cold, request).getTableOverrides().get(b),
+                        CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
+                verifyProbeStream(sql, config, a, b, false, saved);
+            }
+        } finally {
+            try (Connection db = openJdbc(); Statement sql = db.createStatement()) {
+                sql.execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name='" + slot + "'");
+                if (!physical) {
+                    sql.execute("DROP PUBLICATION IF EXISTS " + publication);
+                }
+                sql.execute("DROP TABLE IF EXISTS " + qualified(a) + "," + qualified(b));
+            }
+        }
+    }
+
+    private TapConnectorContext probeContext(DataMap config) throws Exception {
+        TapConnectorContext input = new TapConnectorContext(loadSpecification("spec_postgres.json"),
+                config, DataMap.create().kv("splitUpdatePk", false), new TapLog());
+        input.setStateMap(new TestStateMap());
+        return input;
+    }
+
+    private static String slotState(Statement sql, String slot) throws SQLException {
+        try (ResultSet rs = sql.executeQuery("SELECT active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots "
+                + "WHERE slot_name='" + slot + "'")) {
+            Assertions.assertTrue(rs.next());
+            Assertions.assertFalse(rs.getBoolean(1));
+            return rs.getString(2) + "/" + rs.getString(3);
+        }
+    }
+
+    private static void assertEvidence(Map<String, CdcEventCapability> events, CdcEventEmission emission, CdcBeforeImage before) {
+        Assertions.assertEquals(Set.of("UPDATE", "DELETE"), events.keySet());
+        for (CdcEventCapability event : events.values()) {
+            Assertions.assertEquals(emission, event.getEmission());
+            Assertions.assertEquals(before, event.getBefore());
+        }
+    }
+
+    private static void assertProbeOldRow(Map<String, Object> before, boolean update, boolean full) {
+        Assertions.assertEquals(update ? 101 : 102, before.get("id"));
+        if (full) {
+            Assertions.assertEquals(update ? 10 : 20, before.get("score"));
+            Assertions.assertEquals(update ? "u-old" : "d-old", before.get("label"));
+            Assertions.assertTrue(before.containsKey("payload"));
+            Assertions.assertNull(before.get("payload"));
+        } else {
+            Assertions.assertEquals(Set.of("id"), before.keySet());
+        }
+    }
+
+    private Object verifyProbeStream(Statement sql, DataMap config, String a, String b, boolean physical, Object resumeFrom) throws Throwable {
+        TapConnectorContext reader = probeContext(config);
+        TestTableMap models = new TestTableMap();
+        reader.setTableMap(models);
+        PostgresConnector connector = new PostgresConnector();
+        ConnectorFunctions functions = new ConnectorFunctions();
+        connector.registerCapabilities(functions, TapCodecsRegistry.create());
+        connector.init(reader);
+        List<String> names = List.of(a, b);
+        BlockingQueue<TapEvent> events = new LinkedBlockingQueue<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicReference<Object> saved = new AtomicReference<>();
+        StreamReadConsumer consumer = StreamReadConsumer.create((batch, position) -> {
+            saved.set(position);
+            events.addAll(batch);
+        });
+        Thread thread = null;
+        try {
+            connector.discoverSchema(reader, names, 10, tables -> tables.forEach(t -> models.put(t.getId(), t)));
+            Object offset = resumeFrom == null ? functions.getTimestampToStreamOffsetFunction().timestampToStreamOffset(reader, null) : resumeFrom;
+            thread = new Thread(() -> {
+                try {
+                    functions.getStreamReadFunction().streamRead(reader, new ArrayList<>(names), offset, 100, consumer);
+                } catch (Throwable error) {
+                    failure.set(error);
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+            boolean replicaWal;
+            try (ResultSet level = sql.executeQuery("SHOW wal_level")) {
+                Assertions.assertTrue(level.next());
+                replicaWal = physical && "replica".equals(level.getString(1));
+            }
+            verifyEvents(sql, events, failure, a, b, physical, replicaWal, resumeFrom != null);
+            Assertions.assertNotNull(saved.get());
+            for (Map<String, Object> options : List.of(Map.<String, Object>of(), Map.<String, Object>of("cutoffEpochMillis", 0L))) {
+                CdcStartPosition resume = new CdcStartPosition(CdcStartPositionKind.RESUME, null, saved.get());
+                CdcEventCapabilitiesRequest request = new CdcEventCapabilitiesRequest(names,
+                        CdcEventCapabilitiesRequest.STREAM_READ, resume, options);
+                assertEvidence(functions.getCdcEventCapabilitiesFunction().probe(probeContext(config), request)
+                        .getDefaultCapabilities(), CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            }
+            return saved.get();
+        } finally {
+            consumer.streamReadEnded();
+            if (thread != null) {
+                thread.interrupt();
+            }
+            connector.stop(reader);
+            if (thread != null) {
+                thread.join(5000);
+                Assertions.assertFalse(thread.isAlive());
+            }
+        }
+    }
+
+    private void verifyEvents(Statement sql, BlockingQueue<TapEvent> events, AtomicReference<Throwable> failure,
+                              String a, String b, boolean physical, boolean replicaWal, boolean replay) throws Throwable {
+        if (!replay) {
+            for (String table : List.of(a, b)) {
+                sql.execute("UPDATE " + qualified(table) + " SET score=11 WHERE id=101");
+                sql.execute("DELETE FROM " + qualified(table) + " WHERE id=102");
+            }
+        }
+        int marker = replay ? 778 : 777;
+        sql.execute("INSERT INTO " + qualified(a) + " VALUES (" + marker + ",0,'marker',NULL)");
+        Set<String> seen = new HashSet<>();
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(40);
+        while (System.nanoTime() < end && failure.get() == null) {
+            TapEvent event = events.poll(200, TimeUnit.MILLISECONDS);
+            if (event instanceof TapInsertRecordEvent && ((TapInsertRecordEvent) event).getAfter().get("id").equals(marker)) {
+                seen.add("marker");
+                break;
+            }
+            if (event instanceof TapUpdateRecordEvent || event instanceof TapDeleteRecordEvent) {
+                boolean update = event instanceof TapUpdateRecordEvent;
+                String table = ((TapRecordEvent) event).getTableId();
+                Map<String, Object> before = update ? ((TapUpdateRecordEvent) event).getBefore()
+                        : ((TapDeleteRecordEvent) event).getBefore();
+                // A cold physical page cache may lack the previous tuple at replica WAL level.
+                if (replay) {
+                    Assertions.assertEquals(update ? 201 : 202, before.get("id"));
+                } else if (!replicaWal || before != null) {
+                    assertProbeOldRow(before, update, physical || table.equals(a));
+                }
+                seen.add(table + (update ? "U" : "D"));
+            }
+        }
+        if (failure.get() != null) {
+            throw failure.get();
+        }
+        Assertions.assertEquals(replay ? Set.of(b + "U", b + "D", "marker")
+                : Set.of(a + "U", a + "D", b + "U", b + "D", "marker"), seen);
     }
 
     private Connection openJdbc() throws SQLException {
