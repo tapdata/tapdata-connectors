@@ -28,6 +28,7 @@ import io.tapdata.kafka.constants.KafkaSchemaMode;
 import io.tapdata.kafka.constants.ProducerRecordWrapper;
 import io.tapdata.kafka.data.KafkaOffset;
 import io.tapdata.kafka.data.KafkaTopicOffset;
+import io.tapdata.kafka.schema_mode.numberrule.NumberRuleViolationException;
 import io.tapdata.kafka.utils.KafkaBatchReadOffsetUtils;
 import io.tapdata.kafka.utils.KafkaOffsetUtils;
 import io.tapdata.kafka.utils.KafkaUtils;
@@ -507,7 +508,12 @@ public class KafkaService implements IKafkaService {
         Collection<String> primaryKey = table.primaryKeys(true);
         List<ProducerRecordWrapper> producerRecords = new ArrayList<>();
         for (TapRecordEvent recordEvent : recordEvents) {
-            producerRecords.addAll(wrapProduceRecord(table, recordEvent, primaryKey));
+            try {
+                producerRecords.addAll(wrapProduceRecord(table, recordEvent, primaryKey));
+            } catch (NumberRuleViolationException e) {
+                // 数值输出规则无法安全转换：拒绝写出该条消息，其余记录继续处理
+                listResult.addError(recordEvent, e);
+            }
         }
         CountDownLatch latch = new CountDownLatch(producerRecords.size());
         AtomicReference<RuntimeException> sendEx = new AtomicReference<>();
