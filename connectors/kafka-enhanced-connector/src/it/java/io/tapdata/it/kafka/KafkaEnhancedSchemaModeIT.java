@@ -11,12 +11,18 @@ import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.it.numberrule.KafkaItSupport;
+import io.tapdata.kafka.AbsSchemaMode;
+import io.tapdata.kafka.KafkaEnhancedConnector;
+import io.tapdata.kafka.constants.KafkaSchemaMode;
+import io.tapdata.kafka.schema_mode.CustomSchemaMode;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +68,70 @@ class KafkaEnhancedSchemaModeIT {
 
     private static Map<String, Object> row(long id, String name, Object amount) {
         return KafkaEnhancedITSupport.row("id", id, "name", name, "amount", amount);
+    }
+
+    private static KafkaEnhancedITSupport startCustom(TapTable table) throws Throwable {
+        String script;
+        try (InputStream spec = KafkaEnhancedSchemaModeIT.class.getResourceAsStream("/spec_kafka_enhanced.json")) {
+            assertNotNull(spec);
+            script = JSON.parseObject(new String(spec.readAllBytes(), StandardCharsets.UTF_8))
+                    .getJSONObject("configOptions").getJSONObject("node").getJSONObject("properties")
+                    .getJSONObject("processScript").getString("default");
+        }
+        KafkaEnhancedConnector connector = new KafkaEnhancedConnector() {
+            @Override
+            protected Map<KafkaSchemaMode, AbsSchemaMode.Factory> schemaModeOverrides() {
+                return Map.of(KafkaSchemaMode.CUSTOM, service -> new CustomSchemaMode(service) {
+                    @Override
+                    protected String initBuildInMethod() {
+                        // The template uses no iengine-common helpers in the standalone connector IT.
+                        return "";
+                    }
+                });
+            }
+        };
+        return KafkaEnhancedITSupport.start(KafkaEnhancedITSupport.newOptions()
+                .table(table).schemaMode("CUSTOM").nodeConfig("processScript", script), connector);
+    }
+
+    @Test
+    @DisplayName("CUSTOM default script writes keyed DML images and operation headers")
+    void should_write_custom_default_dml() throws Throwable {
+        try (KafkaEnhancedITSupport it = startCustom(table(KafkaEnhancedITSupport.newTopicName()))) {
+            Map<String, Object> before = row(1L, "before", 1);
+            Map<String, Object> after = row(1L, "after", 2);
+            assertNoError(it.write(List.of(it.insert(before),
+                    TapUpdateRecordEvent.create().table(it.topic()).before(before).after(after),
+                    TapDeleteRecordEvent.create().table(it.topic()).before(after))));
+            List<ConsumerRecord<byte[], byte[]>> records = it.readRaw(3);
+            assertEquals(3, records.size());
+            for (ConsumerRecord<byte[], byte[]> record : records) {
+                assertEquals(Map.of("id", 1), JSON.parseObject(KafkaEnhancedITSupport.keyText(record)));
+            }
+            Map<String, JSONObject> byOp = records.stream().collect(Collectors.toMap(
+                    record -> KafkaEnhancedITSupport.header(record, "op"),
+                    record -> JSON.parseObject(KafkaEnhancedITSupport.text(record))));
+            JSONObject first = JSON.parseObject(JSON.toJSONString(before));
+            JSONObject second = JSON.parseObject(JSON.toJSONString(after));
+            assertEquals(Map.of("after", first), byOp.get("INSERT"));
+            assertEquals(Map.of("before", first, "after", second), byOp.get("UPDATE"));
+            assertEquals(Map.of("before", second), byOp.get("DELETE"));
+        }
+    }
+
+    @Test
+    @DisplayName("CUSTOM default script leaves the key absent for a table without a primary key")
+    void should_write_custom_default_without_key() throws Throwable {
+        TapTable table = new TapTable(KafkaEnhancedITSupport.newTopicName())
+                .add(new TapField("name", "VARCHAR(64)").pureDataType("varchar"));
+        try (KafkaEnhancedITSupport it = startCustom(table)) {
+            assertNoError(it.write(List.of(it.insert(KafkaEnhancedITSupport.row("name", "unkeyed")))));
+            ConsumerRecord<byte[], byte[]> record = it.readRaw(1).get(0);
+            assertNull(record.key());
+            assertEquals("INSERT", KafkaEnhancedITSupport.header(record, "op"));
+            assertEquals(Map.of("after", Map.of("name", "unkeyed")),
+                    JSON.parseObject(KafkaEnhancedITSupport.text(record)));
+        }
     }
 
     @Test

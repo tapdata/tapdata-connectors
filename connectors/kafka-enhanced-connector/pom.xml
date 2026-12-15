@@ -24,6 +24,12 @@
     <dependencies>
         <dependency>
             <groupId>io.tapdata</groupId>
+            <artifactId>script-engine-module</artifactId>
+            <version>${tapdata.pdk.runner.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.tapdata</groupId>
             <artifactId>source-ddl-it-support</artifactId>
             <version>1.0-SNAPSHOT</version>
             <scope>test</scope>
