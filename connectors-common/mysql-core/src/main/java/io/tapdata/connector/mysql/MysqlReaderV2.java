@@ -1,6 +1,7 @@
 package io.tapdata.connector.mysql;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import io.tapdata.connector.mysql.util.MysqlBinlogPositionUtil;
 import com.github.shyiko.mysql.binlog.event.*;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
 import com.google.common.collect.Lists;
@@ -121,6 +122,7 @@ public class MysqlReaderV2 {
 
     public void startMiner(Supplier<Boolean> isAlive) throws Throwable {
         BinaryLogClient client = new BinaryLogClient(mysqlConfig.getHost(), mysqlConfig.getPort(), mysqlConfig.getUser(), mysqlConfig.getPassword());
+        MysqlBinlogPositionUtil.configureClient(client, MysqlBinlogPositionUtil.connectionProperties(mysqlConfig));
         AtomicReference<List<TapEvent>> events = new AtomicReference<>(list());
         AtomicReference<String> currentBinlogFile = new AtomicReference<>();
 

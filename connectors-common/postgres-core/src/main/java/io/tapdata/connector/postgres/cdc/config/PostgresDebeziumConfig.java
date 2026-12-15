@@ -84,6 +84,7 @@ public class PostgresDebeziumConfig {
                 .with("offset.storage", "io.tapdata.connector.postgres.cdc.offset.PostgresOffsetBackingStore") //customize offset store, store in engine
                 .with("snapshot.mode", "never")
                 .with("slot.name", slotName)
+                .with("database.tapdata.require.existing.slot", true)
 //                .with("offset.storage.file.filename", "d:/cdc/offset/" + slotName + ".dat") //path must be changed with requirement
                 .with("offset.flush.interval.ms", 60000)
                 .with("name", slotName + "-postgres-connector")

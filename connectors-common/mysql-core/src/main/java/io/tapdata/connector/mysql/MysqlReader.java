@@ -236,12 +236,7 @@ public class MysqlReader implements Closeable {
             } else if (offset instanceof MysqlBinlogPosition) {
                 mysqlStreamOffset = binlogPosition2MysqlStreamOffset((MysqlBinlogPosition) offset, jsonParser);
             } else if (offset instanceof Long) {
-                MysqlConfig jdbcConfig = new MysqlConfig().load(tapConnectorContext.getConnectionConfig());
-                try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(
-                        jdbcConfig.getHost(),
-                        jdbcConfig.getPort(),
-                        jdbcConfig.getUser(),
-                        jdbcConfig.getPassword())) {
+                try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(mysqlConfig)) {
                     MysqlBinlogPosition mysqlBinlogPosition = ins.findByLessTimestamp((Long) offset, true);
                     if (null == mysqlBinlogPosition) {
                         throw new RuntimeException("Not found binlog of sync time: " + offset);
@@ -323,6 +318,7 @@ public class MysqlReader implements Closeable {
 //			builder.with("database.history", "io.debezium.relational.history.MemoryDatabaseHistory");
             builder.with("database.history", "io.tapdata.connector.mysql.StateMapHistoryBackingStore");
 
+            configureTls(builder, mysqlConfig);
             Configuration configuration = builder.build();
             StringBuilder configStr = new StringBuilder("Starting binlog reader with config {\n");
             configuration.withMaskedPasswords().asMap().forEach((k, v) -> configStr.append("  ")
@@ -402,11 +398,7 @@ public class MysqlReader implements Closeable {
             } else if (offset instanceof MysqlBinlogPosition) {
                 mysqlStreamOffset = binlogPosition2MysqlStreamOffset((MysqlBinlogPosition) offset, jsonParser);
             } else if (offset instanceof Long) {
-                try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(
-                        mysqlConfig.getHost(),
-                        mysqlConfig.getPort(),
-                        mysqlConfig.getUser(),
-                        mysqlConfig.getPassword())) {
+                try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(mysqlConfig)) {
                     MysqlBinlogPosition mysqlBinlogPosition = ins.findByLessTimestamp((Long) offset, true);
                     if (null == mysqlBinlogPosition) {
                         throw new RuntimeException("Not found binlog of sync time: " + offset);
@@ -480,22 +472,7 @@ public class MysqlReader implements Closeable {
             }
 //			builder.with("database.history", "io.debezium.relational.history.MemoryDatabaseHistory");
             builder.with("database.history", "io.tapdata.connector.mysql.StateMapHistoryBackingStore");
-            //开启ssl
-            if (mysqlConfig.getUseSSL()) {
-                builder.with("database.useSSL", "true");
-                builder.with("database.requireSSL", "true");
-                if ("true".equals(mysqlConfig.getProperties().getProperty("verifyServerCertificate"))) {
-                    builder.with("database.ssl.mode", "required");
-                    if(StringUtils.isNotBlank(mysqlConfig.getProperties().getProperty("clientCertificateKeyStoreUrl"))) {
-                        builder.with("database.ssl.keystore", mysqlConfig.getProperties().getProperty("clientCertificateKeyStoreUrl").replace("file:", ""));
-                    }
-                    if(StringUtils.isNotBlank(mysqlConfig.getProperties().getProperty("clientCertificateKeyStorePassword"))) {
-                        builder.with("database.ssl.keystore.password", mysqlConfig.getProperties().getProperty("clientCertificateKeyStorePassword"));
-                    }
-                    builder.with("database.database.ssl.truststore", mysqlConfig.getProperties().getProperty("trustCertificateKeyStoreUrl").replace("file:", ""));
-                    builder.with("database.database.ssl.truststore.password", mysqlConfig.getProperties().getProperty("trustCertificateKeyStorePassword"));
-                }
-            }
+            configureTls(builder, mysqlConfig);
             Configuration configuration = builder.build();
             StringBuilder configStr = new StringBuilder("Starting binlog reader with config {\n");
             configuration.withMaskedPasswords().asMap().forEach((k, v) -> configStr.append("  ")
@@ -1109,4 +1086,27 @@ public class MysqlReader implements Closeable {
         return mysqlJdbcContext;
     }
 
+
+    static void configureTls(Configuration.Builder builder, MysqlConfig mysqlConfig) {
+        if (!Boolean.TRUE.equals(mysqlConfig.getUseSSL())) {
+            return;
+        }
+        Properties properties = mysqlConfig.getProperties();
+        boolean verify = Boolean.parseBoolean(properties.getProperty("verifyServerCertificate"));
+        builder.with("database.useSSL", true)
+                .with("database.requireSSL", true)
+                .with("database.verifyServerCertificate", verify)
+                .with("database.sslMode", verify ? "VERIFY_CA" : "REQUIRED")
+                .with("database.ssl.mode", verify ? "verify_ca" : "required");
+        configureStore(builder, properties, "trustCertificateKeyStore", "truststore");
+        configureStore(builder, properties, "clientCertificateKeyStore", "keystore");
+    }
+
+    private static void configureStore(Configuration.Builder builder, Properties properties, String jdbcKey, String store) {
+        String url = properties.getProperty(jdbcKey + "Url");
+        if (StringUtils.isNotBlank(url)) {
+            builder.with("database.ssl." + store, StringUtils.removeStart(url, "file:"));
+            builder.with("database.ssl." + store + ".password", properties.getProperty(jdbcKey + "Password"));
+        }
+    }
 }

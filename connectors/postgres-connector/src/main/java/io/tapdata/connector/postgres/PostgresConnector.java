@@ -377,6 +377,18 @@ public class PostgresConnector extends CommonDbConnector {
     }
 
     private void buildSlot(TapConnectorContext connectorContext, Boolean needCheck) throws Throwable {
+        buildSlot(connectorContext, needCheck, null);
+    }
+
+    private void buildSlot(TapConnectorContext connectorContext, boolean needCheck, Object offset) throws Throwable {
+        boolean logical = !"physical".equals(postgresConfig.getLogPluginName());
+        boolean resume = offset instanceof PostgresOffset
+                ? StringUtils.isNotBlank(((PostgresOffset) offset).getSourceOffset())
+                : offset != null && !(offset instanceof Long);
+        if (logical && resume && slotName == null) {
+            throw new TapCodeException(PostgresErrorCode.MISSING_REPLICATION_SLOT,
+                    "No slot name for saved PostgreSQL offset. Re-snapshot before resuming.");
+        }
         if (EmptyKit.isNull(slotName)) {
             slotName = "tapdata_cdc_" + UUID.randomUUID().toString().replaceAll("-", "_");
             String sql = buildCreateSlotSql(slotName.toString());
@@ -405,6 +417,9 @@ public class PostgresConnector extends CommonDbConnector {
             });
             if (existSlot.get()) {
                 tapLogger.info("Using an existing logical replication slot, slotName:{}", slotName);
+            } else if (logical && (resume || !slotName.equals(postgresConfig.getCustomSlotName()))) {
+                throw new TapCodeException(PostgresErrorCode.MISSING_REPLICATION_SLOT,
+                        "Missing PostgreSQL replication slot " + slotName + ". Re-snapshot before resuming.");
             } else {
                 long begin = System.currentTimeMillis();
                 String sql = buildCreateSlotSql(slotName.toString());
@@ -849,7 +864,7 @@ public class PostgresConnector extends CommonDbConnector {
             }
         } else if ("physical".equals(postgresConfig.getLogPluginName())) {
             testReplicateIdentity(nodeContext.getTableMap());
-            buildSlot(nodeContext, true);
+            buildSlot(nodeContext, true, offsetState);
             try {
                 PhysicalWalLogMiner miner = new PhysicalWalLogMiner(postgresJdbcContext, tapLogger);
                 miner.useRecoveryState(physicalRecoveryState);
@@ -905,7 +920,7 @@ public class PostgresConnector extends CommonDbConnector {
         } else {
             cdcRunner = new PostgresCdcRunner(postgresJdbcContext, nodeContext);
             testReplicateIdentity(nodeContext.getTableMap());
-            buildSlot(nodeContext, true);
+            buildSlot(nodeContext, true, offsetState);
             List<String> watchTables = new ArrayList<>(tableList);
             // If DDL trigger is enabled, add the audit table to Debezium's watch list
             // The audit table name is schema-qualified so PostgresDebeziumConfig handles it correctly
@@ -998,7 +1013,7 @@ public class PostgresConnector extends CommonDbConnector {
             }
         } else if ("physical".equals(postgresConfig.getLogPluginName())) {
             testReplicateIdentity(nodeContext.getTableMap());
-            buildSlot(nodeContext, true);
+            buildSlot(nodeContext, true, offsetState);
             PhysicalWalLogMiner miner = new PhysicalWalLogMiner(postgresJdbcContext, tapLogger);
             miner.useRecoveryState(physicalRecoveryState);
             miner.useSlot(slotName.toString());
@@ -1041,7 +1056,7 @@ public class PostgresConnector extends CommonDbConnector {
         } else {
             cdcRunner = new PostgresCdcRunner(postgresJdbcContext, nodeContext);
             testReplicateIdentity(nodeContext.getTableMap());
-            buildSlot(nodeContext, true);
+            buildSlot(nodeContext, true, offsetState);
             Map<String, List<String>> watchMap = new HashMap<>(schemaTableMap);
             List<String> watchedTables = watchMap.values().stream()
                     .flatMap(List::stream)

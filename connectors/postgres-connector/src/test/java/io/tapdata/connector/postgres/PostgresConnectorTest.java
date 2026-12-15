@@ -52,6 +52,27 @@ import static org.mockito.Mockito.*;
 public class PostgresConnectorTest {
 
     @Test
+    void missingSavedSlotStopsResume() throws Exception {
+        PostgresConnector connector = new PostgresConnector();
+        PostgresJdbcContext jdbc = mock(PostgresJdbcContext.class);
+        PostgresConfig config = new PostgresConfig();
+        config.setLogPluginName("pgoutput");
+        ReflectionTestUtils.setField(connector, "postgresConfig", config);
+        ReflectionTestUtils.setField(connector, "postgresJdbcContext", jdbc);
+        ReflectionTestUtils.setField(connector, "slotName", "saved_slot");
+        ReflectionTestUtils.setField(connector, "tapLogger", mock(Log.class));
+        doAnswer(call -> {
+            ResultSetConsumer callback = call.getArgument(1);
+            callback.accept(mock(java.sql.ResultSet.class));
+            return null;
+        }).when(jdbc).queryWithNext(anyString(), any());
+        Assertions.assertThrows(io.tapdata.exception.TapCodeException.class, () ->
+                ReflectionTestUtils.invokeMethod(connector, "buildSlot", mock(TapConnectorContext.class), true));
+        verify(jdbc, never()).execute(anyString(), anyInt());
+    }
+
+
+    @Test
     void testRegisterCapabilitiesQueryTableHash(){
         PostgresConnector postgresConnector = new PostgresConnector();
         ConnectorFunctions connectorFunctions = new ConnectorFunctions();

@@ -93,6 +93,15 @@ public class MysqlConfig extends CommonDbConfig {
             properties.put(defaultKey, DEFAULT_PROPERTIES.get(defaultKey));
         }
 
+        if (Boolean.TRUE.equals(getUseSSL())) {
+            properties.put("useSSL", "true");
+            properties.put("requireSSL", "true");
+            String mode = String.valueOf(properties.get("sslMode"));
+            if (!"VERIFY_IDENTITY".equalsIgnoreCase(mode) && !"VERIFY_CA".equalsIgnoreCase(mode)) {
+                properties.put("sslMode", StringUtils.isNotBlank(getSslCa()) ? "VERIFY_CA" : "REQUIRED");
+            }
+        }
+
         if (getOldVersionTimezone()) {
             if (StringUtils.isNotBlank(timezone) && !timezone.startsWith("GMT")) {
                 timezone = "GMT" + timezone;

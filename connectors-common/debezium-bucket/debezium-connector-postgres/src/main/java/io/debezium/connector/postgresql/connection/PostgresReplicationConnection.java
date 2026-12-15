@@ -243,6 +243,10 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         try {
             // there's no info for this plugin and slot so create a new slot
             if (shouldCreateSlot) {
+                if (originalConfig.getBoolean("tapdata.require.existing.slot", false)) {
+                    throw new SQLException("PG410008: Missing replication slot " + slotName
+                            + ". Re-snapshot before resuming CDC.");
+                }
                 this.createReplicationSlot();
             }
 
