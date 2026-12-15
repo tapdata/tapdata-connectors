@@ -62,6 +62,13 @@ JAVA_HOME=/path/to/jdk-17 mvn -B -pl connectors/iceberg-connector \
   clean test failsafe:integration-test failsafe:verify package \
   -DskipITs=false -Dit.test=OffsetComparabilityIT,StateDurabilityIT
 
+# RustFS 对象存储冒烟测试（本机需有 Docker）
+JAVA_HOME=/path/to/jdk-17 mvn -B -pl connectors/iceberg-connector \
+  failsafe:integration-test failsafe:verify -DskipITs=false -Dit.test=RustfsSmokeIT
+```
+
+`RustfsSmokeIT` 用 Testcontainers 启动 RustFS，经 S3A 建表、写入 3 行并读回比对。没有 Docker、或配置的镜像仓库都拉不到镜像时，它按"跳过 1 个"上报而不是失败。镜像默认依次从 Docker Hub、`docker.m.daocloud.io`、`docker.1ms.run` 拉取（均按摘要固定）；要优先走公司内网仓库，设置环境变量 `ICEBERG_IT_DOCKER_REGISTRIES=nexus.example.com/docker-proxy,docker.io`。**跳过不等于验证通过**，以 CI 报告里该测试显示通过为准。
+
 # 连接外部 MinIO / Hive Metastore 执行全量集成测试（需按 IT 类配置环境变量）
 JAVA_HOME=/path/to/jdk-17 mvn -B -pl connectors/iceberg-connector \
   verify -DskipITs=false
