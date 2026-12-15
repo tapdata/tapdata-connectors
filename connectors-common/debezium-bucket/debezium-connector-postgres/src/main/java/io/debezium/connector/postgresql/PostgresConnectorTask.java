@@ -128,6 +128,10 @@ public class PostgresConnectorTask extends BaseSourceTask {
                 // we need to create the slot before we start streaming if it doesn't exist
                 // otherwise we can't stream back changes happening while the snapshot is taking place
                 if (slotInfo == null) {
+                    if (connectorConfig.getConfig().getBoolean("database.tapdata.require.existing.slot", false)) {
+                        throw new DebeziumException("PG410008: Cannot verify replication slot " + connectorConfig.slotName()
+                                + ". Check slot availability before resuming CDC.");
+                    }
                     try {
                         slotCreatedInfo = replicationConnection.createReplicationSlot().orElse(null);
                     }

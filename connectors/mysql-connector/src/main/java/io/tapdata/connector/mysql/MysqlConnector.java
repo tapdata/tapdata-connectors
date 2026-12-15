@@ -508,6 +508,19 @@ public class MysqlConnector extends CommonDbConnector {
     }
 
     @Override
+    protected TapField makeTapField(TapTable table, DataMap dataMap) {
+        TapField field = makeTapField(dataMap);
+        String collation = dataMap.getString("columnCollation");
+        if (collation != null) {
+            if (table.getTableAttr() == null) {
+                table.setTableAttr(new HashMap<>());
+            }
+            table.getTableAttr().put("mysql.collation." + field.getName(), collation);
+        }
+        return field;
+    }
+
+    @Override
     protected TapField makeTapField(DataMap dataMap) {
         return new MysqlColumn(dataMap).withVersion(version)
                 .withSeedValue(autoStartValue)
@@ -949,11 +962,7 @@ public class MysqlConnector extends CommonDbConnector {
             return this.mysqlJdbcContext.readBinlogPosition();
         }
         if (Boolean.TRUE.equals(mysqlConfig.getHighPerformance())) {
-            try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(
-                    mysqlConfig.getHost(),
-                    mysqlConfig.getPort(),
-                    mysqlConfig.getUser(),
-                    mysqlConfig.getPassword())) {
+            try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(mysqlConfig)) {
                 MysqlBinlogPosition mysqlBinlogPosition = ins.findByLessTimestamp(startTime, true);
                 if (null == mysqlBinlogPosition) {
                     throw new RuntimeException("Not found binlog of sync time: " + startTime);

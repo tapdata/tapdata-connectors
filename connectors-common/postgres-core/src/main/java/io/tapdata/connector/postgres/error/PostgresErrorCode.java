@@ -184,4 +184,11 @@ public interface PostgresErrorCode {
             type = TapExType.RUNTIME
     )
     String DDL_TRIGGER_UNSUPPORTED_PLUGIN = "410007";
+
+    @TapExCode(describe = "The saved PostgreSQL logical replication slot is missing.",
+            describeCN = "已保存的 PostgreSQL 逻辑复制槽不存在。",
+            solution = "Re-snapshot the captured tables before resuming CDC.",
+            solutionCN = "重新全量同步相关表后再恢复增量同步。",
+            level = TapExLevel.CRITICAL, type = TapExType.RUNTIME)
+    String MISSING_REPLICATION_SLOT = "410008";
 }

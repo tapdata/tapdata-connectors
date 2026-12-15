@@ -17,6 +17,7 @@ final class PostgresEfmReadOnlyCondition implements ExecutionCondition {
             "alterTableCharset", "alterTableTTL", "alterDatabaseTimeZone");
     private static final Set<String> STANDBY_WRITING_FIXTURES = Set.of(
             "should_probe_before_start_and_compare_with_real_changes",
+            "physicalReaderNeverPassesMissingRows",
             "should_discover_and_read_ordinary_view_with_projected_columns",
             "should_read_only_granted_view_and_isolate_schema_metadata",
             "should_discover_reference_key_when_referenced_table_not_granted",
