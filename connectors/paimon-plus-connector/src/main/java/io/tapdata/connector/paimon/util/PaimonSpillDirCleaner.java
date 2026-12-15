@@ -121,8 +121,16 @@ public final class PaimonSpillDirCleaner {
     public static IOManagerBuildResult resolveAndCreateIOManager(String configuredTmpDirs, String ownerLabel,
             PaimonStopResources.Scope scope) throws Exception {
         String[] roots = splitTmpDirRoots(resolveTmpDirs(configuredTmpDirs));
-        PaimonSpillLease lease = scope.create("provision spill lease",
-                () -> PaimonSpillLease.provision(Arrays.asList(roots), ownerLabel));
+        PaimonSpillLease lease;
+        try {
+            lease = scope.create("provision spill lease",
+                    () -> PaimonSpillLease.provision(Arrays.asList(roots), ownerLabel));
+        } catch (PaimonSpillLease.UnretiredRollbackException unretired) {
+            // F8 (INV-02): Pin unretired FileLocks in scope until JVM exit; never allow GC release.
+            scope.reserve("unretired spill lease").bind(unretired.retainedRoots());
+            scope.retain(unretired);
+            throw unretired;
+        }
         IOManager[] created = new IOManager[1];
         IOManager manager;
         try {
@@ -136,11 +144,17 @@ public final class PaimonSpillDirCleaner {
                                 Arrays.asList(lease.ioRoots()), "directoryState",
                                 PaimonLocalDirectories.describeRoots(Arrays.asList(lease.ioRoots()))), failure);
                 // 尚无 IOManager，也就没有任何使用者：立即退役全部根（Spec §4.4 第 4 步）。
+                boolean rollbackIncomplete = false;
                 for (PaimonSpillLease.Root root : lease.roots()) {
                     Throwable rollback = root.retire();
                     if (rollback != null) {
                         failure.addSuppressed(rollback);
+                        rollbackIncomplete = true;
                     }
+                }
+                if (rollbackIncomplete) {
+                    // F8 (INV-02): Unretired root must remain strongly reachable until JVM exit.
+                    scope.retain(failure);
                 }
             }
             throw failure;
@@ -157,7 +171,7 @@ public final class PaimonSpillDirCleaner {
             scope.run("register spill owners", () -> OWNERS.putAll(owned));
             PaimonSpillAudit.defaultAudit().record(PaimonSpillAudit.Event.IO_MANAGER_CREATED,
                     PaimonSpillAudit.details("owner", lease.ownerLabel(), "spillDirs", paths));
-            return new IOManagerBuildResult(ioManager, paths);
+            return new IOManagerBuildResult(new GuardedIOManager(ioManager), paths);
         } catch (Exception | Error failure) {
             // The caller never receives this manager on failure. Keep its cleanup as a
             // prerequisite of both preflight and writer rollback, before either can publish proof.
@@ -303,6 +317,113 @@ public final class PaimonSpillDirCleaner {
     }
 
     /**
+     * Fences Apache Paimon 1.3.2 {@link IOManagerImpl#close()} against post-close lazy directory
+     * resurrection (P132-IOMgr) while preserving full {@link IOManagerImpl} subtype compatibility.
+     * Upstream {@code IOManagerImpl} has no {@code closed} flag and performs unsynchronized close
+     * against {@code lazyChannelManager}, so a late thread invoking {@code createChannel()} after
+     * {@code close()} would lazily recreate an untracked {@code paimon-io-<uuid>} directory that
+     * is never deleted.
+     */
+    static final class GuardedIOManager extends IOManagerImpl {
+        private final IOManager delegate;
+        private boolean closed;
+        private boolean delegateClosed;
+        private File[] cachedSpillingDirs;
+        private String[] cachedSpillingDirPaths;
+
+        GuardedIOManager(IOManager delegate) {
+            super(Objects.requireNonNull(delegate, "delegate").tempDirs());
+            this.delegate = delegate;
+        }
+
+        private synchronized void ensureOpen() {
+            if (closed) {
+                throw new IllegalStateException("Paimon IOManager is already closed");
+            }
+        }
+
+        @Override
+        public String[] tempDirs() {
+            return delegate.tempDirs();
+        }
+
+        @Override
+        public synchronized FileIOChannel.ID createChannel() {
+            ensureOpen();
+            return delegate.createChannel();
+        }
+
+        @Override
+        public synchronized FileIOChannel.ID createChannel(String prefix) {
+            ensureOpen();
+            return delegate.createChannel(prefix);
+        }
+
+        @Override
+        public synchronized FileIOChannel.Enumerator createChannelEnumerator() {
+            ensureOpen();
+            return delegate.createChannelEnumerator();
+        }
+
+        @Override
+        public synchronized BufferFileWriter createBufferFileWriter(FileIOChannel.ID channelID)
+                throws IOException {
+            ensureOpen();
+            return delegate.createBufferFileWriter(channelID);
+        }
+
+        @Override
+        public synchronized BufferFileReader createBufferFileReader(FileIOChannel.ID channelID)
+                throws IOException {
+            ensureOpen();
+            return delegate.createBufferFileReader(channelID);
+        }
+
+        @Override
+        public synchronized File[] getSpillingDirectories() {
+            if (closed) {
+                return cachedSpillingDirs == null ? new File[0] : cachedSpillingDirs.clone();
+            }
+            if (delegate instanceof IOManagerImpl) {
+                File[] dirs = ((IOManagerImpl) delegate).getSpillingDirectories();
+                cachedSpillingDirs = dirs == null ? new File[0] : dirs.clone();
+                return cachedSpillingDirs.clone();
+            }
+            return new File[0];
+        }
+
+        @Override
+        public synchronized String[] getSpillingDirectoriesPaths() {
+            if (closed) {
+                return cachedSpillingDirPaths == null ? new String[0] : cachedSpillingDirPaths.clone();
+            }
+            if (delegate instanceof IOManagerImpl) {
+                String[] paths = ((IOManagerImpl) delegate).getSpillingDirectoriesPaths();
+                cachedSpillingDirPaths = paths == null ? new String[0] : paths.clone();
+                return cachedSpillingDirPaths.clone();
+            }
+            return new String[0];
+        }
+
+        @Override
+        public synchronized void close() throws Exception {
+            if (delegateClosed) {
+                return;
+            }
+            if (delegate instanceof IOManagerImpl && cachedSpillingDirs == null) {
+                // Capture paths only if already materialized or empty; close() deletes them.
+                cachedSpillingDirs = new File[0];
+                cachedSpillingDirPaths = new String[0];
+            }
+            // 首次 close 即封锁新 channel；delegate 尚未取得关闭证明，后续 close（recovery 重试）
+            // 必须再次调用原生 close，不能直接返回伪造成功。
+            closed = true;
+            delegate.close();
+            delegateClosed = true;
+        }
+    }
+
+    /**
      * 调用者已证明没有访问者、且 IOManager 已关闭后退役租约。退役失败保留锁直到进程退出；
      * 访问者仍可能存在时不能调用。Paimon IOManager.close 的目录删除可抛 IOException。
      * https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/disk/FileChannelManagerImpl.java#L125
@@ -332,17 +453,23 @@ public final class PaimonSpillDirCleaner {
                     continue;
                 }
                 Throwable retireFailure;
+                boolean retiredPhysically = false;
                 try {
                     retireFailure = controller == null ? root.retire()
                             : controller.call("retire spill lease " + path, root::retire);
+                    if (retireFailure == null) {
+                        retiredPhysically = true;
+                        OWNERS.remove(path, root);
+                    }
                     if (controller != null) { controller.checkAction("publish spill owner close proof"); }
                 } catch (Exception | Error rejected) { retireFailure = rejected; }
                 if (retireFailure != null) {
-                    retained.add(path);
+                    if (!retiredPhysically) {
+                        retained.add(path);
+                    }
                     failure = PaimonFailures.append(failure, retireFailure);
                     continue;
                 }
-                OWNERS.remove(path, root);
             }
         }
         if (!retained.isEmpty() && failure == null) {
@@ -409,14 +536,25 @@ public final class PaimonSpillDirCleaner {
         return RECLAIM_THREADS.newThread(task);
     }
 
-    private static final java.util.concurrent.ThreadPoolExecutor RECLAIM_WORKER =
-            new java.util.concurrent.ThreadPoolExecutor(0, 1, 30, java.util.concurrent.TimeUnit.SECONDS,
-                    new java.util.concurrent.SynchronousQueue<>(), PaimonSpillDirCleaner::newReclaimThread,
-                    new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+    private static final java.util.concurrent.ThreadPoolExecutor RECLAIM_WORKER = createSharedReclaimWorker();
+
+    private static java.util.concurrent.ThreadPoolExecutor createSharedReclaimWorker() {
+        java.util.concurrent.ThreadPoolExecutor executor = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 30, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(), PaimonSpillDirCleaner::newReclaimThread);
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    private static final int MAX_PENDING_STARTUP_ROOTS = 256;
+    private static final Object RECLAIM_COORDINATION_LOCK = new Object();
+    private static final Set<String> PENDING_STARTUP_ROOTS = new java.util.LinkedHashSet<>();
+    private static boolean sharedReclaimRunning;
 
     /**
-     * Bound task startup waiting to 200 ms. At most one scan per ClassLoader is in flight,
-     * with no pending queue; busy callers defer to the next startup. A running scan is never
+     * Bound task startup waiting to 200 ms. At most one scan per ClassLoader is in flight;
+     * concurrent startups atomically coalesce distinct roots under {@link #RECLAIM_COORDINATION_LOCK}
+     * so handoff to the shared worker can never be lost (Required #4). A running scan is never
      * cancelled: its OS lock and the cross-ClassLoader monitor protect deletion to completion.
      */
     public static void reclaimForStartup(Collection<String> roots, io.tapdata.entity.logger.Log log) {
@@ -426,43 +564,46 @@ public final class PaimonSpillDirCleaner {
     static void reclaimForStartup(Collection<String> roots, io.tapdata.entity.logger.Log log,
             java.util.concurrent.ExecutorService worker, long waitMillis) {
         final List<String> snapshot = new ArrayList<>(roots);
+        final boolean isSharedWorker = (worker == RECLAIM_WORKER);
         java.util.concurrent.Future<?> scan;
-        try {
-            scan = worker.submit(() -> {
-                try {
-                    PaimonSpillReclaimer.Result result = PaimonSpillReclaimer
-                            .standard(PaimonSpillAudit.withTaskLog(log)).reclaim(snapshot);
+        if (isSharedWorker) {
+            synchronized (RECLAIM_COORDINATION_LOCK) {
+                if (sharedReclaimRunning) {
+                    enqueuePendingStartupRootsLocked(snapshot);
                     io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
-                            "Paimon spill reclaim finished: roots=" + snapshot + ", reclaimed="
-                                    + result.reclaimed.size() + ", failed=" + result.failed
-                                    + ", legacyDirectories=" + result.legacyDirectories
-                                    + ", budgetExhausted=" + result.budgetExhausted, null);
-                    if (result.legacyDirectories > 0) {
-                        io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
-                                "Legacy Paimon spill directories remain under " + snapshot
-                                        + "; observedBytes=" + result.legacyBytes
-                                        + ", sizeIncomplete=" + result.legacySizeIncomplete
-                                        + "; upgrade does not free their disk space. Stop all engines and old tasks "
-                                        + "using these roots, inspect du -sh -- <root>/paimon-io-*, then remove only "
-                                        + "confirmed unused directories. See connector documentation.", null);
-                    }
-                } catch (RuntimeException | LinkageError failure) {
-                    // The caller may already have timed out: the Future alone is not a log outlet.
-                    io.tapdata.connector.paimon.service.PaimonStopLog.offerError(log,
-                            "Paimon spill background reclaim failed: roots=" + snapshot, failure);
+                            "Paimon spill reclaim deferred: another scan is running; roots=" + snapshot, null);
+                    return;
                 }
-            });
-        } catch (java.util.concurrent.RejectedExecutionException busy) {
-            if (worker.isShutdown()) {
-                // 异常路径：worker 已关闭，本次没有扫描。生产路径不会走到（RECLAIM_WORKER 不关闭）。
+                sharedReclaimRunning = true;
+            }
+            boolean submitted = false;
+            try {
+                scan = worker.submit(() -> runStartupReclaimLoop(snapshot, log, true));
+                submitted = true;
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
                 io.tapdata.connector.paimon.service.PaimonStopLog.offerWarn(log,
                         "Paimon spill reclaim skipped: reclaim worker unavailable; roots=" + snapshot, null);
                 return;
+            } finally {
+                if (!submitted) {
+                    synchronized (RECLAIM_COORDINATION_LOCK) {
+                        sharedReclaimRunning = false;
+                    }
+                }
             }
-            // 正常路径：同一 ClassLoader 一次只跑一个扫描，后续启动顺延到下次。
-            io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
-                    "Paimon spill reclaim deferred: another scan is running; roots=" + snapshot, null);
-            return;
+        } else {
+            try {
+                scan = worker.submit(() -> runStartupReclaimLoop(snapshot, log, false));
+            } catch (java.util.concurrent.RejectedExecutionException busy) {
+                if (worker.isShutdown()) {
+                    io.tapdata.connector.paimon.service.PaimonStopLog.offerWarn(log,
+                            "Paimon spill reclaim skipped: reclaim worker unavailable; roots=" + snapshot, null);
+                    return;
+                }
+                io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
+                        "Paimon spill reclaim deferred: another scan is running; roots=" + snapshot, null);
+                return;
+            }
         }
         try {
             scan.get(waitMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
@@ -478,6 +619,69 @@ public final class PaimonSpillDirCleaner {
         } catch (java.util.concurrent.ExecutionException failure) {
             io.tapdata.connector.paimon.service.PaimonStopLog.offerError(log,
                     "Paimon spill reclaim failed: roots=" + snapshot, failure.getCause());
+        }
+    }
+
+    private static void enqueuePendingStartupRootsLocked(List<String> roots) {
+        for (String root : roots) {
+            if (PENDING_STARTUP_ROOTS.size() >= MAX_PENDING_STARTUP_ROOTS) {
+                break;
+            }
+            if (root != null) {
+                PENDING_STARTUP_ROOTS.add(root);
+            }
+        }
+    }
+
+    private static void runStartupReclaimLoop(List<String> initialRoots, io.tapdata.entity.logger.Log log,
+            boolean drainPending) {
+        List<String> batch = initialRoots;
+        try {
+            do {
+                try {
+                    PaimonSpillReclaimer.Result result = PaimonSpillReclaimer
+                            .standard(PaimonSpillAudit.withTaskLog(log)).reclaim(batch);
+                    io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
+                            "Paimon spill reclaim finished: roots=" + batch + ", reclaimed="
+                                    + result.reclaimed.size() + ", failed=" + result.failed
+                                    + ", legacyDirectories=" + result.legacyDirectories
+                                    + ", budgetExhausted=" + result.budgetExhausted, null);
+                    if (result.legacyDirectories > 0) {
+                        io.tapdata.connector.paimon.service.PaimonStopLog.offer(log,
+                                "Legacy Paimon spill directories remain under " + batch
+                                        + "; observedBytes=" + result.legacyBytes
+                                        + ", sizeIncomplete=" + result.legacySizeIncomplete
+                                        + "; upgrade does not free their disk space. Stop all engines and old tasks "
+                                        + "using these roots, inspect du -sh -- <root>/paimon-io-*, then remove only "
+                                        + "confirmed unused directories. See connector documentation.", null);
+                    }
+                } catch (Throwable failure) {
+                    // The caller may already have timed out: the Future alone is not a log outlet.
+                    io.tapdata.connector.paimon.service.PaimonStopLog.offerError(log,
+                            "Paimon spill background reclaim failed: roots=" + batch, failure);
+                    if (failure instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) failure;
+                    }
+                }
+                if (!drainPending) {
+                    return;
+                }
+                synchronized (RECLAIM_COORDINATION_LOCK) {
+                    if (PENDING_STARTUP_ROOTS.isEmpty()) {
+                        sharedReclaimRunning = false;
+                        return;
+                    }
+                    batch = new ArrayList<>(PENDING_STARTUP_ROOTS);
+                    PENDING_STARTUP_ROOTS.clear();
+                }
+            } while (true);
+        } catch (Throwable fatal) {
+            if (drainPending) {
+                synchronized (RECLAIM_COORDINATION_LOCK) {
+                    sharedReclaimRunning = false;
+                }
+            }
+            throw fatal;
         }
     }
 

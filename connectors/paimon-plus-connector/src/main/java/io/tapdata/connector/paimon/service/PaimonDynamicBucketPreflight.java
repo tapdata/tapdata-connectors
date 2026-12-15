@@ -43,38 +43,53 @@ public final class PaimonDynamicBucketPreflight {
             String tableKey,
             FileStoreTable table,
             String configuredTmpDirs, PaimonStopResources.Scope scope) throws Exception {
-        String markerKey = MARKER_PREFIX + PaimonCommitStateStore.stateKey(
-                warehouse, table.location().toUri().toString());
-        // FileStorePathFactory.uuid() is intentionally a per-instance random file-name prefix in
-        // Paimon 1.3.1. It changes whenever the table/store is reloaded and therefore must never be
-        // used as a durable table identity. Table.uuid() is the metastore UUID (or the filesystem
-        // table's stable creation identity) and changes when the table is recreated.
-        String expectedMarker = Objects.requireNonNull(
-                table.uuid(), "Paimon table UUID is required for HASH_DYNAMIC preflight");
-        Object existing = scope.call("read preflight marker", () -> stateMap.get(markerKey));
-        if (expectedMarker.equals(existing)) {
-            scope.completed();
-            return;
-        }
-        if (existing != null && !(existing instanceof String)) {
-            throw new IllegalStateException("Invalid HASH_DYNAMIC preflight marker type");
-        }
-
-        validateExactPrimaryKeyUniqueness(tableKey, table, configuredTmpDirs, scope);
-
-        if (existing == null) {
-            Object raced = scope.call("save preflight marker", () -> stateMap.putIfAbsent(markerKey, expectedMarker));
-            if (raced != null && !expectedMarker.equals(raced)) {
-                throw new IllegalStateException(
-                        "HASH_DYNAMIC table identity changed during pollution preflight");
+        boolean scanDelegatedScope = false;
+        try {
+            String markerKey = MARKER_PREFIX + PaimonCommitStateStore.stateKey(
+                    warehouse, table.location().toUri().toString());
+            // FileStorePathFactory.uuid() is intentionally a per-instance random file-name prefix in
+            // Paimon 1.3.1. It changes whenever the table/store is reloaded and therefore must never be
+            // used as a durable table identity. Table.uuid() is the metastore UUID (or the filesystem
+            // table's stable creation identity) and changes when the table is recreated.
+            String expectedMarker = Objects.requireNonNull(
+                    table.uuid(), "Paimon table UUID is required for HASH_DYNAMIC preflight");
+            Object existing = scope.call("read preflight marker", () -> stateMap.get(markerKey));
+            if (expectedMarker.equals(existing)) {
+                scope.completed();
+                scanDelegatedScope = true;
+                return;
             }
-        } else {
-            // The physical path was recreated with a new Paimon table UUID. The single-writer
-            // lifecycle lock permits replacing only this validation marker after a fresh scan.
-            scope.run("replace preflight marker", () -> stateMap.put(markerKey, expectedMarker));
-        }
-        if (!expectedMarker.equals(scope.call("verify preflight marker", () -> stateMap.get(markerKey)))) {
-            throw new IllegalStateException("HASH_DYNAMIC preflight marker was not durably observable");
+            if (existing != null && !(existing instanceof String)) {
+                throw new IllegalStateException("Invalid HASH_DYNAMIC preflight marker type");
+            }
+
+            scanDelegatedScope = true;
+            validateExactPrimaryKeyUniqueness(tableKey, table, configuredTmpDirs, scope);
+
+            if (existing == null) {
+                Object raced = scope.call("save preflight marker", () -> stateMap.putIfAbsent(markerKey, expectedMarker));
+                if (raced != null && !expectedMarker.equals(raced)) {
+                    throw new IllegalStateException(
+                            "HASH_DYNAMIC table identity changed during pollution preflight");
+                }
+            } else {
+                // The physical path was recreated with a new Paimon table UUID. The single-writer
+                // lifecycle lock permits replacing only this validation marker after a fresh scan.
+                scope.run("replace preflight marker", () -> stateMap.put(markerKey, expectedMarker));
+            }
+            if (!expectedMarker.equals(scope.call("verify preflight marker", () -> stateMap.get(markerKey)))) {
+                throw new IllegalStateException("HASH_DYNAMIC preflight marker was not durably observable");
+            }
+        } catch (Exception | Error failure) {
+            // C6: Never orphan an empty preflight Scope in stopResources on pre-scan validation failure.
+            if (!scanDelegatedScope) {
+                if (scope.hasResources()) {
+                    scope.retain(failure);
+                } else {
+                    scope.completed();
+                }
+            }
+            throw failure;
         }
     }
 
@@ -83,11 +98,11 @@ public final class PaimonDynamicBucketPreflight {
         IOManager ioManager = null;
         GlobalIndexAssigner checker = null;
         List<String> spillDirs = Collections.emptyList();
-        Long snapshotBefore = scope.call("preflight snapshot before",
-                () -> table.snapshotManager().latestSnapshotIdFromFileSystem());
         Throwable failure = null;
         boolean cleanupComplete = false;
         try {
+            Long snapshotBefore = scope.call("preflight snapshot before",
+                    () -> table.snapshotManager().latestSnapshotIdFromFileSystem());
             PaimonSpillDirCleaner.IOManagerBuildResult built =
                     PaimonSpillDirCleaner.resolveAndCreateIOManager(configuredTmpDirs, "preflight:" + tableKey, scope);
             ioManager = built.ioManager();

@@ -249,6 +249,50 @@ class KeyDynamicBucketWriterStrategyTest {
     }
 
     @Test
+    void projectedDeleteMustRestoreDeleteRowKindAndRowKindField() throws Exception {
+        Fixture fixture = new Fixture();
+        when(fixture.rowType.getFieldNames()).thenReturn(Arrays.asList("pt", "id", "rk"));
+        PaimonWriteSemanticContract contract =
+                new PaimonWriteSemanticContract(
+                        BucketMode.KEY_DYNAMIC,
+                        true,
+                        MergeEngine.PARTIAL_UPDATE,
+                        ChangelogProducer.NONE,
+                        false,
+                        RowType.builder().field("pt", DataTypes.INT()).field("id", DataTypes.INT())
+                                .field("rk", DataTypes.STRING()).build(),
+                        Collections.singleton("id"),
+                        Collections.emptySet(),
+                        Collections.singleton("id"),
+                        Collections.singleton("pt"),
+                        "rk",
+                        2);
+        KeyDynamicBucketWriterStrategy strategy = fixture.create(contract);
+        GenericRow inputDelete =
+                GenericRow.ofKind(
+                        RowKind.DELETE, 2, 1, BinaryString.fromString("-D"));
+        // Simulate Paimon 1.3.2 UseOldExistingProcessor projecting into a fresh GenericRow
+        // whose default RowKind is INSERT when moving an incoming DELETE to the previous partition.
+        GenericRow projectedByPaimon =
+                GenericRow.ofKind(RowKind.INSERT, 1, 1, BinaryString.fromString("+I"));
+        doAnswer(
+                        invocation -> {
+                            fixture.emit(projectedByPaimon, 5);
+                            return null;
+                        })
+                .when(fixture.assigner)
+                .processInput(inputDelete);
+
+        strategy.write(inputDelete);
+
+        assertEquals(RowKind.DELETE, projectedByPaimon.getRowKind(),
+                "Critical #3: projected cross-partition DELETE must restore RowKind.DELETE instead of INSERT");
+        assertEquals("-D", projectedByPaimon.getString(2).toString(),
+                "Critical #3: rowkind.field must match restored RowKind.DELETE");
+        verify(fixture.writer).write(org.mockito.ArgumentMatchers.same(projectedByPaimon), eq(5));
+    }
+
+    @Test
     void processFailureMustNotWriteBufferedRowsAndMustClearBuffer() throws Exception {
         Fixture fixture = new Fixture();
         KeyDynamicBucketWriterStrategy strategy = fixture.create();

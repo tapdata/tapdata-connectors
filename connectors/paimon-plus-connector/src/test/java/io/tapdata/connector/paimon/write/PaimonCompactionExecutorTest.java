@@ -11,6 +11,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -504,6 +505,227 @@ class PaimonCompactionExecutorTest {
                 executor.shutdown();
                 assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
             }
+        }
+    }
+
+    @Test
+    void stopTokenSkipsLaterSubmissionsAndReportsThemAsNativeCancellation() throws Exception {
+        PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("stop-skip");
+        PaimonCompactionExecutor executor = (PaimonCompactionExecutor) lifecycle.compactionExecutor();
+        Object stopToken = new Object();
+        AtomicBoolean ran = new AtomicBoolean();
+        try {
+            assertFalse(executor.cancelForStop(stopToken), "nothing is in flight yet");
+            Future<CompactResult> skipped = executor.submit(task(() -> { ran.set(true); return emptyResult(); }));
+            assertTrue(skipped.isCancelled());
+            CancellationException cancellation = assertThrows(CancellationException.class, skipped::get);
+            assertTrue(lifecycle.isStopCancellation(cancellation, stopToken));
+            assertFalse(lifecycle.isStopCancellation(cancellation, new Object()));
+            assertFalse(ran.get());
+            assertTrue(executor.isTerminated());
+            assertDoesNotThrow(executor::audit);
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    void stopTokenCancellationIsReportedOnlyAfterTheWorkerHasExited() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("stop-exit-proof");
+        Object stopToken = new Object();
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicBoolean exited = new AtomicBoolean();
+        try {
+            Future<CompactResult> running = executor.submit(task(() -> {
+                entered.countDown();
+                awaitIgnoringInterrupt(release);
+                exited.set(true);
+                return emptyResult();
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertTrue(executor.cancelForStop(stopToken));
+            assertTrue(running.isDone(), "cancel state is published before the worker exits");
+            AtomicReference<Throwable> reported = new AtomicReference<>();
+            CountDownLatch returned = new CountDownLatch(1);
+            Thread consumer = new Thread(() -> {
+                try { running.get(); }
+                catch (Throwable failure) { reported.set(failure); }
+                finally { returned.countDown(); }
+            });
+            consumer.setDaemon(true);
+            consumer.start();
+            Thread.sleep(200L);
+            assertEquals(1L, returned.getCount(), "get() must not report the cancellation while the worker is still inside the task");
+            assertFalse(executor.isTerminated());
+
+            release.countDown();
+            joinAndAssertStopped(consumer);
+            assertTrue(exited.get());
+            assertTrue(reported.get() instanceof CancellationException);
+            assertTrue(executor.isStopCancellation(reported.get(), stopToken));
+            assertTrue(executor.isTerminated());
+            assertDoesNotThrow(executor::audit);
+        } finally {
+            release.countDown();
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void waitingForACancelledWorkerHonoursTheStopBudget() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("stop-budget");
+        io.tapdata.connector.paimon.service.PaimonStopController stop =
+                new io.tapdata.connector.paimon.service.PaimonStopController("stop-budget", 1, 1, 1);
+        executor.attachStopController(stop);
+        stop.start();
+        Object stopToken = new Object();
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        try {
+            Future<CompactResult> running = executor.submit(task(() -> {
+                entered.countDown();
+                awaitIgnoringInterrupt(release);
+                return emptyResult();
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            executor.cancelForStop(stopToken);
+            Thread.sleep(1100L);
+            assertThrows(io.tapdata.connector.paimon.service.PaimonStopController.StopTimeoutException.class,
+                    running::get);
+        } finally {
+            release.countDown();
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void cancelledWorkerExitingAfterTheStopDeadlineMustStillBeRejected() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("stop-late-exit");
+        io.tapdata.connector.paimon.service.PaimonStopController stop =
+                new io.tapdata.connector.paimon.service.PaimonStopController("stop-late-exit", 1, 1, 1);
+        executor.attachStopController(stop);
+        stop.start();
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        try {
+            Future<CompactResult> running = executor.submit(task(() -> {
+                entered.countDown();
+                awaitIgnoringInterrupt(release);
+                return emptyResult();
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            executor.cancelForStop(new Object());
+            Thread.sleep(1100L);
+            release.countDown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS),
+                    "the worker exits after the stop budget is gone");
+            assertThrows(io.tapdata.connector.paimon.service.PaimonStopController.StopTimeoutException.class,
+                    running::get, "a late exit must not be reported as a clean cancellation");
+        } finally {
+            release.countDown();
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    void onlyATaskThatHadStartedCountsAsInterruptedEvidence() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("interrupted-evidence");
+        Field field = PaimonCompactionExecutor.class.getDeclaredField("delegate"); field.setAccessible(true);
+        java.util.concurrent.ThreadPoolExecutor delegate = (java.util.concurrent.ThreadPoolExecutor) field.get(executor);
+        CountDownLatch workerReleased = new CountDownLatch(1);
+        delegate.setThreadFactory(worker -> {
+            Thread thread = new Thread(() -> { awaitIgnoringInterrupt(workerReleased); worker.run(); });
+            thread.setDaemon(true); return thread;
+        });
+        try {
+            executor.submit(task(PaimonCompactionExecutorTest::emptyResult));
+            assertTrue(executor.cancelForStop(new Object()));
+            assertTrue(executor.hasCancelledCompaction());
+            assertFalse(executor.runningCompactionInterrupted(), "a task that never started cannot have mutated anything");
+            workerReleased.countDown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        } finally {
+            workerReleased.countDown();
+            executor.shutdown();
+        }
+
+        PaimonCompactionExecutor running = new PaimonCompactionExecutor("interrupted-evidence-running");
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        try {
+            running.submit(task(() -> { entered.countDown(); awaitIgnoringInterrupt(release); return emptyResult(); }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            running.cancelForStop(new Object());
+            assertTrue(running.hasCancelledCompaction());
+            assertTrue(running.runningCompactionInterrupted());
+        } finally {
+            release.countDown();
+            running.shutdown();
+            assertTrue(running.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void timedGetMustNotOutwaitItsCallerAfterACancel() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("timed-cancel");
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        try {
+            Future<CompactResult> running = executor.submit(task(() -> {
+                entered.countDown();
+                awaitIgnoringInterrupt(release);
+                return emptyResult();
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            executor.cancelForStop(new Object());
+            // Preemptive: if the caller timeout were ignored, get() would wait for the worker forever.
+            assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () ->
+                    assertThrows(TimeoutException.class, () -> running.get(50, TimeUnit.MILLISECONDS),
+                            "the caller's timeout bounds the wait for the worker to exit"));
+            assertFalse(executor.isTerminated());
+        } finally {
+            release.countDown();
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void timedGetDeadlineStartsWhenGetIsCalledNotWhenTheCancelLands() throws Exception {
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("timed-deadline");
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        try {
+            Future<CompactResult> running = executor.submit(task(() -> {
+                entered.countDown();
+                awaitIgnoringInterrupt(release);
+                return emptyResult();
+            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            CountDownLatch returned = new CountDownLatch(1);
+            AtomicReference<Throwable> reported = new AtomicReference<>();
+            Thread consumer = new Thread(() -> {
+                try {
+                    running.get(400, TimeUnit.MILLISECONDS);
+                } catch (Throwable failure) {
+                    reported.set(failure);
+                } finally {
+                    returned.countDown();
+                }
+            });
+            consumer.setDaemon(true);
+            consumer.start();
+            awaitThreadState(consumer, Thread.State.TIMED_WAITING);
+            Thread.sleep(200L);
+            executor.cancelForStop(new Object());
+            // The worker exits 300 ms after the cancel but 100 ms after the caller's deadline.
+            Thread.sleep(300L);
+            release.countDown();
+            joinAndAssertStopped(consumer);
+
+            assertTrue(reported.get() instanceof TimeoutException,
+                    "the deadline must count from get(), got " + reported.get());
+        } finally {
+            release.countDown();
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 

@@ -681,16 +681,17 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
     public String getConnectionString() {
         String st = storageType == null ? "" : storageType.trim().toLowerCase();
         String scheme = storageScheme(st);
+        String trimmedWarehouse = warehouse == null ? "" : warehouse.trim();
         switch (st) {
             case "s3":
-                return scheme + removeProtocol(s3Endpoint) + "/" + removeProtocol(warehouse.trim());
+                return scheme + removeProtocol(s3Endpoint) + "/" + removeProtocol(trimmedWarehouse);
             case "hdfs":
-                return scheme + "/" + removeProtocol(warehouse.trim());
+                return scheme + "/" + removeProtocol(trimmedWarehouse);
             case "oss":
-                return scheme + removeProtocol(ossEndpoint) + "/" + removeProtocol(warehouse.trim());
+                return scheme + removeProtocol(ossEndpoint) + "/" + removeProtocol(trimmedWarehouse);
             case "local":
             default:
-                return scheme + warehouse.trim();
+                return scheme + trimmedWarehouse;
         }
     }
 
@@ -715,10 +716,11 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
     }
 
     private String removeProtocol(String str) {
-        if(EmptyKit.isEmpty(str)) {
+        if (EmptyKit.isEmpty(str)) {
             return "";
         }
-        return str.substring(str.indexOf("://") + 3);
+        int protocolIndex = str.indexOf("://");
+        return protocolIndex >= 0 ? str.substring(protocolIndex + 3) : str;
     }
     /**
      * Validate configuration
