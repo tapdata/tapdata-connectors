@@ -999,10 +999,30 @@
             }
           }
         },
+        "processScriptHelp": {
+          "type": "void",
+          "x-component": "Text",
+          "x-component-props": {
+            "content": "${processScriptHelp}"
+          },
+          "x-index": 69,
+          "x-reactions": {
+            "fulfill": {
+              "state": {
+                "visible": "{{$deps[0]!=='source' && $deps[1].length && $deps[2]==='CUSTOM'}}"
+              }
+            },
+            "dependencies": [
+              "__TAPDATA.connection_type",
+              "$inputs",
+              ".schemaMode"
+            ]
+          }
+        },
         "processScript": {
           "type": "string",
           "required": false,
-          "default": "function process(record, op, conditionKeys){\n\n\t\/\/ Enter your code at here\n\t return record;\n}",
+          "default": "function process(record, op, conditionKeys){\n    var message = { value: record.data, header: record.header };\n    if (record.key != null) {\n        message.key = record.key;\n    }\n    return message;\n}",
           "x-decorator": "FormItem",
           "x-decorator-props": {
             "tooltip": "${processScriptTip}"
@@ -1148,6 +1168,8 @@
       "full": "full",
       "transitive": "transitive",
       "applyDefault": "Apply default value",
+      "processScriptHelp": "process(record, op, conditionKeys) builds a Kafka message for the target only. Source schema discovery uses a separate parsing script. record.tableName is the target topic, op is the operation and conditionKeys lists primary or condition keys. In record.data, INSERT uses after, UPDATE uses before and after, and DELETE uses before. For DDL, record.data contains ddl and event, and conditionKeys is null. Return a non-null value (object or string), e.g. return { value: record.data }; Optional fields are key (message key), header (key-value object) and partition (valid integer). Avoid return record; (missing value) and return { value: null };",
+      "processScriptTip": "Return an object with a non-null value, e.g. return { value: record.data };",
       "applyDefaultTooltip": "When the switch is turned on, the default value is applied to the target. If there are unadapted functions or expressions, it may cause an error"
     },
     "zh_CN": {
@@ -1244,6 +1266,8 @@
       "full": "全兼容",
       "transitive": "传递兼容",
       "applyDefault": "应用默认值",
+      "processScriptHelp": "process(record, op, conditionKeys) 仅生成目标端 Kafka 消息，源端 Schema 加载使用独立的解析脚本。record.tableName 是目标 Topic，op 表示操作，conditionKeys 是主键或条件键集合。record.data 中，INSERT 取 after，UPDATE 取 before 和 after，DELETE 取 before。DDL 的 record.data 包含 ddl 和 event，conditionKeys 为 null。返回对象必须包含非 null 的 value（对象或字符串），例如 return { value: record.data }; 可选字段有 key（消息键）、header（键值对象）和 partition（有效分区整数）。return record; 缺少 value，return { value: null }; 也会报错。",
+      "processScriptTip": "返回对象的 value 不能为 null，例如 return { value: record.data };",
       "applyDefaultTooltip": "开关打开时会将默认值应用到目标，如果有未适配的函数或表达式，可能会导致报错"
     },
     "zh_TW": {
@@ -1340,6 +1364,8 @@
       "full": "全兼容",
       "transitive": "传递兼容",
       "applyDefault": "應用默認值",
+      "processScriptHelp": "process(record, op, conditionKeys) 僅產生目標端 Kafka 訊息，來源端 Schema 載入使用獨立的解析指令碼。record.tableName 是目標 Topic，op 表示操作，conditionKeys 是主鍵或條件鍵集合。record.data 中，INSERT 取 after，UPDATE 取 before 和 after，DELETE 取 before。DDL 的 record.data 包含 ddl 和 event，conditionKeys 為 null。回傳物件必須包含非 null 的 value（物件或字串），例如 return { value: record.data }; 選填欄位有 key（訊息鍵）、header（鍵值物件）和 partition（有效分割區整數）。return record; 缺少 value，return { value: null }; 也會報錯。",
+      "processScriptTip": "回傳物件的 value 不能為 null，例如 return { value: record.data };",
       "applyDefaultTooltip": "開關打開時會將默認值應用到目標，如果有未適配的函數或表達式，可能會導致報錯"
     }
   },

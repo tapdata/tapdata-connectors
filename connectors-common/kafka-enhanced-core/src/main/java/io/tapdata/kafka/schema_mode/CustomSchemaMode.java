@@ -248,7 +248,28 @@ public class CustomSchemaMode extends AbsSchemaMode {
         events.add(add);
     }
 
+    private static final String INVALID_RESULT = "Kafka CUSTOM processScript returned an invalid message: ";
 
+    private static RuntimeException invalidValue(Map<String, Object> result) {
+        String reason = result.containsKey("value") ? "is null" : "is missing";
+        return new RuntimeException(INVALID_RESULT + "$.value " + reason
+                + ". Return an object with a non-null value, e.g. return { value: record.data };");
+    }
+
+    private static RuntimeException invalidHeader(Object header) {
+        return new RuntimeException(INVALID_RESULT + "$.header must be a key-value object, got "
+                + typeName(header) + ". Use header: { op: op } or omit header.");
+    }
+
+    private static NumberFormatException invalidPartition(Object partition) {
+        // NumberFormatException includes the raw input. Do not expose it in the message or cause.
+        return new NumberFormatException(INVALID_RESULT + "$.partition cannot be converted to an integer (type: "
+                + typeName(partition) + "). Specify a valid partition number or omit partition.");
+    }
+
+    private static String typeName(Object value) {
+        return value == null ? "null" : value.getClass().getSimpleName();
+    }
 
     @Override
     public List<ProducerRecord<Object, Object>> fromTapEvent(TapTable table, TapEvent tapEvent) {
@@ -278,7 +299,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
         } else {
             Map<String, Object> res = (Map<String, Object>) eventObj;
             if (null == res.get("value")) {
-                throw new RuntimeException("value cannot be null");
+                throw invalidValue(res);
             } else {
                 Object obj = res.get("value");
                 if (obj instanceof Map) {
@@ -303,7 +324,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
                         recordHeaders.add(s, head.get(s).toString().getBytes());
                     }
                 } else {
-                    throw new RuntimeException("header must be a collection type");
+                    throw invalidHeader(obj);
                 }
             } else {
                 recordHeaders.add("op", op.name().getBytes());
@@ -312,7 +333,11 @@ public class CustomSchemaMode extends AbsSchemaMode {
                 key = String.valueOf(res.get("key"));
             }
             if (res.containsKey("partition")) {
-                partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                try {
+                    partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                } catch (NumberFormatException ignored) {
+                    throw invalidPartition(res.get("partition"));
+                }
             } else {
                 partition = key == null ? null : computePartition(key.getBytes(), kafkaService.getConfig().getNodePartitionSize());
             }
@@ -399,7 +424,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
         } else {
             Map<String, Object> res = (Map<String, Object>) eventObj;
             if (null == res.get("value")) {
-                throw new RuntimeException("value cannot be null");
+                throw invalidValue(res);
             } else {
                 Object obj = res.get("value");
                 if (obj instanceof Map) {
@@ -424,7 +449,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
                         recordHeaders.add(s, head.get(s).toString().getBytes());
                     }
                 } else {
-                    throw new RuntimeException("header must be a collection type");
+                    throw invalidHeader(obj);
                 }
             } else {
                 recordHeaders.add("op", op.name().getBytes());
@@ -433,7 +458,11 @@ public class CustomSchemaMode extends AbsSchemaMode {
                 key = String.valueOf(res.get("key"));
             }
             if (res.containsKey("partition")) {
-                partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                try {
+                    partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                } catch (NumberFormatException ignored) {
+                    throw invalidPartition(res.get("partition"));
+                }
             } else {
                 partition = key == null ? null : computePartition(key.getBytes(), kafkaService.getConfig().getNodePartitionSize());
             }
