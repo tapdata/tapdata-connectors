@@ -60,4 +60,14 @@ public interface KafkaErrorCodes {
 	)
 	String TIME_OUT = "40004";
 
+	@TapExCode(
+			describe = "The Kafka CUSTOM message script returned an invalid message",
+			describeCN = "Kafka 自定义消息生成脚本返回的消息格式有误",
+			dynamicDescription = "{}",
+			dynamicDescriptionCN = "{}",
+			solution = "Return a non-null value field. If supplied, header must be an object and partition must be an integer.",
+			solutionCN = "请返回包含非空 value 的对象。如指定 header 或 partition，header 应为键值对象，partition 应为整数。",
+			recoverable = false
+	)
+	String INVALID_PROCESS_SCRIPT_RESULT = "40005";
 }

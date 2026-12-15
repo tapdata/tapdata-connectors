@@ -1,12 +1,15 @@
 package io.tapdata.kafka.schema_mode;
 
 import com.alibaba.fastjson.JSON;
+import io.tapdata.connector.error.KafkaErrorCodes;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.exception.TapCodeException;
+import io.tapdata.exception.TapExCode;
 import io.tapdata.kafka.IKafkaService;
 import io.tapdata.kafka.KafkaConfig;
 import io.tapdata.kafka.KafkaEnhancedCoreConnector;
@@ -15,6 +18,7 @@ import io.tapdata.kafka.schema_mode.numberrule.TestLog;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.apis.functions.connection.RetryOptions;
+import io.tapdata.pdk.core.utils.CommonUtils;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.Test;
@@ -102,6 +106,12 @@ class CustomSchemaModeProcessTest {
         }
     }
 
+    @Test
+    void scriptResultErrorCodeIsNotRecoverable() throws NoSuchFieldException {
+        TapExCode code = KafkaErrorCodes.class.getField("INVALID_PROCESS_SCRIPT_RESULT").getAnnotation(TapExCode.class);
+        assertFalse(code.recoverable());
+    }
+
     private static void checkFailure(boolean ddl, String body, String... parts) throws Throwable {
         InvalidProcessScriptResultException failure = assertThrows(InvalidProcessScriptResultException.class,
                 () -> write(ddl, body));
@@ -112,6 +122,12 @@ class CustomSchemaModeProcessTest {
         assertFalse(failure.getMessage().contains("2147483648"));
         assertNull(failure.getCause());
         for (Throwable error : new Throwable[]{failure, new RuntimeException(new IllegalStateException(failure))}) {
+            // The target wraps unclassified failures in a recoverable write error before invoking the runner.
+            Throwable matched = CommonUtils.matchThrowable(error, TapCodeException.class);
+            assertSame(failure, matched);
+            TapCodeException coded = (TapCodeException) matched;
+            assertEquals(KafkaErrorCodes.INVALID_PROCESS_SCRIPT_RESULT, coded.getCode());
+            assertArrayEquals(new String[]{failure.getMessage()}, coded.getDynamicDescriptionParameters());
             RetryOptions options = retryOptions(ddl, error);
             assertFalse(options.isNeedRetry(), failure::getMessage);
             assertNull(options.getBeforeRetryMethod());
