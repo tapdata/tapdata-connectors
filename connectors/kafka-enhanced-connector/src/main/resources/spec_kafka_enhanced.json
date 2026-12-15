@@ -1001,9 +1001,64 @@
         },
         "processScriptHelp": {
           "type": "void",
-          "x-component": "Text",
+          "x-component": "FormCollapse",
           "x-component-props": {
-            "content": "${processScriptHelp}"
+            "activeKey": "closed",
+            "style": {
+              "margin": "8px 0 12px"
+            }
+          },
+          "properties": {
+            "guide": {
+              "type": "void",
+              "x-component": "FormCollapse.Item",
+              "x-component-props": {
+                "title": "${processScriptHelp}"
+              },
+              "properties": {
+                "processScriptOutput": {
+                  "type": "void",
+                  "x-component": "Text",
+                  "x-index": 1,
+                  "x-component-props": {
+                    "content": "${processScriptOutput}",
+                    "contentStyle": {
+                      "fontSize": "13px",
+                      "overflowWrap": "anywhere"
+                    }
+                  }
+                },
+                "processScriptExamples": {
+                  "type": "void",
+                  "x-component": "Text",
+                  "x-index": 2,
+                  "x-component-props": {
+                    "content": "${processScriptExamples}",
+                    "contentStyle": {
+                      "fontSize": "13px",
+                      "overflowWrap": "anywhere",
+                      "margin": "10px 0",
+                      "padding": "8px 12px",
+                      "background": "var(--el-fill-color-light)",
+                      "borderRadius": "4px",
+                      "fontFamily": "monospace"
+                    }
+                  }
+                },
+                "processScriptInput": {
+                  "type": "void",
+                  "x-component": "Text",
+                  "x-index": 3,
+                  "x-component-props": {
+                    "content": "${processScriptInput}",
+                    "contentStyle": {
+                      "fontSize": "13px",
+                      "overflowWrap": "anywhere"
+                    }
+                  }
+                }
+              }
+            }
           },
           "x-index": 69,
           "x-reactions": {
@@ -1021,6 +1076,7 @@
         },
         "processScript": {
           "type": "string",
+          "title": "${processScriptTitle}",
           "required": false,
           "default": "function process(record, op, conditionKeys){\n    var message = { value: record.data, header: record.header };\n    if (record.key != null) {\n        message.key = record.key;\n    }\n    return message;\n}",
           "x-decorator": "FormItem",
@@ -1168,8 +1224,12 @@
       "full": "full",
       "transitive": "transitive",
       "applyDefault": "Apply default value",
-      "processScriptHelp": "process(record, op, conditionKeys) builds a Kafka message for the target only. Source schema discovery uses a separate parsing script. record.tableName is the target topic, op is the operation and conditionKeys lists primary or condition keys. In record.data, INSERT uses after, UPDATE uses before and after, and DELETE uses before. For DDL, record.data contains ddl and event, and conditionKeys is null. Return a non-null value (object or string), e.g. return { value: record.data }; Optional fields are key (message key), header (key-value object) and partition (valid integer). Avoid return record; (missing value) and return { value: null };",
-      "processScriptTip": "Return an object with a non-null value, e.g. return { value: record.data };",
+      "processScriptTitle": "Message script",
+      "processScriptHelp": "Script parameters and examples",
+      "processScriptTip": "Return an object with a value that is not null.",
+      "processScriptOutput": "Required field   value must be an object or string and cannot be null.\nOptional fields   key sets the message key, header holds key-value pairs and partition specifies a valid integer partition ID.",
+      "processScriptExamples": "Valid     return { value: record.data };\nInvalid   return record;  // missing value\nInvalid   return { value: null };  // null value",
+      "processScriptInput": "process(record, op, conditionKeys) builds a target message.\nSource schema discovery uses a separate parsing script.\n\nrecord.tableName is the target topic. op is the operation.\nconditionKeys lists primary or condition keys and is null for DDL.\n\nContents of record.data by operation\nINSERT   after holds the new row\nUPDATE   before and after hold the old and new rows\nDELETE   before holds the deleted row\nDDL      ddl holds the statement and event holds the event",
       "applyDefaultTooltip": "When the switch is turned on, the default value is applied to the target. If there are unadapted functions or expressions, it may cause an error"
     },
     "zh_CN": {
@@ -1266,8 +1326,12 @@
       "full": "全兼容",
       "transitive": "传递兼容",
       "applyDefault": "应用默认值",
-      "processScriptHelp": "process(record, op, conditionKeys) 仅生成目标端 Kafka 消息，源端 Schema 加载使用独立的解析脚本。record.tableName 是目标 Topic，op 表示操作，conditionKeys 是主键或条件键集合。record.data 中，INSERT 取 after，UPDATE 取 before 和 after，DELETE 取 before。DDL 的 record.data 包含 ddl 和 event，conditionKeys 为 null。返回对象必须包含非 null 的 value（对象或字符串），例如 return { value: record.data }; 可选字段有 key（消息键）、header（键值对象）和 partition（有效分区整数）。return record; 缺少 value，return { value: null }; 也会报错。",
-      "processScriptTip": "返回对象的 value 不能为 null，例如 return { value: record.data };",
+      "processScriptTitle": "消息生成脚本",
+      "processScriptHelp": "脚本参数与示例",
+      "processScriptTip": "返回对象必须包含 value，且 value 不能为 null。",
+      "processScriptOutput": "必填　value 为对象或字符串，不能为 null。\n可选　key 为消息键，header 为键值对象，partition 为有效分区号（整数）。",
+      "processScriptExamples": "正确　return { value: record.data };\n错误　return record;  // 缺少 value\n错误　return { value: null };  // value 为空",
+      "processScriptInput": "process(record, op, conditionKeys) 生成目标端消息。\n源端加载 Schema 时使用独立的解析脚本。\n\nrecord.tableName 为目标 Topic，op 为操作类型。\nconditionKeys 为主键或条件键集合，DDL 时为 null。\n\nrecord.data 的内容随操作变化\nINSERT　写入后的数据 after\nUPDATE　更新前的 before 和更新后的 after\nDELETE　删除前的数据 before\nDDL　　  变更语句 ddl 和事件 event",
       "applyDefaultTooltip": "开关打开时会将默认值应用到目标，如果有未适配的函数或表达式，可能会导致报错"
     },
     "zh_TW": {
@@ -1364,8 +1428,12 @@
       "full": "全兼容",
       "transitive": "传递兼容",
       "applyDefault": "應用默認值",
-      "processScriptHelp": "process(record, op, conditionKeys) 僅產生目標端 Kafka 訊息，來源端 Schema 載入使用獨立的解析指令碼。record.tableName 是目標 Topic，op 表示操作，conditionKeys 是主鍵或條件鍵集合。record.data 中，INSERT 取 after，UPDATE 取 before 和 after，DELETE 取 before。DDL 的 record.data 包含 ddl 和 event，conditionKeys 為 null。回傳物件必須包含非 null 的 value（物件或字串），例如 return { value: record.data }; 選填欄位有 key（訊息鍵）、header（鍵值物件）和 partition（有效分割區整數）。return record; 缺少 value，return { value: null }; 也會報錯。",
-      "processScriptTip": "回傳物件的 value 不能為 null，例如 return { value: record.data };",
+      "processScriptTitle": "訊息產生指令碼",
+      "processScriptHelp": "指令碼參數與範例",
+      "processScriptTip": "回傳物件必須包含 value，且 value 不能為 null。",
+      "processScriptOutput": "必填　value 為物件或字串，不能為 null。\n選填　key 為訊息鍵，header 為鍵值物件，partition 為有效分割區編號（整數）。",
+      "processScriptExamples": "正確　return { value: record.data };\n錯誤　return record;  // 缺少 value\n錯誤　return { value: null };  // value 為空",
+      "processScriptInput": "process(record, op, conditionKeys) 產生目標端訊息。\n來源端載入 Schema 時使用獨立的解析指令碼。\n\nrecord.tableName 為目標 Topic，op 為操作類型。\nconditionKeys 為主鍵或條件鍵集合，DDL 時為 null。\n\nrecord.data 的內容隨操作變化\nINSERT　寫入後的資料 after\nUPDATE　更新前的 before 和更新後的 after\nDELETE　刪除前的資料 before\nDDL　　  變更語句 ddl 和事件 event",
       "applyDefaultTooltip": "開關打開時會將默認值應用到目標，如果有未適配的函數或表達式，可能會導致報錯"
     }
   },
