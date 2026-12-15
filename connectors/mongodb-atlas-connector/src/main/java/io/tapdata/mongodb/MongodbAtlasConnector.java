@@ -48,7 +48,7 @@ public class MongodbAtlasConnector extends MongodbConnector {
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         super.registerCapabilities(functions, codecs);
         if (getClass() == MongodbAtlasConnector.class) {
-            functions.supportCdcEventCapabilities(MongodbCdcCapabilityProbe::probe);
+            functions.supportCdcEventCapabilities(MongodbCdcCapabilityProbe::probeAtlas);
         }
     }
 

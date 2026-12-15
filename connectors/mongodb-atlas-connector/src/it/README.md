@@ -14,8 +14,10 @@ mvn -B -ntp -pl connectors/mongodb-atlas-connector -am verify \
   overrides, a stalled handshake and actual stream delivery before and after a pre-image change.
   Record managed Atlas runs separately.
 * For the restricted-reader case set `CONNECTOR_IT_ATLAS_LIMITED_URI` to a second account on the
-  same database with find and changeStream privileges but no listCollections. Without this input
-  the test is skipped. Do not count the restricted-role check as passed.
+  same database with find and changeStream privileges and no database-wide listCollections grant.
+  Atlas can expose metadata for an exact collection name to this role. The test verifies both
+  the database-wide denial and what the role can read for the selected collection. Without the
+  second URI the test is skipped.
 * The default run requires determinate metadata evidence. For a separate timeout control on a
   known high-latency endpoint, add `-Dconnector.it.expectMetadataTimeout=true`. That run requires
   UNKNOWN from cold probes and still checks the real UPDATE and DELETE events. It cannot establish

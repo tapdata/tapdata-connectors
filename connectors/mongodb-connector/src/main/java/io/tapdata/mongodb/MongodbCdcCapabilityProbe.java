@@ -3,6 +3,7 @@ package io.tapdata.mongodb;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoCommandException;
+import com.mongodb.MongoConfigurationException;
 import com.mongodb.MongoSecurityException;
 import com.mongodb.MongoSocketException;
 import com.mongodb.MongoTimeoutException;
@@ -11,6 +12,7 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
+import com.mongodb.spi.dns.DnsException;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.mongodb.entity.MongodbConfig;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
@@ -28,7 +30,11 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesResult.DELETE;
 import static io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesResult.SCHEMA_VERSION;
@@ -39,6 +45,8 @@ final class MongodbCdcCapabilityProbe {
     private static final int IO_TIMEOUT_MS = 300;
     private static final int QUERY_TIMEOUT_MS = 200;
     private static final int BUDGET_MS = 1400;
+    // A platform resolver may ignore interruption. Never queue more lookups behind stalled DNS.
+    private static final Semaphore DNS_SLOTS = new Semaphore(4);
     private static final Map<String, CdcEventCapability> UNKNOWN = capabilities(
             CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
     private static final Map<String, CdcEventCapability> UNSUPPORTED = capabilities(
@@ -48,6 +56,16 @@ final class MongodbCdcCapabilityProbe {
     }
 
     static CdcEventCapabilitiesResult probe(TapConnectorContext context, CdcEventCapabilitiesRequest request) {
+        return probe(context, request, TABLE_BATCH_SIZE);
+    }
+
+    static CdcEventCapabilitiesResult probeAtlas(TapConnectorContext context, CdcEventCapabilitiesRequest request) {
+        // Atlas accepts exact collection names with collection-level access and rejects $in here.
+        return probe(context, request, 1);
+    }
+
+    private static CdcEventCapabilitiesResult probe(
+            TapConnectorContext context, CdcEventCapabilitiesRequest request, int tableBatchSize) {
         if (!CdcEventCapabilitiesRequest.STREAM_READ.equals(request.getReadVariant())
                 || !hasReadScope(request.getStartPosition()) || request.getTableIds().isEmpty()) {
             return result(UNKNOWN);
@@ -63,20 +81,23 @@ final class MongodbCdcCapabilityProbe {
         if (uri == null || uri.isEmpty()) {
             return result(UNKNOWN);
         }
-        ConnectionString connection = new ConnectionString(uri);
+        ConnectionString connection = parseConnection(MongodbUtil.appendDefaultHaTimeoutOptions(uri, false));
+        if (connection == null || budgetLow(deadline)) {
+            return result(UNKNOWN);
+        }
         // With several unqualified seeds the reader can select or rewrite the endpoint before opening a stream.
         if (!connection.isSrvProtocol() && connection.getRequiredReplicaSetName() == null
                 && connection.getHosts().size() != 1) {
             return result(UNKNOWN);
         }
-        MongoClientSettings settings = MongodbUtil.getMongoClientSettingsBuilder(uri, config)
+        MongoClientSettings settings = MongodbUtil.clientSettings(connection, config)
                 .retryReads(false)
                 .applyToClusterSettings(cluster -> cluster.serverSelectionTimeout(IO_TIMEOUT_MS, TimeUnit.MILLISECONDS))
                 .applyToSocketSettings(socket -> socket.connectTimeout(IO_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                         .readTimeout(IO_TIMEOUT_MS, TimeUnit.MILLISECONDS))
                 .build();
         try (MongoClient client = MongoClients.create(settings)) {
-            String database = config.getDatabase();
+            String database = config.getIsUri() ? connection.getDatabase() : config.getDatabase();
             if (database == null || "local".equals(database) || "admin".equals(database) || "config".equals(database)) {
                 return result(UNKNOWN);
             }
@@ -107,7 +128,7 @@ final class MongodbCdcCapabilityProbe {
                     usePreImage ? CdcBeforeImage.UNKNOWN : CdcBeforeImage.NONE,
                     usePreImage || fillUpdates ? CdcBeforeImage.UNKNOWN : CdcBeforeImage.PARTIAL);
 
-            return probeTables(source, request.getTableIds(), usePreImage, available, deadline);
+            return probeTables(source, request.getTableIds(), usePreImage, available, deadline, tableBatchSize);
         } catch (MongoSecurityException | MongoSocketException | MongoTimeoutException unavailable) {
             return result(UNKNOWN);
         } catch (MongoCommandException failure) {
@@ -118,16 +139,57 @@ final class MongodbCdcCapabilityProbe {
         }
     }
 
+    // The driver resolves TXT synchronously in the URI constructor, before server selection.
+    // Only parse here. A late DNS answer must never open a client or start a metadata query.
+    private static ConnectionString parseConnection(String uri) {
+        if (!uri.startsWith("mongodb+srv://")) {
+            return new ConnectionString(uri);
+        }
+        if (!DNS_SLOTS.tryAcquire()) {
+            return null;
+        }
+        FutureTask<ConnectionString> lookup = new FutureTask<>(() -> new ConnectionString(uri));
+        Thread resolver = new Thread(() -> {
+            try {
+                lookup.run();
+            } finally {
+                DNS_SLOTS.release();
+            }
+        }, "mongodb-probe-dns");
+        resolver.setDaemon(true);
+        resolver.start();
+        try {
+            return lookup.get(IO_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException timeout) {
+            return null;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (ExecutionException failed) {
+            Throwable cause = failed.getCause();
+            if (cause instanceof MongoConfigurationException && cause.getCause() instanceof DnsException) {
+                return null;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw (RuntimeException) cause;
+        } finally {
+            lookup.cancel(true);
+        }
+    }
+
     private static CdcEventCapabilitiesResult probeTables(
             MongoDatabase source, List<String> requested, boolean usePreImage,
-            Map<String, CdcEventCapability> available, long deadline) {
+            Map<String, CdcEventCapability> available, long deadline, int tableBatchSize) {
         List<String> tables = new ArrayList<>(new LinkedHashSet<>(requested));
         Map<String, Map<String, CdcEventCapability>> evidence = new LinkedHashMap<>();
         tables.forEach(table -> evidence.put(table, UNKNOWN));
-        for (int start = 0; start < tables.size() && !budgetLow(deadline); start += TABLE_BATCH_SIZE) {
-            List<String> batch = tables.subList(start, Math.min(start + TABLE_BATCH_SIZE, tables.size()));
-            try (MongoCursor<Document> found = source.listCollections().filter(Filters.in("name", batch))
-                    .batchSize(TABLE_BATCH_SIZE + 1).maxTime(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS).iterator()) {
+        for (int start = 0; start < tables.size() && !budgetLow(deadline); start += tableBatchSize) {
+            List<String> batch = tables.subList(start, Math.min(start + tableBatchSize, tables.size()));
+            try (MongoCursor<Document> found = source.listCollections().filter(batch.size() == 1
+                    ? Filters.eq("name", batch.get(0)) : Filters.in("name", batch))
+                    .batchSize(tableBatchSize + 1).maxTime(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS).iterator()) {
                 while (!budgetLow(deadline) && found.hasNext()) {
                     Document collection = found.next();
                     String table = collection.getString("name");

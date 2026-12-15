@@ -191,7 +191,7 @@ class MongodbAtlasConnectorIT {
     @EnabledIfEnvironmentVariable(named = "CONNECTOR_IT_ATLAS_LIMITED_URI", matches = ".+")
     @UnderTest("cdcEventCapabilities")
     @UnderTest("streamRead")
-    void restrictedReaderCanCaptureWithoutCollectionMetadata() throws Throwable {
+    void restrictedReaderCanCaptureWithoutDatabaseWideMetadata() throws Throwable {
         String limited = System.getenv("CONNECTOR_IT_ATLAS_LIMITED_URI");
         assertEquals(db.getName(), new ConnectionString(limited).getDatabase());
         String table = "Probe.Role_" + UUID.randomUUID().toString().replace("-", "");
@@ -200,13 +200,22 @@ class MongodbAtlasConnectorIT {
         try {
             source.insertMany(Arrays.asList(row(101), row(102)));
             Document before = info(table);
+            boolean tableMetadataVisible;
             try (MongoClient restricted = MongoClients.create(limited)) {
+                MongoDatabase limitedDb = restricted.getDatabase(db.getName());
                 MongoCommandException denied = assertThrows(MongoCommandException.class,
-                        () -> restricted.getDatabase(db.getName()).listCollections().filter(eq("name", table)).first());
-                assertEquals(13, denied.getCode());
+                        () -> limitedDb.listCollections().first());
+                assertTrue(denied.getErrorCode() == 13 || denied.getErrorCode() == 8000);
+                try {
+                    tableMetadataVisible = before.equals(limitedDb.listCollections().filter(eq("name", table)).first());
+                } catch (MongoCommandException hidden) {
+                    assertEquals(13, hidden.getErrorCode());
+                    tableMetadataVisible = false;
+                }
             }
+            System.out.printf("Atlas restricted exact-name metadata visible=%s%n", tableMetadataVisible);
             expect(probe(limited, false, tables, LATEST, null, false).getDefaultCapabilities(),
-                    false, UNKNOWN, UNKNOWN);
+                    tableMetadataVisible && !slowEndpoint, NONE, PARTIAL);
             assertEquals(before, info(table));
             expect(probe(uri, false, tables, LATEST, null, false).getDefaultCapabilities(),
                     !slowEndpoint, NONE, PARTIAL);
