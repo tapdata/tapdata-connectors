@@ -69,18 +69,22 @@ class CustomSchemaModeProcessTest {
     }
 
     private static ProducerRecord<Object, Object> write(boolean ddl, String script) throws Exception {
+        return write(ddl, script, 123L);
+    }
+
+    private static ProducerRecord<Object, Object> write(boolean ddl, String script, long timestamp) throws Exception {
         CustomSchemaMode mode = mode(script);
         try {
             if (ddl) {
                 TapNewFieldEvent event = new TapNewFieldEvent();
-                event.setTime(123L);
+                event.setTime(timestamp);
                 event.setTableId("topic");
                 event.setOriginDDL("ALTER TABLE t ADD v INT");
                 return mode.fromTapDDLEvent(event);
             }
             TapTable table = new TapTable("topic").add(new TapField("id", "LONG").primaryKeyPos(1));
             TapInsertRecordEvent event = TapInsertRecordEvent.create().table("topic").after(Map.of("id", 42L));
-            event.setTime(123L);
+            event.setTime(timestamp);
             return mode.fromTapEvent(table, event).get(0);
         } finally {
             mode.close();
@@ -167,6 +171,26 @@ class CustomSchemaModeProcessTest {
         assertTrue(scriptError.getMessage().contains("script-failed"));
         assertFalse(scriptError.getMessage().contains("Kafka message script"));
         assertTrue(retryOptions(ddl, scriptError).isNeedRetry());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsNonObjectResultsWithoutRetry(boolean ddl) throws Throwable {
+        checkFailure(ddl, "return 'private-input';", "a string", "object", "return { value: record.data };");
+        checkFailure(ddl, "return 42;", "a number", "object", "return { value: record.data };");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsNegativePartitionsWithoutRetry(boolean ddl) throws Throwable {
+        for (String partition : new String[]{"-1", "'-1'"}) {
+            checkFailure(ddl, "return {value:1, partition:" + partition + "};",
+                    "partition", "zero or greater", "partition: 0", "omit partition");
+        }
+        assertEquals(0, write(ddl, "return {value:1, partition:0};").partition());
+        IllegalArgumentException otherFailure = assertThrows(IllegalArgumentException.class,
+                () -> write(ddl, "return {value:1, partition:0};", -1L));
+        assertTrue(retryOptions(ddl, otherFailure).isNeedRetry());
     }
 
     @ParameterizedTest
