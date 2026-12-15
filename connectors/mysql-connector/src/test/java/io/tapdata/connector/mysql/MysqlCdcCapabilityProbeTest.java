@@ -1,5 +1,7 @@
 package io.tapdata.connector.mysql;
 
+import com.mysql.cj.jdbc.Driver;
+import io.tapdata.connector.mysql.config.MysqlConfig;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.logger.TapLog;
 import io.tapdata.entity.utils.DataMap;
@@ -54,6 +56,10 @@ class MysqlCdcCapabilityProbeTest {
     void stalledHandshakeReturnsUnknownWithinTheHostBudget() throws Throwable {
         try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             DataMap config = endpoint(listener.getLocalPort());
+            // Initialize the config mapper and JDBC driver before timing the handshake scenarios.
+            MysqlConfig parsed = new MysqlConfig().load(config);
+            assertTrue(new Driver().acceptsURL(parsed.getDatabaseUrl()));
+
             DataMap slow = new DataMap() {
                 private boolean delayed;
 
