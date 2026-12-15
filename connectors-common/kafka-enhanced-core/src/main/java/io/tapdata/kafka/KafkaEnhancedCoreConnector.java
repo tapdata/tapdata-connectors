@@ -8,6 +8,7 @@ import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.value.*;
 import io.tapdata.kafka.constants.KafkaSchemaMode;
+import io.tapdata.kafka.schema_mode.InvalidProcessScriptResultException;
 import io.tapdata.kafka.service.KafkaService;
 import io.tapdata.kit.EmptyKit;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
@@ -17,6 +18,8 @@ import io.tapdata.pdk.apis.entity.ConnectionOptions;
 import io.tapdata.pdk.apis.entity.TestItem;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapdata.pdk.apis.functions.PDKMethod;
+import io.tapdata.pdk.apis.functions.connection.RetryOptions;
 import org.apache.kafka.clients.producer.KafkaProducer;
 
 import java.util.*;
@@ -127,6 +130,14 @@ public class KafkaEnhancedCoreConnector extends ConnectorBase {
         connectorFunctions.supportAlterFieldNameFunction(this::fieldDDLHandler);
         connectorFunctions.supportAlterFieldAttributesFunction(this::fieldDDLHandler);
         connectorFunctions.supportDropFieldFunction(this::fieldDDLHandler);
+    }
+
+    @Override
+    protected RetryOptions errorHandle(TapConnectionContext context, PDKMethod method, Throwable throwable) {
+        if (matchThrowable(throwable, InvalidProcessScriptResultException.class) != null) {
+            return RetryOptions.create().needRetry(false);
+        }
+        return super.errorHandle(context, method, throwable);
     }
 
     @Override

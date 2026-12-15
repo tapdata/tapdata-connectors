@@ -248,22 +248,20 @@ public class CustomSchemaMode extends AbsSchemaMode {
         events.add(add);
     }
 
-    private static final String INVALID_RESULT = "Kafka CUSTOM processScript returned an invalid message: ";
-
-    private static RuntimeException invalidValue(Map<String, Object> result) {
+    private static InvalidProcessScriptResultException invalidValue(Map<String, Object> result) {
         String reason = result.containsKey("value") ? "is null" : "is missing";
-        return new RuntimeException(INVALID_RESULT + "$.value " + reason
+        return new InvalidProcessScriptResultException("$.value " + reason
                 + ". Return an object with a non-null value, e.g. return { value: record.data };");
     }
 
-    private static RuntimeException invalidHeader(Object header) {
-        return new RuntimeException(INVALID_RESULT + "$.header must be a key-value object, got "
+    private static InvalidProcessScriptResultException invalidHeader(Object header) {
+        return new InvalidProcessScriptResultException("$.header must be a key-value object, got "
                 + typeName(header) + ". Use header: { op: op } or omit header.");
     }
 
-    private static NumberFormatException invalidPartition(Object partition) {
+    private static InvalidProcessScriptResultException invalidPartition(Object partition) {
         // NumberFormatException includes the raw input. Do not expose it in the message or cause.
-        return new NumberFormatException(INVALID_RESULT + "$.partition cannot be converted to an integer (type: "
+        return new InvalidProcessScriptResultException("$.partition cannot be converted to an integer (type: "
                 + typeName(partition) + "). Specify a valid partition number or omit partition.");
     }
 

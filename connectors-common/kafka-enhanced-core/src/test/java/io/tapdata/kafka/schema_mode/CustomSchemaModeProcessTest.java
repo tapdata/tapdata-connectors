@@ -1,6 +1,7 @@
 package io.tapdata.kafka.schema_mode;
 
 import com.alibaba.fastjson.JSON;
+import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
@@ -8,9 +9,15 @@ import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.kafka.IKafkaService;
 import io.tapdata.kafka.KafkaConfig;
+import io.tapdata.kafka.KafkaEnhancedCoreConnector;
 import io.tapdata.kafka.schema_mode.numberrule.NumberRuleService;
 import io.tapdata.kafka.schema_mode.numberrule.TestLog;
+import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapdata.pdk.apis.functions.PDKMethod;
+import io.tapdata.pdk.apis.functions.connection.RetryOptions;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.errors.TimeoutException;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -76,40 +83,65 @@ class CustomSchemaModeProcessTest {
         }
     }
 
-    private static void checkFailure(boolean ddl, String body, Class<? extends Exception> type, String... parts) {
-        Exception failure = assertThrows(type, () -> write(ddl, body));
-        assertEquals(type, failure.getClass());
+    private static RetryOptions retryOptions(boolean ddl, Throwable failure) throws Throwable {
+        ConnectorFunctions functions = new ConnectorFunctions();
+        new KafkaEnhancedCoreConnector().registerCapabilities(functions, new TapCodecsRegistry());
+        PDKMethod method = ddl ? PDKMethod.TARGET_ALTER_TABLE : PDKMethod.TARGET_WRITE_RECORD;
+        return functions.getErrorHandleFunction().needRetry(null, method, failure);
+    }
+
+    @Test
+    void preservesDefaultRetryForUnrelatedFailures() throws Throwable {
+        for (Throwable failure : new Throwable[]{
+                new TimeoutException("broker timeout"),
+                new NumberFormatException("unrelated"),
+                new RuntimeException("Kafka CUSTOM processScript returned an invalid message: $.value is missing")}) {
+            RetryOptions options = retryOptions(false, failure);
+            assertTrue(options.isNeedRetry());
+            assertNotNull(options.getBeforeRetryMethod());
+        }
+    }
+
+    private static void checkFailure(boolean ddl, String body, String... parts) throws Throwable {
+        InvalidProcessScriptResultException failure = assertThrows(InvalidProcessScriptResultException.class,
+                () -> write(ddl, body));
         for (String part : parts) {
             assertTrue(failure.getMessage().contains(part), failure::getMessage);
         }
         assertFalse(failure.getMessage().contains("private-input"));
         assertFalse(failure.getMessage().contains("2147483648"));
         assertNull(failure.getCause());
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void distinguishesMissingAndNullValue(boolean ddl) {
-        for (String body : new String[]{"return record;", "return {};"}) {
-            checkFailure(ddl, body, RuntimeException.class, "$.value", "missing", "return { value: record.data };");
+        for (Throwable error : new Throwable[]{failure, new RuntimeException(new IllegalStateException(failure))}) {
+            RetryOptions options = retryOptions(ddl, error);
+            assertFalse(options.isNeedRetry(), failure::getMessage);
+            assertNull(options.getBeforeRetryMethod());
         }
-        checkFailure(ddl, "return {value:null};", RuntimeException.class, "$.value", "is null", "non-null");
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void reportsOnlyExistingFormatFailures(boolean ddl) {
-        checkFailure(ddl, "return {value:1, header:'private-input'};", RuntimeException.class,
+    void distinguishesMissingAndNullValue(boolean ddl) throws Throwable {
+        for (String body : new String[]{"return record;", "return {};"}) {
+            checkFailure(ddl, body, "$.value", "missing", "return { value: record.data };");
+        }
+        checkFailure(ddl, "return {value:null};", "$.value", "is null", "non-null");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reportsOnlyExistingFormatFailures(boolean ddl) throws Throwable {
+        checkFailure(ddl, "return {value:1, header:'private-input'};",
                 "$.header", "String", "object", "omit");
-        checkFailure(ddl, "return {value:1, header:null};", RuntimeException.class, "$.header", "null");
+        checkFailure(ddl, "return {value:1, header:null};", "$.header", "null");
         for (String partition : new String[]{"private-input", "2147483648"}) {
-            checkFailure(ddl, "return {value:1, partition:'" + partition + "'};", NumberFormatException.class,
+            checkFailure(ddl, "return {value:1, partition:'" + partition + "'};",
                     "$.partition", "String", "integer", "omit");
         }
         RuntimeException scriptError = assertThrows(RuntimeException.class,
                 () -> write(ddl, "throw new Error('script-failed');"));
         assertTrue(scriptError.getMessage().contains("script-failed"));
         assertFalse(scriptError.getMessage().contains("$.partition"));
+        assertTrue(retryOptions(ddl, scriptError).isNeedRetry());
     }
 
     @ParameterizedTest
