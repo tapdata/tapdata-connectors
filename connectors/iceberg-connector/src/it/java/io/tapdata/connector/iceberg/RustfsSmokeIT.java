@@ -16,8 +16,8 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.junit.jupiter.api.Assumptions;
+import com.github.dockerjava.api.DockerClient;
 import org.junit.jupiter.api.Test;
-import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
@@ -42,15 +42,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Smoke test against a RustFS object store started with Testcontainers: the connector must
  * create a table over S3A, write rows, and read the same rows back through Iceberg.
  *
- * <p>Skipped (reported as one skipped test) when no Docker daemon is reachable. The assumption lives in
- * the test method on purpose: an assumption aborted in {@code @BeforeAll} is reported as zero tests run.
+ * <p>Skipped (reported as one skipped test) when no Docker daemon is reachable, or when no configured
+ * registry serves the images; see {@link DockerImages}. The assumptions live in the test method on purpose:
+ * an assumption aborted in {@code @BeforeAll} is reported as zero tests run.
  */
 public class RustfsSmokeIT {
 
-    // Docker Hub publishes RustFS under a moving "latest" tag only; the digest pins the image for CI.
-    private static final DockerImageName RUSTFS_IMAGE =
-            DockerImageName.parse(
-                    "rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c");
+    private static DockerImageName rustfsImage(String registry) {
+        return DockerImageName.parse(registry + "/" + DockerImages.RUSTFS_IMAGE);
+    }
     private static final int S3_PORT = 9000;
     private static final String ACCESS_KEY = "iceberg-it-access";
     private static final String SECRET_KEY = "iceberg-it-secret";
@@ -60,11 +60,16 @@ public class RustfsSmokeIT {
 
     @Test
     void createsTableWritesAndReadsBackThroughS3a() throws Exception {
+        DockerClient docker = DockerImages.dockerClientOrNull();
+        Assumptions.assumeTrue(docker != null, "Skipping RustFS IT: no Docker daemon is reachable");
+        List<String> registries = DockerImages.registries();
+        String registry = DockerImages.pull(docker, registries, DockerImages.RUSTFS_IMAGE, DockerImages.RYUK_IMAGE);
         Assumptions.assumeTrue(
-                DockerClientFactory.instance().isDockerAvailable(),
-                "Skipping RustFS IT: no Docker daemon is reachable");
+                registry != null,
+                "Skipping RustFS IT: no registry out of " + registries + " serves the RustFS and Ryuk images");
+        DockerImageName rustfsImage = rustfsImage(registry);
 
-        try (GenericContainer<?> rustfs = startRustfs()) {
+        try (GenericContainer<?> rustfs = startRustfs(rustfsImage)) {
             String endpoint = "http://" + rustfs.getHost() + ":" + rustfs.getMappedPort(S3_PORT);
             ensureBucket(endpoint);
 
@@ -129,9 +134,9 @@ public class RustfsSmokeIT {
         }
     }
 
-    private static GenericContainer<?> startRustfs() {
+    private static GenericContainer<?> startRustfs(DockerImageName image) {
         GenericContainer<?> rustfs =
-                new GenericContainer<>(RUSTFS_IMAGE)
+                new GenericContainer<>(image)
                         .withEnv("RUSTFS_ACCESS_KEY", ACCESS_KEY)
                         .withEnv("RUSTFS_SECRET_KEY", SECRET_KEY)
                         .withExposedPorts(S3_PORT)
