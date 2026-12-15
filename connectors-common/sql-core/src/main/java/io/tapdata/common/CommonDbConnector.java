@@ -137,7 +137,7 @@ public abstract class CommonDbConnector extends ConnectorBase {
             columnList.stream().filter(col -> table.equals(col.getString("tableName")))
                     .forEach(col -> {
                         try {
-                            TapField tapField = makeTapField(col);
+                            TapField tapField = makeTapField(tapTable, col);
                             if (null == tapField) return;
                             tapField.setPos(keyPos.incrementAndGet());
                             tapField.setPrimaryKey(primaryKey.contains(tapField.getName()));
@@ -167,6 +167,10 @@ public abstract class CommonDbConnector extends ConnectorBase {
             }
             tapIndexList.add(makeTapIndex(key, value));
         });
+    }
+
+    protected TapField makeTapField(TapTable table, DataMap dataMap) {
+        return makeTapField(dataMap);
     }
 
     protected TapField makeTapField(DataMap dataMap) {

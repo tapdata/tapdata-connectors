@@ -1791,8 +1791,6 @@ public class MongodbConnector extends ConnectorBase {
 		try {
 			streamReader.read(connectorContext, tableList, offset, eventBatchSize, consumer);
 		} catch (Exception e) {
-			exceptionCollector.collectTerminateByServer(e);
-			exceptionCollector.collectWritePrivileges(e);
 			try {
 				streamReader.onDestroy();
 			} catch (Exception exception) {
@@ -1805,6 +1803,8 @@ public class MongodbConnector extends ConnectorBase {
 					opLogStreamReader = null;
 				}
 			}
+			exceptionCollector.collectTerminateByServer(e);
+			exceptionCollector.collectReadPrivileges(e);
 			exceptionCollector.revealException(e);
 			errorHandle(e, connectorContext);
 		}

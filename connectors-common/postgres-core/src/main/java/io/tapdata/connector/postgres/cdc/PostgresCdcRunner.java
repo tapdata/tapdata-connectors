@@ -114,7 +114,7 @@ public class PostgresCdcRunner extends DebeziumCdcRunner {
         return this;
     }
 
-    private static final String PG_QUERY_REPLICA_FULL = "select relname from pg_class where relnamespace=(select oid from pg_namespace where nspname='%s') and relreplident='f' and relname in ('%s')";
+    private static final String PG_QUERY_REPLICA_FULL = "select relname, relreplident from pg_class where relnamespace=(select oid from pg_namespace where nspname='%s') and relreplident in ('f','i') and relname in ('%s')";
 
     private Map<String, Boolean> getReplicaFullTables(String schema, List<String> tables) {
         Map<String, Boolean> replicaFull = new HashMap<>();
@@ -122,12 +122,22 @@ public class PostgresCdcRunner extends DebeziumCdcRunner {
             return replicaFull;
         }
         try {
-            postgresJdbcContext.query(String.format(PG_QUERY_REPLICA_FULL, schema, String.join("','", tables)), resultSet -> {
+            postgresJdbcContext.query(String.format(PG_QUERY_REPLICA_FULL, schema.replace("'", "''"),
+                    tables.stream().map(name -> name.replace("'", "''")).collect(java.util.stream.Collectors.joining("','"))), resultSet -> {
                 while (resultSet.next()) {
-                    replicaFull.put(schema + "." + resultSet.getString(1), true);
+                    String table = schema + "." + resultSet.getString(1);
+                    if ("i".equals(resultSet.getString(2))) {
+                        if ("pgoutput".equals(postgresConfig.getLogPluginName())) {
+                            throw new UnsupportedOperationException("REPLICA IDENTITY USING INDEX on " + table
+                                    + " cannot supply reliable old primary keys. Use DEFAULT or FULL for pgoutput.");
+                        }
+                    } else {
+                        replicaFull.put(table, true);
+                    }
                 }
             });
-        } catch (Exception ignored) {
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify replica identity in schema " + schema, e);
         }
         return replicaFull;
     }
@@ -137,8 +147,8 @@ public class PostgresCdcRunner extends DebeziumCdcRunner {
         if (postgresConfig.getDoubleActive()) {
             observedTableList.add("_tap_double_active");
         }
-        replicaFull.putAll(getReplicaFullTables(postgresConfig.getSchema(), observedTableList));
         appendSubPartitionTables(connectorContext, observedTableList);
+        replicaFull.putAll(getReplicaFullTables(postgresConfig.getSchema(), observedTableList));
         postgresDebeziumConfig = new PostgresDebeziumConfig()
                 .use(postgresConfig)
                 .use(timeZone)
@@ -155,8 +165,8 @@ public class PostgresCdcRunner extends DebeziumCdcRunner {
                 return v;
             });
         }
-        schemaTableMap.forEach((schema, tables) -> replicaFull.putAll(getReplicaFullTables(schema, tables)));
         appendSubPartitionTables(connectorContext, schemaTableMap);
+        schemaTableMap.forEach((schema, tables) -> replicaFull.putAll(getReplicaFullTables(schema, tables)));
         postgresDebeziumConfig = new PostgresDebeziumConfig()
                 .use(postgresConfig)
                 .use(timeZone)

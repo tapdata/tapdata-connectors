@@ -39,6 +39,7 @@ public class TapEventBuilder {
     private final AtomicLong eventIndex = new AtomicLong(0);
     private AtomicLong serial;
     private Integer serialStep;
+    private long serialStart;
 
     private DummyOffset offset;
 
@@ -254,20 +255,18 @@ public class TapEventBuilder {
                 }
                 return rDatetimeValue;
             } else if (ftype.startsWith("serial")) {
-                if (RecordOperators.Insert == op) {
-                    if (null == serial) {
-                        try {
-                            String[] splitStr = ftype.substring(7, ftype.length() - 1).split(",");
-                            serial = new AtomicLong(Integer.parseInt(splitStr[0]));
-                            serialStep = Math.max(Integer.parseInt(splitStr[1]), 1);
-                        } catch (Throwable e) {
-                            serial = new AtomicLong(1);
-                            serialStep = 1;
-                        }
+                if (serial == null) {
+                    try {
+                        String[] args = ftype.substring(7, ftype.length() - 1).split(",");
+                        serial = new AtomicLong(Integer.parseInt(args[0]));
+                        serialStep = Math.max(Integer.parseInt(args[1]), 1);
+                    } catch (IndexOutOfBoundsException | NumberFormatException e) {
+                        serial = new AtomicLong(1);
+                        serialStep = 1;
                     }
-                    return serial.getAndAdd(serialStep);
+                    serialStart = serial.get();
                 }
-                return (int) (SECURE_RANDOM.nextDouble() * serial.get()) - serial.get() % serialStep;
+                return serialValue(op);
             }
         }
         return field.getDefaultValue();
@@ -365,17 +364,20 @@ public class TapEventBuilder {
     }
 
     private Object generateSerial(FieldTypeCode fieldTypeCode, RecordOperators op) {
-        Object value;
-        if (RecordOperators.Insert == op) {
-            if (null == serial) {
-                serial = null == fieldTypeCode.getSerial() ? new AtomicLong(1) : fieldTypeCode.getSerial();
-                serialStep = null == fieldTypeCode.getStep() ? 1 : fieldTypeCode.getStep();
-            }
-            value = serial.getAndAdd(serialStep);
-        } else {
-            value =  (int) (SECURE_RANDOM.nextDouble() * serial.get()) - serial.get() % serialStep;
+        if (serial == null) {
+            serial = fieldTypeCode.getSerial() == null ? new AtomicLong(1) : fieldTypeCode.getSerial();
+            serialStep = fieldTypeCode.getStep() == null ? 1 : Math.max(1, fieldTypeCode.getStep());
+            serialStart = serial.get();
         }
-        return value;
+        return serialValue(op);
+    }
+
+    private long serialValue(RecordOperators op) {
+        if (op == RecordOperators.Insert) {
+            return serial.getAndAdd(serialStep);
+        }
+        long count = (serial.get() - serialStart) / serialStep;
+        return count <= 0 ? serialStart : serialStart + (long) (SECURE_RANDOM.nextDouble() * count) * serialStep;
     }
 
     private Object generateRNumber(Integer length, int type) {

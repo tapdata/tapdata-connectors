@@ -61,7 +61,9 @@ public class MysqlMaker implements SqlMaker {
                     } catch (Exception e) {
                         TapLogger.warn(TAG, e.getMessage());
                     }
-                    return createTableAppendField(field);
+                    Object collation = tapTable.getTableAttr() == null ? null
+                            : tapTable.getTableAttr().get("mysql.collation." + field.getName());
+                    return createTableAppendField(field, collation);
                 })
                 .collect(Collectors.joining(",\n"));
         // primary key
@@ -287,7 +289,16 @@ public class MysqlMaker implements SqlMaker {
     }
 
     protected String createTableAppendField(TapField tapField) {
+        return createTableAppendField(tapField, null);
+    }
+
+    private String createTableAppendField(TapField tapField, Object collation) {
         String datatype = tapField.getDataType();
+        if (collation instanceof String && ((String) collation).matches("[a-zA-Z0-9]+_[a-zA-Z0-9_]+")
+                && datatype.matches("(?is)^(?:var)?char\\b.*|^(?:tiny|medium|long)?text\\b.*|^(?:enum|set)\\b.*")) {
+            String name = (String) collation;
+            datatype += " CHARACTER SET " + name.substring(0, name.indexOf('_')) + " COLLATE " + name;
+        }
         if (createAutoInc && Boolean.TRUE.equals(tapField.getAutoInc()) && tapField.getPrimaryKeyPos() == 1 && datatype.startsWith("decimal")) {
             datatype = "bigint";
         }

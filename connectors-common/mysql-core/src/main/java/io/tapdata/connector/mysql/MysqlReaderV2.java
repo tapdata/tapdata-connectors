@@ -1,6 +1,7 @@
 package io.tapdata.connector.mysql;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import io.tapdata.connector.mysql.util.MysqlBinlogPositionUtil;
 import com.github.shyiko.mysql.binlog.event.*;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
 import com.google.common.collect.Lists;
@@ -121,6 +122,7 @@ public class MysqlReaderV2 {
 
     public void startMiner(Supplier<Boolean> isAlive) throws Throwable {
         BinaryLogClient client = new BinaryLogClient(mysqlConfig.getHost(), mysqlConfig.getPort(), mysqlConfig.getUser(), mysqlConfig.getPassword());
+        MysqlBinlogPositionUtil.configureClient(client, MysqlBinlogPositionUtil.connectionProperties(mysqlConfig));
         AtomicReference<List<TapEvent>> events = new AtomicReference<>(list());
         AtomicReference<String> currentBinlogFile = new AtomicReference<>();
 
@@ -130,6 +132,9 @@ public class MysqlReaderV2 {
             eventDeserializer.setCompatibilityMode(
                     EventDeserializer.CompatibilityMode.DATE_AND_TIME_AS_LONG_MICRO
             );
+            // Partial updates share the six-byte table id prefix with ordinary row events.
+            eventDeserializer.setEventDataDeserializer(EventType.PARTIAL_UPDATE_ROWS_EVENT,
+                    input -> tableMapEventByTableId.get(input.readLong(6)));
             client.setEventDeserializer(eventDeserializer);
             client.setHeartbeatInterval(3000);
             // 设置起始位置
@@ -147,6 +152,18 @@ public class MysqlReaderV2 {
             client.registerEventListener(event -> {
                 // 更新当前 binlog 位置
                 EventType eventType = event.getHeader().getEventType();
+                if (exception.get() != null) {
+                    return;
+                }
+                if (eventType == EventType.PARTIAL_UPDATE_ROWS_EVENT) {
+                    TableMapEventData source = event.getData();
+                    if (source != null && !isTableInObservation(source.getDatabase(), source.getTable())) {
+                        return;
+                    }
+                    exception.compareAndSet(null, new UnsupportedOperationException(
+                            "Unsupported PARTIAL_JSON binlog update. Disable binlog_row_value_options=PARTIAL_JSON and resnapshot affected data."));
+                    return;
+                }
                 switch (eventType) {
                     case ROTATE:
                         RotateEventData rotateEventData = (RotateEventData) EventDeserializer.EventDataWrapper.internal(event.getData());
@@ -203,7 +220,7 @@ public class MysqlReaderV2 {
                     client.connect();
                 } catch (Exception e) {
                     tapLogger.warn("Error connecting to MySQL: {}", e.getMessage(), e);
-                    exception.set(e);
+                    exception.compareAndSet(null, e);
                 }
             });
             t.setName("MysqlReader-Connector");

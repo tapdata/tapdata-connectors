@@ -580,6 +580,86 @@ public class MySQLConnectorIT extends TpccConnectorIT {
                 .add(new TapField("value", "VARCHAR(100)").tapType(TapSimplify.tapString()));
     }
 
+    @Test
+    @UnderTest(value = "discoverSchema", requiresVerifier = true)
+    void preservesColumnCollations() throws Throwable {
+        String source = spec.getTableName();
+        String target = source + "_copy";
+        try {
+            execute("CREATE TABLE " + qualified(source) + " (id INT PRIMARY KEY, "
+                    + "a VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin, "
+                    + "b VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci)");
+            List<TapTable> tables = new ArrayList<>();
+            ((MysqlConnector) context.getConnector()).discoverSchema(connectionContext(),
+                    Collections.singletonList(source), 100, tables::addAll);
+            TapTable table = tables.get(0);
+            table.setId(target);
+            io.tapdata.entity.event.ddl.table.TapCreateTableEvent create = new io.tapdata.entity.event.ddl.table.TapCreateTableEvent();
+            create.setTable(table);
+            try (Connection db = connection(); Statement sql = db.createStatement()) {
+                sql.execute(new MysqlMaker().createTable(nodeContext(), create, db.getMetaData().getDatabaseProductVersion())[0]);
+                try (java.sql.ResultSet rows = sql.executeQuery("SELECT CHARACTER_SET_NAME, COLLATION_NAME "
+                        + "FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='" + target
+                        + "' AND column_name IN ('a','b') ORDER BY column_name")) {
+                    assertTrue(rows.next());
+                    assertEquals("latin1", rows.getString(1));
+                    assertEquals("latin1_bin", rows.getString(2));
+                    assertTrue(rows.next());
+                    assertEquals("utf8mb4", rows.getString(1));
+                    assertEquals("utf8mb4_unicode_ci", rows.getString(2));
+                }
+            }
+        } finally {
+            execute("DROP TABLE IF EXISTS " + qualified(target));
+            execute("DROP TABLE IF EXISTS " + qualified(source));
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    void rejectsPartialJsonBeforeMarker() throws Throwable {
+        String name = spec.getTableName();
+        try (Connection db = connection(); Statement sql = db.createStatement()) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(db.getMetaData().getDatabaseMajorVersion() == 8
+                    && !db.getMetaData().getDatabaseProductVersion().contains("MariaDB"));
+            sql.execute("CREATE TABLE " + qualified(name) + " (id BIGINT PRIMARY KEY, label JSON)");
+            sql.execute("INSERT INTO " + qualified(name) + " VALUES (101,JSON_OBJECT('a',1,'b',2))");
+            List<TapTable> tables = new ArrayList<>();
+            ((MysqlConnector) context.getConnector()).discoverSchema(connectionContext(),
+                    Collections.singletonList(name), 100, tables::addAll);
+            registerTable(tables.get(0));
+            Capture capture = startCapture(tables.get(0), currentOffset());
+            try {
+                sql.execute("SET SESSION binlog_row_image='FULL'");
+                sql.execute("SET SESSION binlog_row_value_options='PARTIAL_JSON'");
+                String other = qualified(name + "_other");
+                try {
+                    sql.execute("CREATE TABLE " + other + " LIKE " + qualified(name));
+                    sql.execute("INSERT INTO " + other + " SELECT * FROM " + qualified(name));
+                    sql.execute("UPDATE " + other + " SET label=JSON_SET(label,'$.a',4) WHERE id=101");
+                    sql.execute("INSERT INTO " + qualified(name) + " VALUES (333,NULL)");
+                    waitForIds(capture, 333L);
+                } finally {
+                    sql.execute("DROP TABLE IF EXISTS " + other);
+                }
+                sql.execute("UPDATE " + qualified(name) + " SET label=JSON_SET(label,'$.a',5) WHERE id=101");
+                sql.execute("INSERT INTO " + qualified(name) + " VALUES (777,NULL)");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(streamReadTimeoutSeconds());
+                while (capture.error.get() == null && !capture.ids.contains(777L) && System.nanoTime() < deadline) {
+                    Thread.sleep(100);
+                }
+                assertFalse(capture.ids.contains(777L), "Reader skipped partial update");
+                Throwable error = capture.error.get();
+                while (error != null && !String.valueOf(error.getMessage()).contains("PARTIAL_JSON")) {
+                    error = error.getCause();
+                }
+                assertNotNull(error, "Expected explicit PARTIAL_JSON error, received " + capture.error.get());
+            } finally {
+                capture.stop();
+            }
+        }
+    }
+
     private Capture startCapture(TapTable table, Object offset) throws InterruptedException {
         Capture capture = new Capture();
         capture.consumer = StreamReadConsumer.create((events, callbackOffset) -> {

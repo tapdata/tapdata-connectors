@@ -66,6 +66,131 @@ import java.util.concurrent.atomic.AtomicReference;
 public class PostgresConnectorIT extends TpccConnectorIT {
 
     @Test
+    void physicalReaderNeverPassesMissingRows() throws Throwable {
+        PostgresConnector connector = (PostgresConnector) context.getConnector();
+        org.junit.jupiter.api.Assumptions.assumeTrue("physical".equals(connector.postgresConfig.getLogPluginName()));
+        String name = "wal_" + randomSuffix().toLowerCase(java.util.Locale.ROOT);
+        String table = qualified(name);
+        try (Connection db = openJdbc(); Statement sql = db.createStatement()) {
+            sql.execute("CREATE TABLE " + table + " (id bigint PRIMARY KEY, score int, label varchar(100))");
+            try {
+                sql.execute("INSERT INTO " + table + " VALUES (101,10,'a'),(102,20,'b')");
+                sql.execute("ALTER TABLE " + table + " REPLICA IDENTITY FULL");
+                List<TapTable> models = new ArrayList<>();
+                connector.discoverSchema(nodeContext(), List.of(name), 10, models::addAll);
+                registerTable(models.get(0));
+                sql.execute("SELECT pg_create_physical_replication_slot('" + name + "', true)");
+                java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
+                java.util.concurrent.atomic.AtomicReference<Throwable> error = new java.util.concurrent.atomic.AtomicReference<>();
+                List<TapEvent> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+                io.tapdata.connector.postgres.cdc.physical.PhysicalWalLogMiner miner =
+                        new io.tapdata.connector.postgres.cdc.physical.PhysicalWalLogMiner(connector.postgresJdbcContext, nodeContext().getLog());
+                miner.useSlot(name).watch(new ArrayList<>(List.of(name)), nodeContext().getTableMap())
+                        .registerConsumer(io.tapdata.pdk.apis.consumer.StreamReadConsumer.create((batch, offset) -> events.addAll(batch)), 1);
+                Thread reader = new Thread(() -> {
+                    try {
+                        miner.startMiner(alive::get);
+                    } catch (Throwable failure) {
+                        error.set(failure);
+                    }
+                });
+                reader.setDaemon(true);
+                reader.start();
+                try {
+                    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+                    while (error.get() == null && System.nanoTime() < deadline) {
+                        try (ResultSet rows = sql.executeQuery("SELECT active FROM pg_replication_slots WHERE slot_name='" + name + "'")) {
+                            if (rows.next() && rows.getBoolean(1)) break;
+                        }
+                        Thread.sleep(100);
+                    }
+                    sql.execute("UPDATE " + table + " SET score=11 WHERE id=101");
+                    sql.execute("DELETE FROM " + table + " WHERE id=102");
+                    sql.execute("INSERT INTO " + table + " VALUES (777,0,'marker')");
+                    while (error.get() == null && System.nanoTime() < deadline
+                            && events.stream().noneMatch(TapInsertRecordEvent.class::isInstance)) {
+                        Thread.sleep(100);
+                    }
+                    boolean updated = false;
+                    boolean deleted = false;
+                    boolean marker = false;
+                    for (TapEvent event : events) {
+                        if (event instanceof io.tapdata.entity.event.dml.TapUpdateRecordEvent) {
+                            Map<String, Object> row = ((io.tapdata.entity.event.dml.TapUpdateRecordEvent) event).getAfter();
+                            Assertions.assertNotNull(row);
+                            Assertions.assertEquals("11", String.valueOf(row.get("score")));
+                            updated = true;
+                        } else if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent) {
+                            Map<String, Object> row = ((io.tapdata.entity.event.dml.TapDeleteRecordEvent) event).getBefore();
+                            Assertions.assertNotNull(row);
+                            Assertions.assertEquals("102", String.valueOf(row.get("id")));
+                            deleted = true;
+                        } else if (event instanceof TapInsertRecordEvent) {
+                            marker = true;
+                        }
+                    }
+                    if (error.get() != null) {
+                        Throwable cause = error.get();
+                        while (cause.getCause() != null) cause = cause.getCause();
+                        if (!String.valueOf(cause.getMessage()).contains("Missing WAL row")) throw error.get();
+                        Assertions.assertFalse(marker);
+                    } else {
+                        Assertions.assertTrue(updated && deleted && marker, events.toString());
+                    }
+                } finally {
+                    alive.set(false);
+                    reader.interrupt();
+                    reader.join(10000);
+                }
+            } finally {
+                sql.execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name='" + name + "'");
+                sql.execute("DROP TABLE " + table);
+            }
+        }
+    }
+    @Test
+    void rejectsAlternateReplicaIdentity() throws Exception {
+        PostgresConnector connector = (PostgresConnector) context.getConnector();
+        org.junit.jupiter.api.Assumptions.assumeTrue("pgoutput".equals(connector.postgresConfig.getLogPluginName()));
+        String table = "identity_" + randomSuffix();
+        String index = table + "_alt";
+        try (Connection db = openJdbc(); Statement sql = db.createStatement()) {
+            sql.execute("CREATE TABLE " + qualified(table) + " (id int PRIMARY KEY, alt_key int NOT NULL)");
+            try {
+                sql.execute("CREATE UNIQUE INDEX " + index + " ON " + qualified(table) + "(alt_key)");
+                sql.execute("ALTER TABLE " + qualified(table) + " REPLICA IDENTITY USING INDEX " + index);
+                io.tapdata.connector.postgres.cdc.PostgresCdcRunner runner =
+                        new io.tapdata.connector.postgres.cdc.PostgresCdcRunner(connector.postgresJdbcContext, nodeContext());
+                List<String> tables = new ArrayList<>();
+                tables.add(table);
+                UnsupportedOperationException failure = Assertions.assertThrows(UnsupportedOperationException.class,
+                        () -> runner.watch(tables));
+                Assertions.assertTrue(failure.getMessage().contains(table));
+                // A watched parent can expand to a child that has its own replica identity.
+                TapTable parent = new TapTable(table + "_parent");
+                io.tapdata.entity.schema.partition.TapPartition partition = new io.tapdata.entity.schema.partition.TapPartition();
+                io.tapdata.entity.schema.partition.TapSubPartitionTableInfo child =
+                        new io.tapdata.entity.schema.partition.TapSubPartitionTableInfo();
+                child.setTableName(table);
+                partition.setSubPartitionTableInfo(List.of(child));
+                parent.setPartitionInfo(partition);
+                registerTable(parent);
+                Assertions.assertThrows(UnsupportedOperationException.class,
+                        () -> runner.watch(new ArrayList<>(List.of(parent.getId()))));
+                Assertions.assertThrows(UnsupportedOperationException.class,
+                        () -> runner.watch(Map.of(schemaName(), new ArrayList<>(List.of(parent.getId())))));
+                sql.execute("ALTER TABLE " + qualified(table) + " REPLICA IDENTITY DEFAULT");
+                Assertions.assertDoesNotThrow(() -> runner.watch(tables));
+                sql.execute("ALTER TABLE " + qualified(table) + " REPLICA IDENTITY FULL");
+                Assertions.assertDoesNotThrow(() -> runner.watch(tables));
+            } finally {
+                sql.execute("DROP TABLE " + qualified(table));
+            }
+        }
+    }
+
+
+    @Test
     @DisplayName("普通视图发现仅暴露投影列，保留视图注释且不纳入物化视图")
     void should_discover_and_read_ordinary_view_with_projected_columns() throws Throwable {
         String suffix = randomSuffix();
