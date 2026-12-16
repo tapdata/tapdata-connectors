@@ -36,6 +36,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -104,7 +105,8 @@ public class RabbitmqService extends AbstractMqService {
 
     @Override
     public void close() {
-        super.close();
+        // RabbitMQ samples on the calling thread and owns no schema executor.
+        consuming.set(false);
         try {
             if (EmptyKit.isNotNull(rabbitmqConnection)) {
                 rabbitmqConnection.close();
@@ -121,9 +123,25 @@ public class RabbitmqService extends AbstractMqService {
         tapTable.setName((String) destination);
         GetResponse message = channel.basicGet((String) destination, false);
         if (message == null) {
-            return new HashMap<>();
+            return Collections.emptyMap();
         }
-        return parse(message.getProps(), message.getBody());
+        // Only schema discovery can fall back to an empty model. Consumption stays strict.
+        byte[] body = message.getBody();
+        Map<String, Object> sample;
+        try {
+            sample = jsonParser.fromJsonBytes(body, Map.class);
+        } catch (RuntimeException invalidSample) {
+            // Parser exception messages can contain the payload. Never log them here.
+            sample = null;
+        }
+        if (sample != null) {
+            return sample;
+        }
+        if (tapLogger != null) {
+            tapLogger.warn("Cannot infer RabbitMQ schema from sample in vhost {}, queue {}. Using an empty schema.",
+                    ((RabbitmqConfig) mqConfig).getVirtualHost(), destination);
+        }
+        return Collections.emptyMap();
     }
 
     @Override
@@ -161,7 +179,29 @@ public class RabbitmqService extends AbstractMqService {
                     }
                 }
             }
-            submitTables(tableSize, consumer, channel, destinationSet);
+            loadQueueSchemas(channel, destinationSet, tableSize, consumer);
+        }
+    }
+
+    // A channel serializes basic.get RPCs. Keep reads on its owner thread so channel
+    // failures reach the caller instead of leaving a batch waiting for a failed worker.
+    void loadQueueSchemas(Channel channel, Set<String> queues, int tableSize,
+                          Consumer<List<TapTable>> consumer) throws Exception {
+        if (tableSize <= 0) {
+            throw new IllegalArgumentException("Schema batch size must be positive");
+        }
+        List<TapTable> batch = new ArrayList<>();
+        for (String queue : queues) {
+            TapTable table = new TapTable();
+            SCHEMA_PARSER.parse(table, analyzeTable(channel, queue, table));
+            batch.add(table);
+            if (batch.size() == tableSize) {
+                consumer.accept(batch);
+                batch = new ArrayList<>();
+            }
+        }
+        if (!batch.isEmpty()) {
+            consumer.accept(batch);
         }
     }
 
