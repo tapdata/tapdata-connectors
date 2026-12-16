@@ -755,8 +755,10 @@
       "to": "TapDate",
       "queryOnly": true
     },
-    "datetime": {
+    "datetime[($fraction)]": {
       "byte": 8,
+      "fraction": [0, 6],
+      "defaultFraction": 0,
       "range": [
         "1000-01-01 00:00:00",
         "9999-12-31 23:59:59"

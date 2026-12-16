@@ -129,6 +129,10 @@ public final class KafkaEnhancedITSupport implements AutoCloseable {
     }
 
     public static KafkaEnhancedITSupport start(Options options) throws Throwable {
+        return start(options, new KafkaEnhancedConnector());
+    }
+
+    static KafkaEnhancedITSupport start(Options options, KafkaEnhancedConnector connector) throws Throwable {
         String brokers = KafkaItSupport.brokers();
         String topic = resolveTopic(options);
         TapTable table = options.table;
@@ -194,7 +198,6 @@ public final class KafkaEnhancedITSupport implements AutoCloseable {
             }
             context.setTableMap(tableMap);
 
-            KafkaEnhancedConnector connector = new KafkaEnhancedConnector();
             ConnectorFunctions functions = new ConnectorFunctions();
             connector.registerCapabilities(functions, TapCodecsRegistry.create());
             connector.init(context);

@@ -77,9 +77,9 @@ def resolve_operation(message, current, previous):
     op = message.get("op") if isinstance(message, dict) else None
     if op:
         op = str(op).upper()
-        for prefix in ("DML_",):
+        for prefix in ("DML:", "DML_"):
             if op.startswith(prefix):
-                op = op[len(prefix):]
+                return op[len(prefix):]
         return op
     if current is not None and previous is None:
         return "INSERT"
@@ -122,8 +122,14 @@ def group(records, pk_columns):
 
 def compare_images(kind, expected, actual, fields, diffs, key):
     for field in fields:
+        left_present = field in expected
+        right_present = isinstance(actual, dict) and field in actual
+        if left_present != right_present:
+            missing = "tapdata" if left_present else "attunity"
+            diffs.append(f"[{kind}] {key} field={field} absent in {missing}")
+            continue
         left = expected.get(field)
-        right = actual.get(field) if isinstance(actual, dict) else None
+        right = actual.get(field) if right_present else None
         left_kind = value_kind(left)
         right_kind = value_kind(right)
         if left_kind != right_kind:
