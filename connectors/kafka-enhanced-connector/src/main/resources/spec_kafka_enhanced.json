@@ -1001,8 +1001,9 @@
         },
         "processScript": {
           "type": "string",
+          "title": "${processScriptTitle}",
           "required": false,
-          "default": "function process(record, op, conditionKeys){\n\n\t\/\/ Enter your code at here\n\t return record;\n}",
+          "default": "function process(record, op, conditionKeys){\n    var message = { value: record.data, header: record.header };\n    if (record.key != null) {\n        message.key = record.key;\n    }\n    return message;\n}",
           "x-decorator": "FormItem",
           "x-decorator-props": {
             "tooltip": "${processScriptTip}"
@@ -1020,10 +1021,12 @@
           "x-reactions": {
             "fulfill": {
               "state": {
-                "visible": "{{$deps[0]==='CUSTOM'}}"
+                "visible": "{{$deps[0]!=='source' && $deps[1].length && $deps[2]==='CUSTOM'}}"
               }
             },
             "dependencies": [
+              "__TAPDATA.connection_type",
+              "$inputs",
               ".schemaMode"
             ]
           }
@@ -1148,6 +1151,8 @@
       "full": "full",
       "transitive": "transitive",
       "applyDefault": "Apply default value",
+      "processScriptTitle": "Message script",
+      "processScriptTip": "Return an object with a non-null value (object or string).\nOptional fields include key, header (map) and partition (integer).\n\nValid   return { value: record.data };\nMissing value   return record;\nNull value   return { value: null };\n\nrecord.tableName is the target topic. op is the operation.\nconditionKeys lists primary or condition keys, or null for DDL.\nrecord.data by operation\nINSERT → after     UPDATE → before and after\nDELETE → before     DDL → ddl and event\n\nSource schema discovery uses a separate parser.",
       "applyDefaultTooltip": "When the switch is turned on, the default value is applied to the target. If there are unadapted functions or expressions, it may cause an error"
     },
     "zh_CN": {
@@ -1244,6 +1249,8 @@
       "full": "全兼容",
       "transitive": "传递兼容",
       "applyDefault": "应用默认值",
+      "processScriptTitle": "消息生成脚本",
+      "processScriptTip": "返回对象必须包含 value（对象或字符串），不能为 null。\n可选字段为 key（消息键）、header（键值对象）、\npartition（有效分区号，整数）。\n\n正确　return { value: record.data };\n错误　return record;  // 缺少 value\n错误　return { value: null };\n\nrecord.tableName 为目标 Topic，op 为操作类型。\nconditionKeys 为主键或条件键集合，DDL 时为 null。\nrecord.data 随操作变化\nINSERT 取 after，UPDATE 取 before 和 after。\nDELETE 取 before，DDL 取 ddl 和 event。\n\n此脚本只生成目标消息，源端加载 Schema 使用独立的解析脚本。",
       "applyDefaultTooltip": "开关打开时会将默认值应用到目标，如果有未适配的函数或表达式，可能会导致报错"
     },
     "zh_TW": {
@@ -1340,6 +1347,8 @@
       "full": "全兼容",
       "transitive": "传递兼容",
       "applyDefault": "應用默認值",
+      "processScriptTitle": "訊息產生指令碼",
+      "processScriptTip": "回傳物件必須包含 value（物件或字串），不能為 null。\n選填欄位為 key（訊息鍵）、header（鍵值物件）、\npartition（有效分割區編號，整數）。\n\n正確　return { value: record.data };\n錯誤　return record;  // 缺少 value\n錯誤　return { value: null };\n\nrecord.tableName 為目標 Topic，op 為操作類型。\nconditionKeys 為主鍵或條件鍵集合，DDL 時為 null。\nrecord.data 隨操作變化\nINSERT 取 after，UPDATE 取 before 和 after。\nDELETE 取 before，DDL 取 ddl 和 event。\n\n此指令碼只產生目標訊息，來源端載入 Schema 使用獨立的解析指令碼。",
       "applyDefaultTooltip": "開關打開時會將默認值應用到目標，如果有未適配的函數或表達式，可能會導致報錯"
     }
   },

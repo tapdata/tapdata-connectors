@@ -1,6 +1,7 @@
 package io.tapdata.kafka.schema_mode;
 
 import io.tapdata.base.ConnectorBase;
+import io.tapdata.connector.error.KafkaErrorCodes;
 import io.tapdata.constant.DMLType;
 import io.tapdata.entity.error.CoreException;
 import io.tapdata.entity.event.TapBaseEvent;
@@ -20,6 +21,7 @@ import io.tapdata.entity.utils.InstanceFactory;
 import io.tapdata.entity.utils.JsonParser;
 import io.tapdata.entity.utils.TapUtils;
 import io.tapdata.exception.StopException;
+import io.tapdata.exception.TapCodeException;
 import io.tapdata.kafka.AbsSchemaMode;
 import io.tapdata.kafka.IKafkaService;
 import io.tapdata.kafka.KafkaConfig;
@@ -248,7 +250,63 @@ public class CustomSchemaMode extends AbsSchemaMode {
         events.add(add);
     }
 
+    private static TapCodeException invalidResult(String message) {
+        // The PDK monitor requires the exception class to come from the platform class loader.
+        return new TapCodeException(KafkaErrorCodes.INVALID_PROCESS_SCRIPT_RESULT, message)
+                .dynamicDescriptionParameters(message);
+    }
 
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> messageObject(Object result) {
+        try {
+            return (Map<String, Object>) result;
+        } catch (ClassCastException ignored) {
+            throw invalidResult("The Kafka message script returned " + resultType(result)
+                    + ". Return an object with a message body, for example: return { value: record.data };");
+        }
+    }
+
+    private static ProducerRecord<Object, Object> messageRecord(String topic, Integer partition, Long timestamp,
+                                                                 String key, String body, RecordHeaders headers) {
+        try {
+            return new ProducerRecord<>(topic, partition, timestamp, key, body, headers);
+        } catch (IllegalArgumentException failure) {
+            // Kafka already validates partitions. Only classify a negative partition on failure.
+            if (partition != null && partition < 0 && topic != null && (timestamp == null || timestamp >= 0)) {
+                throw invalidResult("The Kafka message script returned a negative partition number."
+                        + " Choose a partition number of zero or greater (for example, partition: 0), or omit partition.");
+            }
+            throw failure;
+        }
+    }
+
+    private static TapCodeException invalidValue(Map<String, Object> result) {
+        String reason = result.containsKey("value")
+                ? "The Kafka message script returned null for the message body (value)."
+                : "The Kafka message script did not include the message body (value).";
+        return invalidResult(reason + " To send the current record, use return { value: record.data };");
+    }
+
+    private static TapCodeException invalidHeader(Object header) {
+        return invalidResult("The Kafka message script returned " + resultType(header)
+                + " for the message headers (header). Use a key-value object such as header: { op: op }, or omit header.");
+    }
+
+    private static TapCodeException invalidPartition(Object partition) {
+        // NumberFormatException includes the raw input. Do not expose it in the message or cause.
+        return invalidResult("The Kafka message script returned " + resultType(partition)
+                + " instead of a valid partition number. Use an integer such as partition: 0, or omit partition.");
+    }
+
+    private static String resultType(Object value) {
+        if (value == null) {
+            return "null";
+        }
+        if (value instanceof Number) {
+            return "a number";
+        }
+        return value instanceof String ? "a string" : "a value of type " + value.getClass().getSimpleName();
+    }
 
     @Override
     public List<ProducerRecord<Object, Object>> fromTapEvent(TapTable table, TapEvent tapEvent) {
@@ -276,9 +334,9 @@ public class CustomSchemaMode extends AbsSchemaMode {
         Integer partition = null;
         if (null == eventObj) {
         } else {
-            Map<String, Object> res = (Map<String, Object>) eventObj;
+            Map<String, Object> res = messageObject(eventObj);
             if (null == res.get("value")) {
-                throw new RuntimeException("value cannot be null");
+                throw invalidValue(res);
             } else {
                 Object obj = res.get("value");
                 if (obj instanceof Map) {
@@ -303,7 +361,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
                         recordHeaders.add(s, head.get(s).toString().getBytes());
                     }
                 } else {
-                    throw new RuntimeException("header must be a collection type");
+                    throw invalidHeader(obj);
                 }
             } else {
                 recordHeaders.add("op", op.name().getBytes());
@@ -312,12 +370,16 @@ public class CustomSchemaMode extends AbsSchemaMode {
                 key = String.valueOf(res.get("key"));
             }
             if (res.containsKey("partition")) {
-                partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                try {
+                    partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                } catch (NumberFormatException ignored) {
+                    throw invalidPartition(res.get("partition"));
+                }
             } else {
                 partition = key == null ? null : computePartition(key.getBytes(), kafkaService.getConfig().getNodePartitionSize());
             }
         }
-        ProducerRecord<Object, Object> producerRecord = new ProducerRecord<>(topic, partition, tapEvent.getTime(), key, body, recordHeaders);
+        ProducerRecord<Object, Object> producerRecord = messageRecord(topic, partition, tapEvent.getTime(), key, body, recordHeaders);
         return List.of(producerRecord);
     }
 
@@ -397,9 +459,9 @@ public class CustomSchemaMode extends AbsSchemaMode {
         Integer partition = null;
         if (null == eventObj) {
         } else {
-            Map<String, Object> res = (Map<String, Object>) eventObj;
+            Map<String, Object> res = messageObject(eventObj);
             if (null == res.get("value")) {
-                throw new RuntimeException("value cannot be null");
+                throw invalidValue(res);
             } else {
                 Object obj = res.get("value");
                 if (obj instanceof Map) {
@@ -424,7 +486,7 @@ public class CustomSchemaMode extends AbsSchemaMode {
                         recordHeaders.add(s, head.get(s).toString().getBytes());
                     }
                 } else {
-                    throw new RuntimeException("header must be a collection type");
+                    throw invalidHeader(obj);
                 }
             } else {
                 recordHeaders.add("op", op.name().getBytes());
@@ -433,12 +495,16 @@ public class CustomSchemaMode extends AbsSchemaMode {
                 key = String.valueOf(res.get("key"));
             }
             if (res.containsKey("partition")) {
-                partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                try {
+                    partition = Integer.valueOf(String.valueOf(res.get("partition")));
+                } catch (NumberFormatException ignored) {
+                    throw invalidPartition(res.get("partition"));
+                }
             } else {
                 partition = key == null ? null : computePartition(key.getBytes(), kafkaService.getConfig().getNodePartitionSize());
             }
         }
-        return new ProducerRecord<>(topic, partition, ddlEvent.getTime(), key, body, recordHeaders);
+        return messageRecord(topic, partition, ddlEvent.getTime(), key, body, recordHeaders);
     }
 
     @Override
