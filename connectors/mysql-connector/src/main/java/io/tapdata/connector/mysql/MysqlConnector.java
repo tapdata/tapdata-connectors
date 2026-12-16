@@ -512,7 +512,8 @@ public class MysqlConnector extends CommonDbConnector {
             if (table.getTableAttr() == null) {
                 table.setTableAttr(new HashMap<>());
             }
-            table.getTableAttr().put("mysql.collation." + field.getName(), collation);
+            table.getTableAttr().remove("mysql.collation." + field.getName());
+            table.getTableAttr().put(MysqlMaker.columnCollationKey(field.getName()), collation);
         }
         return field;
     }

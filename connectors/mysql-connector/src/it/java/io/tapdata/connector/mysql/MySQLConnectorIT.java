@@ -479,18 +479,69 @@ public class MySQLConnectorIT extends TpccConnectorIT {
     }
 
     @Test
+    @UnderTest(value = "newField", requiresVerifier = true)
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_preserve_model_history_and_rows_after_add_default() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name)
+                + " (ID BIGINT PRIMARY KEY, NAME VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, C1 INT NOT NULL)");
+        execute("INSERT INTO " + qualified(name) + " VALUES (1, 'A_1', 1)");
+        TapField column = new TapField("C2", "INT").tapType(TapSimplify.tapNumber().bit(32)).defaultValue(123);
+        TapNewFieldEvent add = new TapNewFieldEvent().field(column);
+        add.setTableId(name);
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+
+        List<TapTable> tables = new ArrayList<>();
+        ((MysqlConnector) context.getConnector()).discoverSchema(connectionContext(),
+                Collections.singletonList(name), 100, tables::addAll);
+        TapTable table = tables.get(0);
+        assertEquals("utf8mb4_bin", table.getTableAttr().get(MysqlMaker.columnCollationKey("NAME")));
+        assertHistoryKeys(table);
+        registerTable(table);
+        List<Map<String, Object>> inserts = new ArrayList<>();
+        for (long id = 100; id < 200; id++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ID", id);
+            row.put("NAME", "A_1");
+            row.put("C1", 1);
+            row.put("C2", 111);
+            inserts.add(row);
+        }
+        assertEquals(100L, writeInsertEventsViaEngineCodec(inserts, table));
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SELECT ID, NAME, C1, C2 FROM " + qualified(name) + " ORDER BY ID")) {
+            for (int i = 0; i <= 100; i++) {
+                assertTrue(rows.next());
+                assertEquals(i == 0 ? 1 : 99 + i, rows.getLong(1));
+                assertEquals("A_1", rows.getString(2));
+                assertEquals(1, rows.getInt(3));
+                assertEquals(i == 0 ? 123 : 111, rows.getInt(4));
+            }
+            assertFalse(rows.next());
+        }
+    }
+
+    private static void assertHistoryKeys(TapTable table) {
+        assertNotNull(table.getTableAttr());
+        for (String key : table.getTableAttr().keySet()) {
+            assertFalse(key.contains(".") || key.startsWith("$"), "Unsafe model history key " + key);
+        }
+    }
+
+    @Test
     @UnderTest(value = "discoverSchema", requiresVerifier = true)
     void preservesColumnCollations() throws Throwable {
         String source = spec.getTableName();
         String target = source + "_copy";
         try {
             execute("CREATE TABLE " + qualified(source) + " (id INT PRIMARY KEY, "
-                    + "a VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin, "
-                    + "b VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci)");
+                    + "`a.b` VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin, "
+                    + "a_b VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci)");
             List<TapTable> tables = new ArrayList<>();
             ((MysqlConnector) context.getConnector()).discoverSchema(connectionContext(),
                     Collections.singletonList(source), 100, tables::addAll);
             TapTable table = tables.get(0);
+            assertHistoryKeys(table);
             table.setId(target);
             io.tapdata.entity.event.ddl.table.TapCreateTableEvent create = new io.tapdata.entity.event.ddl.table.TapCreateTableEvent();
             create.setTable(table);
@@ -498,7 +549,7 @@ public class MySQLConnectorIT extends TpccConnectorIT {
                 sql.execute(new MysqlMaker().createTable(nodeContext(), create, db.getMetaData().getDatabaseProductVersion())[0]);
                 try (java.sql.ResultSet rows = sql.executeQuery("SELECT CHARACTER_SET_NAME, COLLATION_NAME "
                         + "FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='" + target
-                        + "' AND column_name IN ('a','b') ORDER BY column_name")) {
+                        + "' AND column_name IN ('a.b','a_b') ORDER BY ordinal_position")) {
                     assertTrue(rows.next());
                     assertEquals("latin1", rows.getString(1));
                     assertEquals("latin1_bin", rows.getString(2));
