@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BATCH_SIZE = 10
 ATTEMPTS = 3
 REQUEST_TOTAL_TIMEOUT = 600
+JAR_TRANSFER_TIMEOUT = 3600
 PROGRESS_INTERVAL = 10
 VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
@@ -127,7 +128,7 @@ class RequestDeadlineExceeded(RuntimeError):
 
 
 @contextmanager
-def transfer_deadline(label):
+def transfer_deadline(label, timeout):
     # Publishing runs in the main thread on Linux CI. Unlike socket timeouts,
     # SIGALRM also bounds DNS, TLS, uploads, and continuously trickling reads.
     started = time.monotonic()
@@ -135,10 +136,10 @@ def transfer_deadline(label):
     previous_timer = signal.getitimer(signal.ITIMER_REAL)
 
     def expired(*_):
-        raise RequestDeadlineExceeded(f"{label} exceeded {REQUEST_TOTAL_TIMEOUT}s total transfer limit")
+        raise RequestDeadlineExceeded(f"{label} exceeded {timeout}s total transfer limit")
 
     signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, REQUEST_TOTAL_TIMEOUT)
+    signal.setitimer(signal.ITIMER_REAL, timeout)
     try:
         yield
     finally:
@@ -156,7 +157,8 @@ def request(repo, url, *, data=None, destination=None, method=None):
     started = time.monotonic()
     print(f"{label}: start" + (f" ({len(data)} bytes)" if data is not None else ""), flush=True)
     try:
-        with transfer_deadline(label):
+        large = method in ("GET", "PUT") and urllib.parse.urlsplit(url).path.endswith(".jar")
+        with transfer_deadline(label, JAR_TRANSFER_TIMEOUT if large else REQUEST_TOTAL_TIMEOUT):
             result = _request(repo, url, data=data, destination=destination, method=method)
     except Exception as error:
         print(f"{label}: failed after {time.monotonic() - started:.1f}s ({type(error).__name__})", flush=True)
@@ -171,30 +173,54 @@ def _request(repo, url, *, data=None, destination=None, method=None):
     credentials = base64.b64encode(
         f"{repo['username']}:{repo['password']}".encode()
     ).decode()
+    with destination.open("wb") if destination is not None else io.BytesIO() as output:
+        return _transfer(repo, url, data, method, credentials, output, destination is None)
+
+
+def _transfer(repo, url, data, method, credentials, output, in_memory):
+    validator = None
+    total = None
     for attempt in range(ATTEMPTS):
         req = urllib.request.Request(url, data=data,
                                      method=method,
                                      headers={"Authorization": f"Basic {credentials}",
                                               "Content-Type": "application/octet-stream"})
+        offset = output.tell()
+        resume = validator and total and 0 < offset < total
+        if resume:
+            req.add_header("Range", f"bytes={offset}-")
+            req.add_header("If-Range", validator)
         try:
             with open_request(repo, req) as response:
                 if method == "HEAD":
                     return True
-                received = 0
+                # Only splice bytes from the same strongly validated representation.
+                etag = response.headers.get("ETag", "")
+                length = response.headers.get("Content-Length")
+                if response.status == 206:
+                    if (not resume or etag != validator or
+                            response.headers.get("Content-Range") != f"bytes {offset}-{total - 1}/{total}" or
+                            (length is not None and int(length) != total - offset)):
+                        raise RuntimeError("Invalid Nexus partial response")
+                else:
+                    # Range ignored or the representation changed. Restart from byte zero.
+                    output.seek(0)
+                    output.truncate()
+                    total = int(length) if length is not None else None
+                    validator = etag if (method == "GET" and url.endswith(".jar")
+                                         and re.fullmatch(r'"[^"]+"', etag)) else None
+                received = output.tell()
                 last_progress = time.monotonic()
-                expected = response.headers.get("Content-Length")
-                output = destination.open("wb") if destination is not None else io.BytesIO()
-                with output:
-                    while chunk := response.read1(64 * 1024):
-                        output.write(chunk)
-                        received += len(chunk)
-                        if time.monotonic() - last_progress >= PROGRESS_INTERVAL:
-                            print(f"Nexus {repo['name']} {req.get_method()} {urllib.parse.urlsplit(url).path}: "
-                                  f"{received}/{expected or '?'} bytes received", flush=True)
-                            last_progress = time.monotonic()
-                    if expected is not None and received != int(expected):
-                        raise http.client.IncompleteRead(b"", int(expected) - received)
-                    return output.getvalue() if destination is None else True
+                while chunk := response.read1(64 * 1024):
+                    output.write(chunk)
+                    received += len(chunk)
+                    if time.monotonic() - last_progress >= PROGRESS_INTERVAL:
+                        print(f"Nexus {repo['name']} {req.get_method()} {urllib.parse.urlsplit(url).path}: "
+                              f"{received}/{total or '?'} bytes received", flush=True)
+                        last_progress = time.monotonic()
+                if total is not None and received != total:
+                    raise http.client.IncompleteRead(b"", total - received)
+                return output.getvalue() if in_memory else True
         except urllib.error.HTTPError as error:
             if data is None and error.code == 404:
                 return None
@@ -212,6 +238,41 @@ def nexus_read(url, repo):
     return request(repo, url)
 
 
+def nexus_jar_digest(repo, url):
+    """Look up Nexus-computed SHA-256 on the same pinned installation."""
+    base = urllib.parse.urlsplit(repo["url"])
+    if not repo.get("connect_ip") or not url.startswith(repo["url"]) or not url.endswith(".jar"):
+        return None
+    prefix, sep, repository = base.path.rstrip("/").rpartition("/repository/")
+    path = url[len(repo["url"]):]
+    parts = path.split("/")
+    if not sep or len(parts) < 4:
+        return None
+    query = urllib.parse.urlencode({"repository": repository, "maven.groupId": ".".join(parts[:-3]),
+                                    "maven.artifactId": parts[-3], "maven.baseVersion": parts[-2],
+                                    "maven.extension": "jar"})
+    endpoint = base._replace(path=prefix + "/service/rest/v1/search/assets", query=query).geturl()
+    try:
+        result = json.loads(request(repo, endpoint) or b"{}")
+        matches = [asset for asset in result["items"] if asset["repository"] == repository
+                   and asset["path"].lstrip("/") == path]
+        if len(matches) == 1 and not result.get("continuationToken"):
+            digest = matches[0]["checksum"]["sha256"]
+            if re.fullmatch(r"[0-9a-fA-F]{64}", digest) and jar_exists(repo, url):
+                return digest.lower()
+    except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+        # REST search can be unavailable to a repository-only account.
+        print(f"Nexus {repo['name']} digest unavailable, falling back to JAR verification", flush=True)
+    return None
+
+
+def matches_upload(repo, url, content):
+    digest = nexus_jar_digest(repo, url)
+    if digest is not None:
+        return hashlib.sha256(content).hexdigest() == digest
+    return nexus_read(url, repo) == content
+
+
 def put_immutable(repo, url, content):
     existing = nexus_read(url, repo)
     if existing is not None:
@@ -222,9 +283,9 @@ def put_immutable(repo, url, content):
         request(repo, url, data=content)
     except Exception:
         # PUT may have succeeded even if the response was lost.
-        if nexus_read(url, repo) != content:
+        if not matches_upload(repo, url, content):
             raise
-    if nexus_read(url, repo) != content:
+    if not matches_upload(repo, url, content):
         raise RuntimeError(f"Upload verification failed in {repo['name']}: {url}")
 
 
@@ -730,6 +791,10 @@ def sync_connector(item, targets, temp, *, jar=None):
             if jar_exists(repo, urls[name]):
                 sidecars[name] = digest
             continue
+        digest = nexus_jar_digest(repo, urls[name])
+        if digest is not None:
+            sidecars[name] = digest
+            continue
         path = download(name)
         if path is not None:
             existing[name] = path
@@ -774,7 +839,9 @@ def sync_connector(item, targets, temp, *, jar=None):
             else:
                 # The sidecar comparison skipped every download; fetch the JAR
                 # once, only because it must be uploaded somewhere.
-                for name in sorted(present):
+                for name in urls:  # Prefer the internal repository for checksum repairs.
+                    if name not in present:
+                        continue
                     path = download(name)
                     if path is None:
                         continue

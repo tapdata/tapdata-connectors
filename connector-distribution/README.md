@@ -12,7 +12,8 @@ are removed on success or failure without altering the source checkout.
 
 Every Nexus request logs its target name, method, artifact path, completion time,
 and retries. Downloads report byte progress every ten seconds while data arrives.
-Requests have a ten-minute wall-clock limit covering connection setup, transfer,
+JAR GET and PUT requests have a 60-minute wall-clock limit. Other requests
+have a ten-minute limit. These limits cover connection setup, transfer,
 and all retries, in addition to socket inactivity timeouts. This uses POSIX timers
 in the publisher's main thread on the Linux CI runner; continuously trickling
 responses cannot extend the deadline. Upload steps default to 120 minutes and final inventory verification/BOM
@@ -21,9 +22,15 @@ publication to 180 minutes. Override these with positive integer Actions Variabl
 respectively (both must fit within the 480-minute job limit). A timeout fails the
 run; rerun the workflow to resume its immutable Nexus release plan.
 
-Final verification still downloads and compares the actual JAR bytes from both
-Nexus installations. Once a remote JAR has been verified in that pass, checksum
-repair does not download that same JAR again. Existing bytes are never replaced.
+After a JAR upload, the publisher checks Nexus asset SHA-256 on the pinned
+installation and confirms the exact asset still exists. If search is unavailable
+or ambiguous it reads back the complete JAR. This also supports recovery when a
+previous run stopped before writing checksum files. Existing bytes are never replaced.
+
+Within one request, interrupted JAR downloads with a known size and strong ETag
+can resume using Range and If-Range. A full response replaces the partial data.
+An inconsistent partial response fails verification. No partial data is reused
+across workflow runs.
 
 This directory contains the automated connector release workflow. CI compares
 the selected source ref with the source commit recorded in the latest Nexus

@@ -1,5 +1,6 @@
 """Verify per-repository routing with real TLS and no DNS/hosts changes."""
 
+import hashlib
 import os
 import ssl
 import signal
@@ -19,7 +20,7 @@ class RequestTimeoutTests(unittest.TestCase):
     def test_deadline_interrupts_blocked_put(self):
         repo = {'name': 'test', 'url': 'https://nexus.example/',
                 'username': 'test', 'password': 'test'}
-        with patch.object(publisher, 'REQUEST_TOTAL_TIMEOUT', 0.08), \
+        with patch.object(publisher, 'JAR_TRANSFER_TIMEOUT', 0.08), \
              patch.object(publisher, 'open_request', side_effect=lambda *_: time.sleep(5)):
             with self.assertRaises(publisher.RequestDeadlineExceeded):
                 publisher.request(repo, repo['url'] + 'connector.jar', data=b'jar')
@@ -46,7 +47,7 @@ class RequestTimeoutTests(unittest.TestCase):
                     return response
 
                 started = time.monotonic()
-                with patch.object(publisher, 'REQUEST_TOTAL_TIMEOUT', 0.08), \
+                with patch.object(publisher, 'JAR_TRANSFER_TIMEOUT', 0.08), \
                      patch.object(publisher, 'open_request', side_effect=open_response):
                     with self.assertRaises(publisher.RequestDeadlineExceeded):
                         publisher.request(repo, repo['url'] + 'connector.jar')
@@ -182,6 +183,25 @@ class PinnedTransportTests(unittest.TestCase):
             publisher.sync_connector(item, self.targets, temp)
         self.assertEqual(self.internal.files, self.external.files)
         self.assertEqual(self.internal.puts.count(self.internal.path('c00', '2.12.0', 'jar')), 1)
+
+    def test_repair_missing_external_sidecars_and_pom_without_redeploy(self):
+        item = {'groupId': 'io.tapdata', 'artifactId': 'c00', 'version': '2.12.0',
+                'pdkApiVersion': '2.0.12'}
+        path = self.internal.path('c00', '2.12.0', 'jar')
+        data = b'published artifact'
+        for nexus in (self.internal, self.external):
+            nexus.files[path] = data
+        digest = hashlib.sha256(data).hexdigest()
+        self.internal.files[path + '.sha256'] = digest.encode()
+        self.internal.files[path + '.sha1'] = hashlib.sha1(data).hexdigest().encode()
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                publisher, 'nexus_jar_digest', side_effect=lambda repo, url: digest if url.endswith('.jar') else None):
+            publisher.sync_connector(item, self.targets, Path(directory))
+        self.assertEqual(self.internal.files, self.external.files)
+        self.assertIn(self.external.path('c00', '2.12.0', 'pom'), self.external.files)
+        self.assertNotIn(path, self.external.gets)
+        self.assertNotIn(path, self.external.puts)
+        self.assertEqual(self.external.files[path + '.sha256'], digest.encode())
 
     def test_transient_failure_retries_pinned_destination(self):
         repo = self.targets[0]
