@@ -57,6 +57,9 @@ import static io.tapdata.base.ConnectorBase.list;
 public class MysqlReaderV2 {
 
     private static final String DDL_IDENTIFIER = "(?:`(?:``|[^`])+`|\"(?:\"\"|[^\"])+\"|\\[(?:\\]\\]|[^\\]])+\\]|[\\w$]+)";
+    private static final Pattern ALTER_TABLE_TARGET = Pattern.compile(
+            "(?iuU)^\\s*ALTER\\s+(?:IGNORE\\s+)?TABLE\\s+(?:(" + DDL_IDENTIFIER
+                    + ")\\s*\\.\\s*)?(" + DDL_IDENTIFIER + ")");
     private static final Pattern ADD_COLUMN_POSITION = Pattern.compile(
             "(?is)\\bADD\\s+(?:COLUMN\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?(" + DDL_IDENTIFIER + ")\\s+(.*)");
     // Quoted values/identifiers and comments must be consumed before delimiters.
@@ -176,9 +179,6 @@ public class MysqlReaderV2 {
                     case QUERY:
                         ScanEvent queryEvent = new ScanEvent(event, currentBinlogFile.get());
                         queryEvent.setDdlEvents(parseDdlEvents(event));
-                        String ddlDatabase = ((QueryEventData) EventDeserializer.EventDataWrapper.internal(event.getData()))
-                                .getDatabase();
-                        queryEvent.getDdlEvents().forEach(e -> applyDdlToCachedSchema((TapDDLEvent) e, ddlDatabase));
                         concurrentProcessor.runAsyncWithBlocking(queryEvent, this::emit);
                         return;
                     case XID:
@@ -319,7 +319,20 @@ public class MysqlReaderV2 {
             return Collections.emptyList();
         }
         long eventTime = event.getHeader().getTimestamp();
-        String ddl = StringKit.removeSqlNote(((QueryEventData) event.getData()).getSql());
+        QueryEventData query = (QueryEventData) EventDeserializer.EventDataWrapper.internal(event.getData());
+        String ddl = StringKit.removeSqlNote(query.getSql());
+        String database = query.getDatabase();
+        // A target on the same server writes ALTERs back into the source binlog.
+        // Resolve the qualified name before the DDL parser reduces it to a table id.
+        Matcher target = ALTER_TABLE_TARGET.matcher(ddl);
+        if (target.find()) {
+            if (target.group(1) != null) {
+                database = unquoteDdlIdentifier(target.group(1));
+            }
+            if (!isTableInObservation(database, unquoteDdlIdentifier(target.group(2)))) {
+                return Collections.emptyList();
+            }
+        }
         List<TapEvent> ddlEvents = new ArrayList<>();
         try {
             DDLFactory.ddlToTapDDLEvent(ddlParserType, ddl, DDL_WRAPPER_CONFIG, tableMap, tapDDLEvent -> {
@@ -335,6 +348,9 @@ public class MysqlReaderV2 {
             tapDDLEvent.setReferenceTime(eventTime);
             tapDDLEvent.setOriginDDL(ddl);
             ddlEvents.add(tapDDLEvent);
+        }
+        for (TapEvent ddlEvent : ddlEvents) {
+            applyDdlToCachedSchema((TapDDLEvent) ddlEvent, database);
         }
         return ddlEvents;
     }
@@ -422,7 +438,7 @@ public class MysqlReaderV2 {
             return;
         }
         String tableKey = tableId;
-        if (withSchema && EmptyKit.isNotBlank(database) && !dataTypeMap.containsKey(tableKey)) {
+        if (withSchema && EmptyKit.isNotBlank(database)) {
             tableKey = escapeDatabaseAndTable(database, tableId);
         }
         LinkedHashMap<String, String> current = dataTypeMap.get(tableKey);
