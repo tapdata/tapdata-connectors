@@ -202,4 +202,46 @@ class MysqlReaderV2Test {
         }
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"orders,false", "orders,true", "orders_out,false", "orders_out,true"})
+    void foreignAddMustNotReorderSourceColumns(String destination, boolean varchar) throws Throwable {
+        when(((MysqlConfig) ReflectionTestUtils.getField(mysqlReader, "mysqlConfig")).getDatabase()).thenReturn("src");
+        mysqlReader.init(List.of("orders"), tableMap, null, 1, null);
+        TapTable table = new TapTable("orders");
+        table.add(new TapField("id", "int"));
+        table.add(new TapField("v", varchar ? "varchar(30)" : "int"));
+        when(tableMap.get("orders")).thenReturn(table);
+        List<?> source = parseQuery("dst", "ALTER TABLE src.orders ADD COLUMN a INT FIRST, ADD COLUMN b INT AFTER id");
+        org.junit.jupiter.api.Assertions.assertFalse(source.isEmpty());
+        assertValues(2, varchar ? "add" : 102, 210, 220);
+        for (String field : List.of("a", "b")) {
+            List<?> target = parseQuery("src", "ALTER TABLE `dst`.`" + destination + "` ADD COLUMN " + field + " INT");
+            org.junit.jupiter.api.Assertions.assertTrue(target.isEmpty());
+        }
+        if (varchar) {
+            assertValues(10, "tail", null, null);
+        } else {
+            assertValues(10, 110, 701, 702);
+        }
+        org.junit.jupiter.api.Assertions.assertTrue(parseQuery("dst", "ALTER TABLE orders ADD COLUMN a INT").isEmpty());
+    }
+
+    private List<?> parseQuery(String database, String sql) {
+        QueryEventData query = new QueryEventData();
+        query.setDatabase(database);
+        query.setSql(sql);
+        return ReflectionTestUtils.invokeMethod(mysqlReader, "parseDdlEvents", new Event(new EventHeaderV4(), query));
+    }
+
+    private void assertValues(int id, java.io.Serializable v, Integer a, Integer b) {
+        Map<?, ?> types = (Map<?, ?>) ReflectionTestUtils.getField(mysqlReader, "dataTypeMap");
+        Map<String, Object> decoded = ReflectionTestUtils.invokeMethod(mysqlReader, "convertRowToMap",
+                new java.io.Serializable[]{a, id, b, v}, types.get("orders"), java.util.Collections.emptyMap());
+        Map<String, Object> expected = new LinkedHashMap<>();
+        expected.put("id", id);
+        expected.put("v", v);
+        expected.put("a", a);
+        expected.put("b", b);
+        org.junit.jupiter.api.Assertions.assertEquals(expected, decoded);
+    }
 }
