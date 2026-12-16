@@ -126,6 +126,29 @@ public class MySQLConnectorIT extends TpccConnectorIT {
     }
 
     @Test
+    @UnderTest(value = "newField", requiresVerifier = true)
+    void replayAfterCommittedAddBeforeCheckpoint() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name) + " (ID BIGINT PRIMARY KEY)");
+        TapNewFieldEvent add = new TapNewFieldEvent().field(new TapField("F3", "decimal(5,2)"));
+        add.setTableId(name);
+        add.setExactlyOnceId("300_test_1");
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        execute("INSERT INTO " + qualified(name) + " VALUES (1, 12.34)");
+        // A restart from the old source offset delivers the same event again.
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SELECT F3 FROM " + qualified(name) + " WHERE ID=1")) {
+            assertTrue(rows.next());
+            assertEquals(new BigDecimal("12.34"), rows.getBigDecimal(1));
+        }
+        TapNewFieldEvent conflict = new TapNewFieldEvent().field(new TapField("F3", "decimal(8,2)"));
+        conflict.setTableId(name);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> functions().getNewFieldFunction().newField(nodeContext(), conflict));
+    }
+
+    @Test
     @UnderTest(value = "discoverSchema", requiresVerifier = true)
     @UnderTest(value = "batchRead", requiresVerifier = true)
     @UnderTest(value = "writeRecord", requiresVerifier = true)

@@ -8,6 +8,9 @@ import io.tapdata.common.JdbcContext;
 import io.tapdata.common.ddl.type.DDLParserType;
 import io.tapdata.common.exception.ExceptionCollector;
 import io.tapdata.connector.mysql.config.MysqlConfig;
+import io.tapdata.connector.mysql.ddl.sqlmaker.MysqlDDLSqlGenerator;
+import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
+import java.sql.PreparedStatement;
 import io.tapdata.connector.mysql.entity.MysqlBinlogPosition;
 import io.tapdata.connector.mysql.util.MysqlBinlogPositionUtil;
 import io.tapdata.entity.codec.TapCodecsRegistry;
@@ -57,6 +60,64 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 public class MysqlConnectorTest {
+    @Test
+    void partialAddReplayOnlySchedulesMissingColumnsAndRejectsDrift() throws SQLException {
+        MysqlConnector connector = new MysqlConnector();
+        JdbcContext jdbc = mock(JdbcContext.class);
+        CommonDbConfig config = mock(CommonDbConfig.class);
+        when(config.getDatabase()).thenReturn("db");
+        ReflectionTestUtils.setField(connector, "jdbcContext", jdbc);
+        ReflectionTestUtils.setField(connector, "commonDbConfig", config);
+        ReflectionTestUtils.setField(connector, "ddlSqlGenerator", new MysqlDDLSqlGenerator("8.0.30", null, id -> null));
+        Connection connection = mock(Connection.class);
+        PreparedStatement statement = mock(PreparedStatement.class);
+        when(jdbc.getConnection()).thenReturn(connection);
+        when(connection.prepareStatement(anyString())).thenReturn(statement);
+        ResultSet existing = mock(ResultSet.class);
+        when(existing.next()).thenReturn(true, false, true, false, true);
+        when(existing.getString("COLUMN_TYPE")).thenReturn("decimal(5,2)");
+        when(existing.getString("IS_NULLABLE")).thenReturn("YES");
+        when(existing.getString("COLUMN_COMMENT")).thenReturn("");
+        when(existing.getString("EXTRA")).thenReturn("");
+        when(statement.executeQuery()).thenReturn(existing, mock(ResultSet.class), existing);
+        TapField amount = new TapField("F3", "DECIMAL(5, 2)");
+        TapNewFieldEvent event = new TapNewFieldEvent().field(amount).field(new TapField("F4", "int"));
+        event.setTableId("TT_DDL");
+        List<String> pending = connector.newField(event, null);
+        assertEquals(1, pending.size());
+        assertTrue(pending.get(0).contains("`F4`"));
+        event.setNewFields(Collections.singletonList(amount));
+        assertNull(connector.newField(event, null));
+        amount.setNullable(false);
+        assertThrows(IllegalStateException.class, () -> connector.newField(event, null));
+        when(statement.executeQuery()).thenThrow(new SQLException("metadata unavailable"));
+        assertThrows(IllegalStateException.class, () -> connector.newField(event, null));
+    }
+
+    @Test
+    void rediscoveryRebuildsCollationsAfterRenameDropAndTypeChange() {
+        MysqlConnector connector = new MysqlConnector();
+        TapTable table = new TapTable("t");
+        Map<String, Object> attrs = new HashMap<>();
+        attrs.put("engine", "InnoDB");
+        for (String name : Arrays.asList("dropped", "old", "numeric", "keep")) {
+            attrs.put("mysql.collation." + name, "utf8_bin");
+            attrs.put(MysqlMaker.columnCollationKey(name), "utf8_bin");
+        }
+        table.setTableAttr(attrs);
+        for (String name : Arrays.asList("numeric", "renamed", "keep")) {
+            DataMap column = DataMap.create();
+            column.put("columnName", name);
+            column.put("dataType", name.equals("numeric") ? "int" : "varchar(32)");
+            if (!name.equals("numeric")) column.put("columnCollation", "utf8mb4_bin");
+            table.add(connector.makeTapField(table, column));
+        }
+        assertEquals(3, attrs.size());
+        assertEquals("InnoDB", attrs.get("engine"));
+        assertEquals("utf8mb4_bin", attrs.get(MysqlMaker.columnCollationKey("renamed")));
+        assertEquals("utf8mb4_bin", attrs.get(MysqlMaker.columnCollationKey("keep")));
+    }
+
     @Test
     void executeWithTimeoutUsesMysqlStreamingAndConversionPath() throws Throwable {
         MysqlConnector connector = Mockito.spy(new MysqlConnector());
