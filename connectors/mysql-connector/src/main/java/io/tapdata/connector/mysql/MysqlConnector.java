@@ -546,9 +546,27 @@ public class MysqlConnector extends CommonDbConnector {
         return normalizedType(type).equals(normalizedType(column.getString("COLUMN_TYPE")))
                 && nullable == "YES".equals(column.getString("IS_NULLABLE"))
                 && primary == "PRI".equals(column.getString("COLUMN_KEY"))
-                && Objects.equals(Objects.toString(field.getDefaultValue(), null), column.getString("COLUMN_DEFAULT"))
+                && matchesDefault(type, field, column.getString("COLUMN_DEFAULT"))
                 && Objects.toString(field.getComment(), "").equals(column.getString("COLUMN_COMMENT"))
                 && (extra.isEmpty() || ("DEFAULT_GENERATED".equals(extra) && field.getDefaultFunction() != null));
+    }
+
+    static boolean matchesDefault(String type, TapField field, String actual) {
+        String expected = Objects.toString(field.getDefaultValue(), null);
+        if (Objects.equals(expected, actual)) return true;
+        if (expected == null || actual == null || field.getDefaultFunction() != null) return false;
+        String base = type.trim().split("[ (]", 2)[0].toLowerCase(Locale.ROOT);
+        switch (base) {
+            case "decimal": case "numeric": case "tinyint": case "smallint": case "mediumint":
+            case "int": case "bigint": case "float": case "double": case "real":
+                try {
+                    return new java.math.BigDecimal(expected).compareTo(new java.math.BigDecimal(actual)) == 0;
+                } catch (NumberFormatException invalidLiteral) {
+                    return false;
+                }
+            default:
+                return false;
+        }
     }
 
     private static String normalizedType(String type) {

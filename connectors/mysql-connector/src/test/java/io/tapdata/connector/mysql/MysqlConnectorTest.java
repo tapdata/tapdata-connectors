@@ -61,6 +61,19 @@ import static org.mockito.Mockito.*;
 
 public class MysqlConnectorTest {
     @Test
+    void compareNumericDefaultsWithoutRoundingOrCoercingText() {
+        TapField field = new TapField("C2", "DECIMAL(20,8)");
+        field.setDefaultValue("123");
+        assertTrue(MysqlConnector.matchesDefault(field.getDataType(), field, "123.00000000"));
+        assertFalse(MysqlConnector.matchesDefault(field.getDataType(), field, "123.00000001"));
+        assertFalse(MysqlConnector.matchesDefault(field.getDataType(), field, null));
+        assertFalse(MysqlConnector.matchesDefault(field.getDataType(), field, "invalid"));
+        assertFalse(MysqlConnector.matchesDefault("varchar(20)", field, "123.00000000"));
+        field.setDefaultFunction("CURRENT_TIMESTAMP");
+        assertFalse(MysqlConnector.matchesDefault(field.getDataType(), field, "123.00000000"));
+    }
+
+    @Test
     void partialAddReplayOnlySchedulesMissingColumnsAndRejectsDrift() throws SQLException {
         MysqlConnector connector = new MysqlConnector();
         JdbcContext jdbc = mock(JdbcContext.class);

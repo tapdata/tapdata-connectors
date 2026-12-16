@@ -156,6 +156,37 @@ public class MySQLConnectorIT extends TpccConnectorIT {
     }
 
     @Test
+    @UnderTest(value = "newField", requiresVerifier = true)
+    void replayDecimalWithScaledDefault() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name) + " (ID BIGINT PRIMARY KEY)");
+        TapField field = new TapField("C2", "decimal(20,8)");
+        field.setNullable(true);
+        field.setDefaultValue("123");
+        TapNewFieldEvent add = new TapNewFieldEvent().field(field);
+        add.setTableId(name);
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        execute("INSERT INTO " + qualified(name) + " (ID) VALUES (1)");
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SHOW COLUMNS FROM " + qualified(name) + " LIKE 'C2'")) {
+            assertTrue(rows.next());
+            assertEquals("decimal(20,8)", rows.getString("Type"));
+            assertEquals("YES", rows.getString("Null"));
+            assertEquals("123.00000000", rows.getString("Default"));
+        }
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        field.setDefaultValue("124");
+        IllegalStateException conflict = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> functions().getNewFieldFunction().newField(nodeContext(), add));
+        assertEquals("Conflicting target column " + name + ".C2", conflict.getMessage());
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SELECT C2 FROM " + qualified(name) + " WHERE ID=1")) {
+            assertTrue(rows.next());
+            assertEquals(new BigDecimal("123.00000000"), rows.getBigDecimal(1));
+        }
+    }
+
+    @Test
     @UnderTest(value = "discoverSchema", requiresVerifier = true)
     @UnderTest(value = "batchRead", requiresVerifier = true)
     @UnderTest(value = "writeRecord", requiresVerifier = true)
