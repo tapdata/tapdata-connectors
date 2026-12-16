@@ -18,10 +18,8 @@ class StreamLoadRedirectTest {
     private static final byte[] DATA = "[{\"id\":1}]".getBytes(StandardCharsets.UTF_8);
 
     private ReplayableStreamLoadEntity entity(StreamLoadDiagnostics d) throws Exception {
-        RecordStream stream = new RecordStream(1024, 3);
-        stream.startInput();
+        DorisBatch stream = new DorisBatch(1024, new JsonSerializer());
         stream.write(DATA);
-        stream.endInput();
         return new ReplayableStreamLoadEntity(stream, d);
     }
 
@@ -113,25 +111,22 @@ class StreamLoadRedirectTest {
 
     @Test
     void redirectResponseIsNeverLoadSuccess() throws Exception {
-        DorisStreamLoader loader = org.mockito.Mockito.mock(DorisStreamLoader.class,
-                org.mockito.Mockito.CALLS_REAL_METHODS);
         CloseableHttpResponse response = org.mockito.Mockito.mock(CloseableHttpResponse.class);
         org.mockito.Mockito.when(response.getStatusLine()).thenReturn(
                 new org.apache.http.message.BasicStatusLine(org.apache.http.HttpVersion.HTTP_1_1, 307, "Temporary Redirect"));
         assertThrows(io.tapdata.connector.doris.streamload.exception.DorisRetryableException.class,
-                () -> loader.handlePreCommitResponse(response));
+                () -> DorisStreamLoader.validateImport(response, 1));
     }
 
     @Test
-    void snapshotCrossesBuffersAndDrainsEndMarkerForNextBatch() throws Exception {
-        RecordStream stream = new RecordStream(1024, 3);
+    void snapshotSpansSegmentsAndSupportsNextBatch() throws Exception {
+        DorisBatch stream = new DorisBatch(1024, new JsonSerializer());
         byte[] data = new byte[1500];
         new Random(1).nextBytes(data);
         for (int i = 0; i < 2; i++) {
-            stream.setContentLength(0);
-            stream.startInput();
-            stream.write(data);
-            stream.endInput();
+            stream.clear();
+            stream.write(Arrays.copyOfRange(data, 0, 1000));
+            stream.write(Arrays.copyOfRange(data, 1000, data.length));
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             new ReplayableStreamLoadEntity(stream, new StreamLoadDiagnostics()).writeTo(out);
             assertArrayEquals(data, out.toByteArray());
@@ -207,10 +202,8 @@ class StreamLoadRedirectTest {
         org.springframework.test.util.ReflectionTestUtils.setField(loader, "tapTable", table);
         org.springframework.test.util.ReflectionTestUtils.setField(loader, "dataColumns",
                 new java.util.concurrent.atomic.AtomicReference<>(Collections.emptySet()));
-        RecordStream stream = (RecordStream) org.springframework.test.util.ReflectionTestUtils.getField(loader, "recordStream");
-        stream.startInput();
+        DorisBatch stream = (DorisBatch) org.springframework.test.util.ReflectionTestUtils.getField(loader, "recordStream");
         stream.write(DATA);
-        stream.endInput();
         io.tapdata.connector.doris.streamload.exception.StreamLoadException failure = assertThrows(
                 io.tapdata.connector.doris.streamload.exception.StreamLoadException.class, () -> loader.put(table));
         assertSame(protocol, failure.getCause());

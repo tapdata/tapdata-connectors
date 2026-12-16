@@ -1,5 +1,6 @@
 package io.tapdata.connector.doris.streamload;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapdata.connector.doris.DorisJdbcContext;
 import io.tapdata.connector.doris.bean.DorisConfig;
@@ -44,29 +45,40 @@ public class DorisStreamLoader {
 
     private final DorisConfig dorisConfig;
     private final CloseableHttpClient httpClient;
-    private final RecordStream recordStream;
+    private DorisBatch recordStream;
+    private final DorisBatchPlanner planner;
+    private final DorisWriteStats stats;
+    private final DorisWriteCoordinator coordinator;
+    private DorisWriteStats.Call call = new DorisWriteStats.Call();
 
-    private boolean loadBatchFirstRecord;
-    private AtomicInteger lastEventFlag;
+    private volatile boolean closed;
+    private final AtomicInteger lastEventFlag;
     private final AtomicReference<Set<String>> dataColumns;
     private MessageSerializer messageSerializer;
     private TapTable tapTable;
     private final Metrics metrics;
 
     public DorisStreamLoader(DorisJdbcContext dorisJdbcContext, CloseableHttpClient httpClient) {
+        this(dorisJdbcContext, httpClient, new DorisWriteStats());
+    }
+
+    public DorisStreamLoader(DorisJdbcContext dorisJdbcContext, CloseableHttpClient httpClient, DorisWriteStats stats) {
+        this(dorisJdbcContext, httpClient, stats, new DorisWriteCoordinator());
+    }
+
+    public DorisStreamLoader(DorisJdbcContext dorisJdbcContext, CloseableHttpClient httpClient,
+                             DorisWriteStats stats, DorisWriteCoordinator coordinator) {
+        this.coordinator = coordinator;
+        this.stats = stats;
+        this.planner = new DorisBatchPlanner(dorisJdbcContext);
         this.dorisConfig = (DorisConfig) dorisJdbcContext.getConfig();
         this.httpClient = httpClient;
         Integer writeByteBufferCapacity = dorisConfig.getWriteByteBufferCapacity();
-        if (null == writeByteBufferCapacity) {
-            writeByteBufferCapacity = Constants.CACHE_BUFFER_SIZE;
-        } else {
-            writeByteBufferCapacity = writeByteBufferCapacity * 1024;
-        }
-        this.recordStream = new RecordStream(writeByteBufferCapacity, Constants.CACHE_BUFFER_COUNT);
-        this.loadBatchFirstRecord = true;
+        long limit = writeByteBufferCapacity == null ? Constants.CACHE_BUFFER_SIZE : writeByteBufferCapacity * 1024L;
         this.lastEventFlag = new AtomicInteger(0);
         this.dataColumns = new AtomicReference<>();
         initMessageSerializer();
+        this.recordStream = new DorisBatch(limit, messageSerializer);
         this.metrics = new Metrics();
     }
 
@@ -84,12 +96,16 @@ public class DorisStreamLoader {
     }
 
     public void writeRecord(final List<TapRecordEvent> tapRecordEvents, final TapTable table, Consumer<WriteListResult<TapRecordEvent>> writeListResultConsumer) throws Throwable {
+        call = new DorisWriteStats.Call();
+        boolean success = false;
         try {
+            checkRunning();
             TapLogger.debug(TAG, "Batch events length is: {}", tapRecordEvents.size());
             WriteListResult<TapRecordEvent> listResult = writeListResult();
             this.tapTable = table;
             boolean isAgg = DorisTableType.Aggregate.toString().equals(dorisConfig.getUniqueKeyType(table.getId()));
-            for (TapRecordEvent tapRecordEvent : tapRecordEvents) {
+            for (TapRecordEvent tapRecordEvent : planner.plan(tapRecordEvents, table, call)) {
+                checkRunning();
                 byte[] bytes = messageSerializer.serialize(table, tapRecordEvent, isAgg);
                 if (needFlush(tapRecordEvent, bytes.length, isAgg)) {
                     flush(table, listResult);
@@ -100,32 +116,37 @@ public class DorisStreamLoader {
                 writeRecord(bytes);
                 metrics.increase(tapRecordEvent);
             }
-            flush(table, listResult);
+            Long key = tapRecordEvents.size() == 1 && messageSerializer instanceof JsonSerializer
+                    && DorisTableType.Unique.name().equals(dorisConfig.getUniqueKeyType(table.getId()))
+                    ? DorisBatchPlanner.singleKey(table, tapRecordEvents.get(0)) : null;
+            flush(table, listResult, key);
+            checkRunning();
             writeListResultConsumer.accept(listResult);
-        } catch (Throwable e) {
-            recordStream.init();
-            throw e;
+            success = true;
+        } finally {
+            resetBatch();
+            stats.record(tapRecordEvents.size(), call, success);
         }
+    }
+
+    private void resetBatch() {
+        lastEventFlag.set(0);
+        dataColumns.set(null);
+        recordStream.clear();
+        metrics.clear();
     }
 
     public void writeRecord(byte[] record) throws IOException {
-        if (loadBatchFirstRecord) {
-            loadBatchFirstRecord = false;
-        } else {
-            recordStream.write(messageSerializer.lineEnd());
-        }
-        recordStream.write(record);
+        recordStream.addRow(record);
     }
 
     public void startLoad(final TapRecordEvent recordEvent) throws IOException {
-        recordStream.startInput();
         recordStream.write(messageSerializer.batchStart());
         lastEventFlag.set(OperationType.getOperationFlag(recordEvent));
         dataColumns.set(getDataColumns(recordEvent));
-        loadBatchFirstRecord = true;
     }
 
-    private Set<String> getDataColumns(TapRecordEvent recordEvent) {
+    static Set<String> getDataColumns(TapRecordEvent recordEvent) {
         if (recordEvent instanceof TapInsertRecordEvent) {
             return ((TapInsertRecordEvent) recordEvent).getAfter().keySet();
         } else if (recordEvent instanceof TapUpdateRecordEvent) {
@@ -182,6 +203,8 @@ public class DorisStreamLoader {
             TapLogger.debug(TAG, "Stream load start: label={}, endpoint={}, bytes={}, repeatable=true",
                     label, StreamLoadDiagnostics.endpoint(loadUrl), entity.getContentLength());
             diagnostics.phase = "execute";
+            call.loads++;
+            long started = System.nanoTime();
             try (CloseableHttpResponse execute = httpClient.execute(httpPut, context)) {
                 diagnostics.phase = "validate_load_response";
                 RespContent result = handlePreCommitResponse(execute);
@@ -191,6 +214,8 @@ public class DorisStreamLoader {
                     TapLogger.debug(TAG, "Stream load completed: label={}, {}", label, diagnostics);
                 }
                 return result;
+            } finally {
+                call.loadNanos += System.nanoTime() - started;
             }
         } catch (DorisRetryableException e) {
             TapLogger.warn(TAG, "Stream load failed: label={}, failure={}, {}", label, diagnostics.failureSummary(e), diagnostics);
@@ -203,21 +228,35 @@ public class DorisStreamLoader {
     }
 
     public RespContent handlePreCommitResponse(CloseableHttpResponse response) throws Exception {
+        return validateImport(response, recordStream.rows());
+    }
+
+    static RespContent validateImport(CloseableHttpResponse response, int rows) throws Exception {
         final int statusCode = response.getStatusLine().getStatusCode();
         if (statusCode != 200 || response.getEntity() == null) {
             throw new DorisRetryableException("Stream load error: " + response.getStatusLine().toString());
         }
-        String loadResult = EntityUtils.toString(response.getEntity());
-
-        RespContent respContent = OBJECT_MAPPER.readValue(loadResult, RespContent.class);
-        if (!respContent.isSuccess() && !"Publish Timeout".equals(respContent.getStatus())) {
-            if (respContent.getMessage().toLowerCase().contains("too many filtered rows")
-                    || respContent.getMessage().toLowerCase().contains("access denied")) {
-                throw new StreamLoadException("Stream load failed | Error: " + loadResult);
+        JsonNode body = OBJECT_MAPPER.readTree(EntityUtils.toString(response.getEntity()));
+        if (body == null || !body.isObject()) throw new StreamLoadException("Missing Stream Load result");
+        RespContent result = OBJECT_MAPPER.treeToValue(body, RespContent.class);
+        if (!"Success".equals(result.getStatus())) {
+            String message = String.valueOf(result.getMessage()).toLowerCase(Locale.ROOT);
+            if ("Publish Timeout".equals(result.getStatus()) || result.getStatus() == null
+                    || message.contains("too many filtered rows") || message.contains("access denied")) {
+                throw new StreamLoadException("Stream load not confirmed: " + result.getStatus() + " " + result.getMessage());
             }
-            throw new DorisRetryableException(loadResult);
+            throw new DorisRetryableException(result.getMessage());
         }
-        return respContent;
+        if (!matches(body, "NumberTotalRows", rows) || !matches(body, "NumberLoadedRows", rows)
+                || !matches(body, "NumberFilteredRows", 0) || !matches(body, "NumberUnselectedRows", 0)) {
+            throw new StreamLoadException("Doris did not confirm all " + rows + " rows");
+        }
+        return result;
+    }
+
+    private static boolean matches(JsonNode body, String field, long expected) {
+        JsonNode value = body.path(field);
+        return value.isIntegralNumber() && value.canConvertToLong() && value.longValue() == expected;
     }
 
     public RespContent flush(TapTable table) throws DorisRetryableException {
@@ -225,33 +264,51 @@ public class DorisStreamLoader {
     }
 
     public RespContent flush(TapTable table, WriteListResult<TapRecordEvent> listResult) throws DorisRetryableException {
+        return flush(table, listResult, null);
+    }
+
+    private RespContent flush(TapTable table, WriteListResult<TapRecordEvent> listResult, Long key) throws DorisRetryableException {
         // the stream is not started yet, no response to get
         if (lastEventFlag.get() == 0) {
             return null;
         }
         try {
-            recordStream.write(messageSerializer.batchEnd());
-            recordStream.endInput();
-            RespContent respContent = put(table);
+            checkRunning();
+            RespContent respContent = key != null
+                    ? coordinator.send(table, dataColumns.get(), key, recordStream, () -> upload(table))
+                    : upload(table);
+            checkRunning();
             TapLogger.info(TAG, "Execute stream load response: status={}", respContent.getStatus());
             if (null != listResult) {
                 metrics.writeIntoResultList(listResult);
-                metrics.clear();
             }
             return respContent;
         } catch (DorisRetryableException e) {
             throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DorisRuntimeException(e);
         } catch (Exception e) {
             throw new DorisRuntimeException(e);
         } finally {
-            lastEventFlag.set(0);
-            recordStream.setContentLength(0L);
+            resetBatch();
         }
     }
 
-    public void shutdown() {
-        try {
+    private RespContent upload(TapTable table) throws Exception {
+        checkRunning();
+        recordStream.finish();
+        return put(table);
+    }
 
+    private void checkRunning() throws InterruptedException {
+        if (closed) throw new IllegalStateException("Doris loader stopped");
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Doris write interrupted");
+    }
+
+    public void shutdown() {
+        closed = true;
+        try {
             this.httpClient.close();
         } catch (Exception ignored) {
             // Closing the HTTP client is best-effort during loader shutdown.
@@ -271,8 +328,10 @@ public class DorisStreamLoader {
 
     protected boolean needFlush(TapRecordEvent recordEvent, int length, boolean noNeed) {
         int lastEventType = lastEventFlag.get();
-        return lastEventType > 0 && !getDataColumns(recordEvent).equals(dataColumns.get()) && !noNeed
-                || !recordStream.canWrite(length);
+        if (lastEventType > 0 && !noNeed && !getDataColumns(recordEvent).equals(dataColumns.get())) return true;
+        if (recordStream.canWrite(length)) return false;
+        call.capacitySplits++;
+        return true;
     }
 
 
@@ -303,7 +362,22 @@ public class DorisStreamLoader {
         }
     }
 
-    private static class Metrics {
+    // Ownership of a sealed batch is transferred to this worker for a single PUT.
+    void uploadBatch(TapTable table, Set<String> columns, DorisBatch batch) throws Exception {
+        DorisBatch original = recordStream;
+        try {
+            this.tapTable = table;
+            this.dataColumns.set(columns);
+            this.recordStream = batch;
+            upload(table);
+        } finally {
+            recordStream = original;
+            dataColumns.set(null);
+            tapTable = null;
+        }
+    }
+
+    static class Metrics {
         private long insert = 0L;
         private long update = 0L;
         private long delete = 0L;
