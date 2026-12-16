@@ -508,14 +508,70 @@ public class MysqlConnector extends CommonDbConnector {
     }
 
     @Override
+    protected List<String> newField(TapFieldBaseEvent event, TapConnectorContext context) {
+        List<String> sql = super.newField(event, context);
+        if (sql == null || sql.isEmpty()) return sql;
+
+        // A committed ALTER can outlive the source checkpoint. Read the target, not the model cache.
+        TapNewFieldEvent add = (TapNewFieldEvent) event;
+        List<String> pending = new ArrayList<>();
+        String lookup = "SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT, COLUMN_KEY, EXTRA "
+                + "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?";
+        try (Connection connection = jdbcContext.getConnection();
+             PreparedStatement statement = connection.prepareStatement(lookup)) {
+            statement.setString(1, commonDbConfig.getDatabase());
+            statement.setString(2, add.getTableId());
+            for (int i = 0; i < add.getNewFields().size(); i++) {
+                TapField field = add.getNewFields().get(i);
+                statement.setString(3, field.getName());
+                try (ResultSet columns = statement.executeQuery()) {
+                    if (!columns.next()) {
+                        pending.add(sql.get(i));
+                    } else if (!matchesAddedColumn(field, columns) || columns.next()) {
+                        throw new IllegalStateException("Conflicting target column " + add.getTableId() + "." + field.getName());
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify target columns for " + add.getTableId(), e);
+        }
+        return pending.isEmpty() ? null : pending;
+    }
+
+    private boolean matchesAddedColumn(TapField field, ResultSet column) throws SQLException {
+        String type = MysqlUtil.fixDataType(field.getDataType(), version);
+        boolean primary = Boolean.TRUE.equals(field.getPrimaryKey());
+        boolean nullable = !primary && !Boolean.FALSE.equals(field.getNullable());
+        String extra = column.getString("EXTRA");
+        return normalizedType(type).equals(normalizedType(column.getString("COLUMN_TYPE")))
+                && nullable == "YES".equals(column.getString("IS_NULLABLE"))
+                && primary == "PRI".equals(column.getString("COLUMN_KEY"))
+                && Objects.equals(Objects.toString(field.getDefaultValue(), null), column.getString("COLUMN_DEFAULT"))
+                && Objects.toString(field.getComment(), "").equals(column.getString("COLUMN_COMMENT"))
+                && (extra.isEmpty() || ("DEFAULT_GENERATED".equals(extra) && field.getDefaultFunction() != null));
+    }
+
+    private static String normalizedType(String type) {
+        // Preserve case and whitespace in quoted ENUM/SET members.
+        if (type.contains("'")) return type;
+        return type.trim().toLowerCase(Locale.ROOT).replaceAll(", *", ",")
+                .replaceFirst("^(tinyint|smallint|mediumint|int|bigint)\\([0-9]+\\)(?!.*zerofill)", "$1");
+    }
+
+    @Override
     protected TapField makeTapField(TapTable table, DataMap dataMap) {
         TapField field = makeTapField(dataMap);
+        // Discovery builds the field map from scratch. Reset both key formats once before its first field.
+        if (table.getTableAttr() != null && (table.getNameFieldMap() == null || table.getNameFieldMap().isEmpty())) {
+            table.getTableAttr().keySet().removeIf(key -> key.startsWith("mysql.collation.") || key.startsWith("mysqlCollation_"));
+        }
         String collation = dataMap.getString("columnCollation");
         if (collation != null) {
             if (table.getTableAttr() == null) {
                 table.setTableAttr(new HashMap<>());
             }
-            table.getTableAttr().put("mysql.collation." + field.getName(), collation);
+            table.getTableAttr().remove("mysql.collation." + field.getName());
+            table.getTableAttr().put(MysqlMaker.columnCollationKey(field.getName()), collation);
         }
         return field;
     }

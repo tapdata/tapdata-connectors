@@ -47,6 +47,12 @@ public class MysqlMaker implements SqlMaker {
     protected Boolean createAutoInc = false;
     protected Boolean applyDefault = false;
 
+    // Model history is persisted as a MongoDB document. Column names may themselves contain dots.
+    public static String columnCollationKey(String column) {
+        return "mysqlCollation_" + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(column.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     @Override
     public String[] createTable(TapConnectorContext tapConnectorContext, TapCreateTableEvent tapCreateTableEvent, String version) throws Throwable {
         TapTable tapTable = tapCreateTableEvent.getTable();
@@ -61,8 +67,13 @@ public class MysqlMaker implements SqlMaker {
                     } catch (Exception e) {
                         TapLogger.warn(TAG, e.getMessage());
                     }
-                    Object collation = tapTable.getTableAttr() == null ? null
-                            : tapTable.getTableAttr().get("mysql.collation." + field.getName());
+                    Object collation = null;
+                    if (tapTable.getTableAttr() != null) {
+                        collation = tapTable.getTableAttr().get(columnCollationKey(field.getName()));
+                        if (collation == null) {
+                            collation = tapTable.getTableAttr().get("mysql.collation." + field.getName());
+                        }
+                    }
                     return createTableAppendField(field, collation);
                 })
                 .collect(Collectors.joining(",\n"));
