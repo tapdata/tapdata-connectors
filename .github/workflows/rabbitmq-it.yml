@@ -103,7 +103,7 @@ jobs:
         working-directory: connectors/rabbitmq-connector
         run: mvn -B -Prabbitmq-it -DskipITs=false test-compile failsafe:integration-test failsafe:verify
 
-      - name: Verify all five cases ran
+      - name: Verify all six RabbitMQ Schema cases passed
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -112,9 +112,21 @@ jobs:
           report = Path("connectors/rabbitmq-connector/target/failsafe-reports/TEST-io.tapdata.connector.rabbitmq.RabbitmqSchemaIT.xml")
           suite = ElementTree.parse(report).getroot()
           cases = suite.findall("testcase")
-          if len(cases) != 5 or any(case.find(state) is not None for case in cases for state in ("failure", "error", "skipped")):
-              raise SystemExit("Expected all five RabbitmqSchemaIT cases to pass")
+          expected = {
+              "discoversAndSamplesAllQueues",
+              "limitsDiscoveryToConfiguredExistingQueue",
+              "declaresConfiguredQueueWhenItDoesNotExist",
+              "acceptsAnEmptyQueueList",
+              "rejectsManagementAccessDeniedWithoutCreatingQueues",
+              "keepsNonJsonQueueAndRequeuesSamplesAcrossBatches",
+          }
+          actual = {case.attrib["name"] for case in cases}
+          if actual != expected or len(cases) != len(expected):
+              raise SystemExit(f"Unexpected RabbitmqSchemaIT cases: {len(cases)} results, "
+                               f"missing={expected - actual}, extra={actual - expected}")
           for case in cases:
+              if any(case.find(state) is not None for state in ("failure", "error", "skipped")):
+                  raise SystemExit(f"RabbitmqSchemaIT did not pass: {case.attrib['name']}")
               print("PASS", case.attrib["name"])
           PY
 
