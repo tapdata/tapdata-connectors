@@ -118,7 +118,14 @@ public final class DorisAsyncWriter implements AutoCloseable {
             if (closed) loader.shutdown();
             return loader;
         });
-        uploads = Executors.newFixedThreadPool(MAX_UPLOADS, r -> daemon(r, "doris-stream-load"));
+        // The pool worker owns its loader across windows. Only that thread can clear its binding.
+        uploads = Executors.newFixedThreadPool(MAX_UPLOADS, workerTask -> daemon(() -> {
+            try {
+                workerTask.run();
+            } finally {
+                uploader.remove();
+            }
+        }, "doris-stream-load"));
         worker = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "doris-window-timer"));
     }
 
