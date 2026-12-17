@@ -21,6 +21,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * no mock or real Doris instance needed.
  */
 public class DorisConnectorCreateTableSqlTest {
+    @Test
+    void timeColumnFitsFractionalSecondsAndSignedDurations() {
+        io.tapdata.entity.codec.TapCodecsRegistry registry = new io.tapdata.entity.codec.TapCodecsRegistry();
+        connector.registerCapabilities(new io.tapdata.pdk.apis.functions.ConnectorFunctions(), registry);
+        org.junit.jupiter.api.Assertions.assertEquals("varchar(32)", registry.getDataTypeByTapType(io.tapdata.entity.schema.type.TapTime.class));
+    }
 
     private DorisConnector connector;
     private DorisConfig config;

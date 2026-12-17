@@ -151,7 +151,7 @@ public class DorisConnector extends CommonDbConnector {
         });
 
         //TapTimeValue, TapDateTimeValue and TapDateValue's value is DateTime, need convert into Date object.
-        codecRegistry.registerFromTapValue(TapTimeValue.class, "varchar(10)", tapValue -> {
+        codecRegistry.registerFromTapValue(TapTimeValue.class, "varchar(32)", tapValue -> {
             if (tapValue != null && tapValue.getValue() != null) {
                 return tapValue.getValue().toTimeStr();
             }
