@@ -300,7 +300,12 @@ public class DorisConnectorIT extends ConnectorIT {
                 assertTrue(gate.awaitBlocked());
                 assertEquals(490, target.results.get());
                 assertTrue(offsets.isEmpty());
+                // The last table can reach the gate before other parallel workers.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (tables.stream().anyMatch(t -> gate.requests(t.getId()) == 0)
+                        && System.nanoTime() < deadline) Thread.sleep(20);
                 for (TapTable table : tables) assertEquals(1, gate.requests(table.getId()));
+                assertTrue(offsets.isEmpty());
             } finally {
                 gate.release();
             }
@@ -309,6 +314,53 @@ public class DorisConnectorIT extends ConnectorIT {
             assertEquals(490L, ((TapCallbackOffset) ack).get("streamOffset"));
             verifyFullRows(tables, "async");
             assertTrue(offsets.isEmpty());
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_collect_while_uploading_and_keep_same_table_parts_ordered() throws Throwable {
+        TapTable first = seeded("slow");
+        TapTable other = seeded("fast");
+        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+        try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), first.getId());
+             Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
+            TapRecordEvent a = update(1, "c1", "one");
+            TapRecordEvent b = update(1, "c2", "two");
+            TapRecordEvent c = update(1, "c1", "three");
+            tag(a, 1);
+            tag(b, 2);
+            tag(c, 3);
+            try {
+                target.write(first, Arrays.asList(a, b));
+                target.write(other, Collections.singletonList(c));
+                target.control(3);
+                assertTrue(gate.awaitBlocked());
+                assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+                    target.write(first, Collections.singletonList(c));
+                    target.control(4);
+                });
+                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (gate.requests(other.getId()) == 0 && System.nanoTime() < limit) Thread.sleep(20);
+                assertEquals(1, gate.requests(other.getId()));
+                assertEquals(1, gate.requests(first.getId()));
+                assertTrue(offsets.isEmpty());
+            } finally {
+                gate.release();
+            }
+            for (long expected = 3; expected <= 4; expected++) {
+                Object ack = offsets.poll(15, TimeUnit.SECONDS);
+                assertTrue(ack instanceof TapCallbackOffset);
+                assertEquals(expected, ((TapCallbackOffset) ack).get("streamOffset"));
+            }
+            assertEquals(3, gate.requests(first.getId()));
+            try (Statement statement = sql.createStatement();
+                 ResultSet rs = statement.executeQuery("SELECT c1,c2 FROM " + first.getId() + " WHERE id=1")) {
+                assertTrue(rs.next());
+                assertEquals("three", rs.getString(1));
+                assertEquals("two", rs.getString(2));
+            }
         }
     }
 
@@ -333,8 +385,18 @@ public class DorisConnectorIT extends ConnectorIT {
             } finally {
                 gate.release();
             }
-            // The worker holds the admission lock until Doris has answered.
-            assertThrows(RuntimeException.class, () -> target.control(101));
+            // Admission stays open until the worker actually receives the rejection.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (true) {
+                try {
+                    target.control(101);
+                } catch (RuntimeException rejected) {
+                    break;
+                }
+                assertTrue(System.nanoTime() < deadline, "Rejection was not propagated");
+                Thread.sleep(20);
+            }
+            assertThrows(RuntimeException.class, () -> target.control(102));
             assertThrows(RuntimeException.class, () -> target.write(table, row));
             assertTrue(offsets.isEmpty());
             assertEquals(1, target.results.get());
@@ -678,6 +740,15 @@ public class DorisConnectorIT extends ConnectorIT {
         public static void main(String[] args) throws Throwable {
             DataMap config = new ObjectMapper().readValue(System.in, DataMap.class);
             DorisConnectorIT fixture = new DorisConnectorIT();
+            if (args.length == 4 && "async".equals(args[3])) {
+                BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+                try (Target target = fixture.new Target(config, args[1], offsets::add)) {
+                    writeTaggedRows(target, partialSchema(args[2]));
+                    if (offsets.poll(45, TimeUnit.SECONDS) == null) throw new AssertionError("No offset");
+                    Files.createFile(Paths.get(args[0], "completed"));
+                }
+                return;
+            }
             Target target = fixture.new Target(config, args[1]);
             if (args.length == 4) {
                 ExecutorService pool = Executors.newFixedThreadPool(10);
@@ -698,7 +769,7 @@ public class DorisConnectorIT extends ConnectorIT {
     void should_replay_after_writer_jvm_is_killed(@TempDir Path work) throws Throwable {
         TapTable table = seeded("crash");
         try (StreamLoadGate gate = gate(table)) {
-            killWriter(work, table, gate, false);
+            killWriter(work, table, gate, "ordered");
         }
         replay(table);
     }
@@ -708,7 +779,7 @@ public class DorisConnectorIT extends ConnectorIT {
     void should_replay_after_killing_a_merged_put(@TempDir Path work) throws Throwable {
         TapTable table = seeded("mergedcrash");
         try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), table.getId(), 0)) {
-            killWriter(work, table, gate, true);
+            killWriter(work, table, gate, "overlap");
         }
         try (StreamLoadGate retry = gate(null); Target fresh = new Target(retry)) {
             for (int id = 1; id <= 10; id++) fresh.write(table, fullRow(id, "parallel"));
@@ -717,17 +788,46 @@ public class DorisConnectorIT extends ConnectorIT {
         }
     }
 
-    private void killWriter(Path work, TapTable table, StreamLoadGate gate, boolean concurrent) throws Exception {
+    private static void writeTaggedRows(Target target, TapTable table) throws Throwable {
+        for (int id = 1; id <= 10; id++) {
+            List<TapRecordEvent> row = fullRow(id, "recovered");
+            tag(row.get(0), id);
+            target.write(table, row);
+        }
+        target.control(10);
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_replay_unconfirmed_async_window_after_process_exit(@TempDir Path work) throws Throwable {
+        TapTable table = seeded("async_crash");
+        try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), table.getId(), 0)) {
+            killWriter(work, table, gate, "async");
+        }
+        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+        try (StreamLoadGate retry = gate(null);
+             Target fresh = new Target(context.getConfig(), retry.address(), offsets::add)) {
+            writeTaggedRows(fresh, table);
+            Object ack = offsets.poll(20, TimeUnit.SECONDS);
+            assertTrue(ack instanceof TapCallbackOffset);
+            assertEquals(10L, ((TapCallbackOffset) ack).get("streamOffset"));
+            assertEquals(1, retry.requests(table.getId()));
+            verifyFullRows(Collections.singletonList(table), "recovered");
+        }
+    }
+
+    private void killWriter(Path work, TapTable table, StreamLoadGate gate, String mode) throws Exception {
         String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
         String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         ProcessBuilder builder = new ProcessBuilder(java, "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "-cp", cp, CrashWriter.class.getName(),
                 work.toString(), gate.address(), table.getId());
-        if (concurrent) builder.command().add("overlap");
+        boolean merged = !"ordered".equals(mode);
+        if (merged) builder.command().add(mode);
         Process child = builder.inheritIO().redirectInput(ProcessBuilder.Redirect.PIPE).start();
         try {
             new ObjectMapper().writeValue(child.getOutputStream(), context.getConfig());
-            if (concurrent) {
+            if (merged) {
                 assertTrue(gate.awaitMerged(), "Child did not send a merged Stream Load");
             } else {
                 assertTrue(gate.awaitBlocked(), "Child did not reach the second Stream Load");
