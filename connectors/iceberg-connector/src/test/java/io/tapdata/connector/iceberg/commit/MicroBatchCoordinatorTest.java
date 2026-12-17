@@ -1,0 +1,68 @@
+package io.tapdata.connector.iceberg.commit;
+
+import io.tapdata.entity.event.TapCallbackOffset;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class MicroBatchCoordinatorTest {
+
+    @Test
+    void triggersBySizeAndByTime() {
+        MicroBatchCoordinator coord = new MicroBatchCoordinator(3, 1000L);
+
+        MicroBatchCoordinator.Decision d1 = coord.acceptCdc("db.t1", 2, Set.of("lane-1"), 100L);
+        assertFalse(d1.shouldCommit());
+        assertFalse(coord.shouldCommit("db.t1", 500L));
+        assertTrue(coord.shouldCommit("db.t1", 1100L));
+
+        MicroBatchCoordinator.Decision d2 = coord.acceptCdc("db.t1", 1, Set.of("lane-1"), 200L);
+        assertTrue(d2.isBySize());
+        assertTrue(d2.shouldCommit());
+    }
+
+    @Test
+    void enforcesMultiTableSharedLaneBarrierAndHeartbeatQueueing() {
+        MicroBatchCoordinator coord = new MicroBatchCoordinator(10, 5000L);
+        TapCallbackOffset off100 = new TapCallbackOffset().streamOffset("100");
+        TapCallbackOffset off101 = new TapCallbackOffset().streamOffset("101");
+        TapCallbackOffset hb102 = new TapCallbackOffset().streamOffset("102");
+
+        // Heartbeat with NO uncommitted data fires immediately
+        TapCallbackOffset hb0 = new TapCallbackOffset().streamOffset("0");
+        MicroBatchCoordinator.CallbackReservation immediateHb = coord.registerControl("lane-1", hb0);
+        assertNotNull(immediateHb);
+        assertEquals("0", immediateHb.getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
+
+        // Table A gets offset 100 on lane-1
+        coord.acceptCdc("db.table_a", 1, Set.of("lane-1"), 10L);
+        coord.reserveCdcOffset("lane-1", off100);
+
+        // Table B gets offset 101 on lane-1
+        coord.acceptCdc("db.table_b", 1, Set.of("lane-1"), 20L);
+        coord.reserveCdcOffset("lane-1", off101);
+
+        // Heartbeat 102 arrives while Table A & B are uncommitted -> MUST queue, NOT fire immediately
+        assertNull(coord.registerControl("lane-1", hb102));
+
+        // Table B commits FIRST -> nothing may be released yet because Table A (offset 100) is uncommitted!
+        MicroBatchCoordinator.CommitTarget targetB = coord.captureCommitTarget("db.table_b");
+        List<MicroBatchCoordinator.CallbackReservation> afterB = coord.markCommitted(targetB);
+        assertTrue(afterB.isEmpty());
+
+        // Table A commits SECOND -> all three (100, 101, 102) release in strict arrival order!
+        MicroBatchCoordinator.CommitTarget targetA = coord.captureCommitTarget("db.table_a");
+        List<MicroBatchCoordinator.CallbackReservation> afterA = coord.markCommitted(targetA);
+        assertEquals(3, afterA.size());
+        assertEquals("100", afterA.get(0).getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
+        assertEquals("101", afterA.get(1).getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
+        assertEquals("102", afterA.get(2).getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
+    }
+}
