@@ -236,17 +236,23 @@
                                         <exclude>**/org/slf4j/**</exclude>
                                     </excludes>
                                 </filter>
-                                <!-- Use the connector's TAP-13254 hint validation override. -->
+                                <!-- Use the connector's pinned Paimon 1.3.2 safety overrides. -->
                                 <filter>
                                     <artifact>org.apache.paimon:paimon-core</artifact>
                                     <excludes>
-                                        <exclude>org/apache/paimon/utils/HintFileUtils.class</exclude>
+                                        <exclude>org/apache/paimon/utils/HintFileUtils*.class</exclude>
                                     </excludes>
                                 </filter>
                                 <filter>
                                     <artifact>org.apache.paimon:paimon-api</artifact>
                                     <excludes>
-                                        <exclude>org/apache/paimon/utils/ThreadUtils</exclude>
+                                        <exclude>org/apache/paimon/utils/ThreadUtils*.class</exclude>
+                                    </excludes>
+                                </filter>
+                                <filter>
+                                    <artifact>org.apache.paimon:paimon-common</artifact>
+                                    <excludes>
+                                        <exclude>org/apache/paimon/fs/AsyncPositionOutputStream*.class</exclude>
                                     </excludes>
                                 </filter>
                             </filters>

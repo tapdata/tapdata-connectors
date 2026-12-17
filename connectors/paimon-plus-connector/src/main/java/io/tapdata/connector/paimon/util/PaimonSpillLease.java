@@ -4,44 +4,57 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
- * Spill 租约的 owner 侧协议（SPEC-paimon-spill-owner-isolation §4.1、§4.3、§4.4）。
+ * Spill 租约的 owner 侧协议（SPEC-paimon-spill-owner-isolation §4.1、§4.3、§4.4 + TLA+ F1/F8 加强）。
  *
  * <pre>
  * &lt;root&gt;/tapdata-paimon-v2/&lt;jvmId&gt;/&lt;tag&gt;-&lt;uuid&gt;/owner.lock   存活证明：owner 进程持有的 POSIX 记录锁
  *                                                  /io/          传给 Paimon IOManager.create 的根
  * </pre>
  *
- * <p>owner 只打开自己以 {@code O_CREAT|O_EXCL} 创建的锁文件（{@link StandardOpenOption#CREATE_NEW}），且只经
- * 该唯一 channel 加锁与释放：JDK {@code FileLock} 文档指出“某些系统上关闭 channel 会释放 JVM 在该文件上的
- * 全部锁”，并建议同一程序只用唯一 channel 加锁。
- * https://docs.oracle.com/javase/8/docs/api/java/nio/channels/FileLock.html
+ * <p>Provision 采用“隐藏 staging 目录加锁 + 锁后 fileKey 复核 + ATOMIC_MOVE 发布”协议：
+ * 1. 先在隐藏名 {@code .staging-<uuid>}（不匹配 {@link #LEASE_NAME}）下建目录并 {@code CREATE_NEW} 锁文件；
+ * 2. 取得 POSIX {@code tryLock()} 后复核路径上的 {@code fileKey} 与建锁前一致（杜绝 F1 跨 JVM 抢锁 unlink
+ *    后仍在孤立 inode 上建 {@code io/} 的永久泄漏）；
+ * 3. 在 staging 目录内创建 {@code io/}，最后用 {@code Files.move(..., ATOMIC_MOVE)} 原子发布为正式 lease 名。
+ * 外部回收者永不会观测到尚未持锁的正式 lease。
  */
 final class PaimonSpillLease {
 
     static final String SUBROOT = "tapdata-paimon-v2";
     static final String LOCK_FILE = "owner.lock";
     static final String IO_DIR = "io";
+    static final String STAGING_PREFIX = ".staging-";
     static final int MAX_PROVISION_ATTEMPTS = 3;
     static final Pattern LEASE_NAME = Pattern.compile(
             "[0-9a-f]{12}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    static final Pattern STAGING_NAME = Pattern.compile(
+            "\\.staging-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+
+    static boolean isReclaimableEntryName(String name) {
+        return LEASE_NAME.matcher(name).matches() || STAGING_NAME.matcher(name).matches();
+    }
 
     /** 仅供测试在 Provision 的竞态窗口插入外部动作；生产使用 {@link #NO_HOOK}。 */
     interface ProvisionHook {
@@ -49,6 +62,9 @@ final class PaimonSpillLease {
         }
 
         default void afterLeaseDirectory(Path lease) throws IOException {
+        }
+
+        default void afterLockFileOpen(Path stagingLockFile, FileChannel channel) throws IOException {
         }
 
         default void afterOwnerLock(Path lease) throws IOException {
@@ -63,6 +79,23 @@ final class PaimonSpillLease {
 
     static final ProvisionHook NO_HOOK = new ProvisionHook() { };
     static final RetireHook NO_RETIRE_HOOK = new RetireHook() { };
+
+    /**
+     * Signals that rollback during provision could not retire one or more already-locked roots.
+     * Callers MUST pin {@link #retainedRoots()} in their stop scope until JVM exit (INV-02).
+     */
+    static final class UnretiredRollbackException extends IOException {
+        private final List<Root> retainedRoots;
+
+        UnretiredRollbackException(String message, Throwable cause, List<Root> retainedRoots) {
+            super(message, cause);
+            this.retainedRoots = Collections.unmodifiableList(new ArrayList<>(retainedRoots));
+        }
+
+        List<Root> retainedRoots() {
+            return retainedRoots;
+        }
+    }
 
     private final String ownerLabel;
     private final String tag;
@@ -80,8 +113,9 @@ final class PaimonSpillLease {
     }
 
     /**
-     * Provision（Spec §4.4）。jvmId 获取失败时在创建任何协议目录之前抛出。任一根失败时，已就绪的根尚未交给
-     * IOManager、没有异步使用者，立即退役后抛出。
+     * Provision（Spec §4.4 + F1/F8）。jvmId 获取失败时在创建任何协议目录之前抛出。任一根失败时，
+     * 已就绪的根立即退役；若任一根退役失败，抛出 {@link UnretiredRollbackException} 携带未退役根，
+     * 由调用方强引用保留至 JVM 退出（INV-02）。
      */
     static PaimonSpillLease provision(List<String> configuredRoots, String ownerLabel, Supplier<String> jvmId,
             PaimonSpillAudit audit, ProvisionHook hook) throws IOException {
@@ -112,11 +146,24 @@ final class PaimonSpillLease {
                     "roots", roots, "rolledBack", provisioned.size(), "tag", tag, "owner", label,
                     "directoryState", roots.stream().map(PaimonLocalDirectories::describe)
                             .collect(java.util.stream.Collectors.toList())), failure);
+            List<Root> unretired = new ArrayList<>();
+            if (failure instanceof UnretiredRollbackException) {
+                unretired.addAll(((UnretiredRollbackException) failure).retainedRoots());
+            }
             for (Root ready : provisioned) {
                 Throwable rollback = ready.retire(PaimonSpillFiles.FILES_DELETE, NO_RETIRE_HOOK);
                 if (rollback != null) {
                     failure.addSuppressed(rollback);
+                    unretired.add(ready);
                 }
+            }
+            if (!unretired.isEmpty()) {
+                if (failure instanceof UnretiredRollbackException) {
+                    throw new UnretiredRollbackException(failure.getMessage(), failure.getCause(), unretired);
+                }
+                throw new UnretiredRollbackException(
+                        "Paimon spill provision rollback failed to retire lock(s); retaining until JVM exit",
+                        failure, unretired);
             }
             throw failure;
         }
@@ -134,46 +181,95 @@ final class PaimonSpillLease {
         Path namespaceDir = subroot.resolve(namespace);
         NoSuchFileException lastRace = null;
         for (int attempt = 1; attempt <= MAX_PROVISION_ATTEMPTS; attempt++) {
-            Path lease = namespaceDir.resolve(tag + "-" + UUID.randomUUID());
-            FileChannel channel;
+            String leaseUuid = UUID.randomUUID().toString();
+            Path staging = namespaceDir.resolve(STAGING_PREFIX + leaseUuid);
+            Path lease = namespaceDir.resolve(tag + "-" + leaseUuid);
+            Path stagingLockFile = staging.resolve(LOCK_FILE);
+            FileChannel channel = null;
+            Object createdFileKey;
             try {
-                Files.createDirectories(namespaceDir);
-                requireRealDirectory(subroot);
-                requireRealDirectory(namespaceDir);
+                ensureRealDirectory(subroot);
+                ensureRealDirectory(namespaceDir);
                 hook.beforeLeaseDirectory(namespaceDir);
-                Files.createDirectory(lease);
-                hook.afterLeaseDirectory(lease);
-                channel = FileChannel.open(lease.resolve(LOCK_FILE),
+                Files.createDirectory(staging);
+                hook.afterLeaseDirectory(staging);
+                channel = FileChannel.open(stagingLockFile,
                         StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                hook.afterLockFileOpen(stagingLockFile, channel);
+                BasicFileAttributes attrs = Files.readAttributes(
+                        stagingLockFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                createdFileKey = attrs.fileKey();
             } catch (NoSuchFileException removedByReclaimer) {
-                // 其他参与者只会 rmdir 空的子根、命名空间或 lease（外部回收者，或本进程刚退役最后一个
-                // lease 的 owner，Spec §4.3）；此时尚无任何资源，换新 leaseId 从头重试。
+                // Required #2 (Round 2): Close already-opened channel if a foreign reclaimer
+                // unlinked stagingLockFile between FileChannel.open() and Files.readAttributes().
+                if (channel != null) {
+                    closeQuietly(channel);
+                }
+                PaimonSpillFiles.removeEmptyDirectory(staging);
                 audit.record(PaimonSpillAudit.Event.PROVISION_RETRY, PaimonSpillAudit.details(
                         "root", root, "attempt", attempt, "reason", "enoent-race"));
                 lastRace = removedByReclaimer;
                 continue;
+            } catch (IOException | RuntimeException | Error openFailure) {
+                if (channel != null) {
+                    closeQuietly(channel);
+                    deleteUnpublishedStagingQuietly(stagingLockFile, staging);
+                }
+                throw openFailure;
             }
             Root provisioned = null;
+            boolean published = false;
             try {
                 FileLock lock = channel.tryLock();
                 if (lock == null) {
-                    IOException contended = new IOException(
-                            "Fresh Paimon spill owner lock is held by another process: " + lease);
-                    audit.record(PaimonSpillAudit.Event.PROVISION_LOCK_HELD, PaimonSpillAudit.details(
-                            "lease", lease), contended);
-                    throw contended;
+                    // External reclaimer briefly raced our newly created .staging-* lock before
+                    // acquire: close channel and retry with a fresh UUID (F1 + #6 safe convergence).
+                    closeQuietly(channel);
+                    audit.record(PaimonSpillAudit.Event.PROVISION_RETRY, PaimonSpillAudit.details(
+                            "root", root, "attempt", attempt, "reason", "staging-lock-contended"));
+                    lastRace = new NoSuchFileException(stagingLockFile.toString());
+                    continue;
                 }
-                provisioned = new Root(root, lease, channel, lock, audit);
-                hook.afterOwnerLock(lease);
+                // F1 防线：持锁后复核锁文件仍在原路径且 fileKey 一致，杜绝在已 unlink inode 上继续建 io/。
+                BasicFileAttributes afterLock;
+                try {
+                    afterLock = Files.readAttributes(
+                            stagingLockFile, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                } catch (NoSuchFileException unlinkedBeforeLock) {
+                    releaseQuietly(lock, channel);
+                    PaimonSpillFiles.removeEmptyDirectory(staging);
+                    audit.record(PaimonSpillAudit.Event.PROVISION_RETRY, PaimonSpillAudit.details(
+                            "root", root, "attempt", attempt, "reason", "lock-unlinked-before-acquire"));
+                    lastRace = unlinkedBeforeLock;
+                    continue;
+                }
+                if (createdFileKey != null && !Objects.equals(createdFileKey, afterLock.fileKey())) {
+                    releaseQuietly(lock, channel);
+                    audit.record(PaimonSpillAudit.Event.PROVISION_RETRY, PaimonSpillAudit.details(
+                            "root", root, "attempt", attempt, "reason", "lock-filekey-changed"));
+                    lastRace = new NoSuchFileException(stagingLockFile.toString());
+                    continue;
+                }
+                provisioned = new Root(root, staging, channel, lock, audit);
                 Files.createDirectory(provisioned.io);
-                return provisioned;
+                publishStagingToLease(staging, lease);
+                published = true;
+                Root publishedRoot = new Root(root, lease, channel, lock, audit);
+                provisioned = publishedRoot;
+                hook.afterOwnerLock(lease);
+                return publishedRoot;
             } catch (IOException | RuntimeException | Error failure) {
                 if (provisioned == null) {
                     closeQuietly(channel);
+                    deleteUnpublishedStagingQuietly(stagingLockFile, staging);
                 } else {
                     Throwable rollback = provisioned.retire(PaimonSpillFiles.FILES_DELETE, NO_RETIRE_HOOK);
                     if (rollback != null) {
                         failure.addSuppressed(rollback);
+                        throw new UnretiredRollbackException(
+                                "Failed to retire Paimon spill lease during provision rollback: "
+                                        + (published ? lease : staging),
+                                failure, Collections.singletonList(provisioned));
                     }
                 }
                 throw failure;
@@ -183,6 +279,32 @@ final class PaimonSpillLease {
                 "root", root, "attempts", MAX_PROVISION_ATTEMPTS), lastRace);
         throw new IOException("Cannot provision a Paimon spill lease under " + root + " after "
                 + MAX_PROVISION_ATTEMPTS + " attempts", lastRace);
+    }
+
+    private static void publishStagingToLease(Path staging, Path lease) throws IOException {
+        try {
+            Files.move(staging, lease, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException fallback) {
+            Files.move(staging, lease);
+        }
+    }
+
+    /**
+     * Ensures {@code directory} exists as a real (non-symlink) directory without following a
+     * pre-existing symlink during creation.
+     */
+    private static void ensureRealDirectory(Path directory) throws IOException {
+        if (Files.isSymbolicLink(directory)) {
+            throw new IOException("Paimon spill protocol directory must be a real directory: " + directory);
+        }
+        if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.createDirectory(directory);
+            } catch (java.nio.file.FileAlreadyExistsException concurrent) {
+                // Re-verified below via NOFOLLOW_LINKS.
+            }
+        }
+        requireRealDirectory(directory);
     }
 
     /** 创建并规范化根目录，按真实路径去重且保持原顺序（Spec D3；Paimon 自身不去重，见 C9）。 */
@@ -231,6 +353,24 @@ final class PaimonSpillLease {
         } catch (IOException ignored) {
             // 新建且未加锁的 channel；失败不影响任何既有锁。
         }
+    }
+
+    private static void releaseQuietly(FileLock lock, FileChannel channel) {
+        try {
+            lock.release();
+        } catch (IOException | RuntimeException ignored) {
+            // Best effort cleanup for unlinked staging lock.
+        }
+        closeQuietly(channel);
+    }
+
+    private static void deleteUnpublishedStagingQuietly(Path lockFile, Path staging) {
+        try {
+            Files.deleteIfExists(lockFile);
+        } catch (IOException | RuntimeException ignored) {
+            // Best effort cleanup of unlocked staging file.
+        }
+        PaimonSpillFiles.removeEmptyDirectory(staging);
     }
 
     String ownerLabel() {

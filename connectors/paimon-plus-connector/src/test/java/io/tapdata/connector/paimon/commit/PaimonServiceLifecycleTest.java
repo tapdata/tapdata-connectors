@@ -85,6 +85,26 @@ class PaimonServiceLifecycleTest {
     }
 
     @Test
+    void stoppingRejectionMustBeChosenUnderTheLifecycleLock() throws Exception {
+        PaimonServiceLifecycle lifecycle = runningLifecycle();
+        IllegalStateException stopping = new IllegalStateException("stopping");
+        java.util.function.Supplier<IllegalStateException> rejection = () -> stopping;
+
+        try (PaimonServiceLifecycle.Ingress ignored = lifecycle.enter("scheduler", rejection)) {
+            assertEquals(1, lifecycle.activeIngressCount());
+        }
+
+        assertTrue(lifecycle.beginStopping());
+        assertSame(stopping,
+                assertThrows(IllegalStateException.class, () -> lifecycle.enter("scheduler", rejection)));
+
+        RuntimeException cause = new RuntimeException("boom");
+        lifecycle.fail(cause);
+        assertSame(cause,
+                assertThrows(RuntimeException.class, () -> lifecycle.enter("scheduler", rejection)));
+    }
+
+    @Test
     void normalConsumerMustNotStartAfterStoppingWinsTheGate() {
         PaimonServiceLifecycle lifecycle = runningLifecycle();
         AtomicBoolean marked = new AtomicBoolean();

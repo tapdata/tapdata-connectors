@@ -25,6 +25,9 @@ public final class PaimonWriteSemanticContract {
     // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/table/PrimaryKeyFileStoreTable.java#L160-L173
     private final RowType rowType;
     private final List<String> targetFields;
+    private final String[] fieldNames;
+    private final org.apache.paimon.types.DataType[] fieldTypes;
+    private final int syntheticHashKeyIndex;
     private final Set<String> nonNullTargetFields;
     private final Set<String> defaultedTargetFields;
     private final Set<String> primaryKeys;
@@ -51,7 +54,23 @@ public final class PaimonWriteSemanticContract {
         this.changelogProducer = Objects.requireNonNull(changelogProducer, "changelogProducer");
         this.fullChangelogRequired = fullChangelogRequired;
         this.rowType = Objects.requireNonNull(rowType, "rowType");
-        this.targetFields = Collections.unmodifiableList(rowType.getFieldNames());
+        List<org.apache.paimon.types.DataField> fields = rowType.getFields();
+        int count = fields.size();
+        String[] names = new String[count];
+        org.apache.paimon.types.DataType[] types = new org.apache.paimon.types.DataType[count];
+        int hashIdx = -1;
+        for (int i = 0; i < count; i++) {
+            org.apache.paimon.types.DataField f = fields.get(i);
+            names[i] = f.name();
+            types[i] = f.type();
+            if ("_hash_key".equals(names[i])) {
+                hashIdx = i;
+            }
+        }
+        this.fieldNames = names;
+        this.fieldTypes = types;
+        this.syntheticHashKeyIndex = hashIdx;
+        this.targetFields = Collections.unmodifiableList(java.util.Arrays.asList(names));
         this.nonNullTargetFields = immutableSet(nonNullTargetFields, "nonNullTargetFields");
         this.defaultedTargetFields = immutableSet(defaultedTargetFields, "defaultedTargetFields");
         this.primaryKeys = immutableSet(primaryKeys, "primaryKeys");
@@ -91,6 +110,22 @@ public final class PaimonWriteSemanticContract {
 
     public List<String> targetFields() {
         return targetFields;
+    }
+
+    public int fieldCount() {
+        return fieldNames.length;
+    }
+
+    public String fieldName(int index) {
+        return fieldNames[index];
+    }
+
+    public org.apache.paimon.types.DataType fieldType(int index) {
+        return fieldTypes[index];
+    }
+
+    public int syntheticHashKeyIndex() {
+        return syntheticHashKeyIndex;
     }
 
     public Set<String> nonNullTargetFields() {

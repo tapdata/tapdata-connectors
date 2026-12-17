@@ -175,6 +175,7 @@ class PaimonServiceTableDdlCacheInvalidationTest {
         when(physicalTable.location()).thenReturn(new org.apache.paimon.fs.Path("file:///tmp/paimon-ddl-lock-order"));
         when(physicalTable.location())
                 .thenReturn(new Path("file:/tmp/paimon-b3-cache-publication-test"));
+        when(fixture.catalog.getTable(Identifier.create("default", TABLE_NAME))).thenReturn(physicalTable);
         Method createContext =
                 PaimonService.class.getDeclaredMethod(
                         "getOrCreateTableWriteContext",

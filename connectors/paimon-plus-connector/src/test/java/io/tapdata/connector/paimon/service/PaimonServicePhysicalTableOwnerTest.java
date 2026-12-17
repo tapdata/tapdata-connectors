@@ -66,6 +66,60 @@ import static org.mockito.Mockito.when;
 class PaimonServicePhysicalTableOwnerTest {
 
     @Test
+    void registryMustNotReportTheCallersOwnTokenWhenAnotherMBeanHoldsTheName() throws Exception {
+        javax.management.MBeanServer server = java.lang.management.ManagementFactory.getPlatformMBeanServer();
+        javax.management.ObjectName name = javax.management.ObjectName.getInstance(
+                "io.tapdata.connector.paimon.owners.v1:type=PhysicalTableOwner,hash=\"foreign-owner-name\"");
+        server.registerMBean(
+                new javax.management.modelmbean.RequiredModelMBean(), name);
+        try {
+            assertThrows(IllegalStateException.class,
+                    () -> PaimonJvmPhysicalTableRegistry.activeOwners()
+                            .putIfAbsent("foreign-owner-name", "challenger"),
+                    "a caller must never be told it owns a table it could not register");
+        } finally {
+            server.unregisterMBean(name);
+        }
+    }
+
+    @Test
+    void registryRetriesWhenTheForeignOwnerNameDisappearsBetweenAttempts() throws Exception {
+        javax.management.MBeanServer server = java.lang.management.ManagementFactory.getPlatformMBeanServer();
+        javax.management.ObjectName name = javax.management.ObjectName.getInstance(
+                "io.tapdata.connector.paimon.owners.v1:type=PhysicalTableOwner,hash=\"vanishing-owner-name\"");
+        AtomicInteger inspections = new AtomicInteger();
+        javax.management.modelmbean.RequiredModelMBean foreign =
+                new javax.management.modelmbean.RequiredModelMBean() {
+                    @Override
+                    public javax.management.MBeanInfo getMBeanInfo() {
+                        // registerMBean introspects the bean once, so call 3 belongs to the second read:
+                        // the name vanishes after the first registration collision, before the retry.
+                        if (inspections.incrementAndGet() == 3) {
+                            try {
+                                server.unregisterMBean(name);
+                            } catch (Exception failure) {
+                                throw new IllegalStateException(failure);
+                            }
+                        }
+                        return super.getMBeanInfo();
+                    }
+                };
+        server.registerMBean(foreign, name);
+        try {
+            assertNull(PaimonJvmPhysicalTableRegistry.activeOwners()
+                            .putIfAbsent("vanishing-owner-name", "challenger"),
+                    "a transient collision must be retried, not reported as a failure");
+            assertEquals("challenger", PaimonJvmPhysicalTableRegistry.activeOwners().get("vanishing-owner-name"));
+        } finally {
+            try {
+                server.unregisterMBean(name);
+            } catch (javax.management.InstanceNotFoundException ignored) {
+                // already replaced or removed
+            }
+        }
+    }
+
+    @Test
     void sameJvmMustRejectASecondOwnerUntilTheFirstOwnerReleasesTheTable() throws Exception {
         PaimonService first = service();
         PaimonService second = service();
@@ -766,7 +820,10 @@ class PaimonServicePhysicalTableOwnerTest {
         private void assertOwnerRejected() {
             InvocationTargetException rejected = assertThrows(InvocationTargetException.class,
                     () -> register.invoke(second, TABLE_KEY, physicalTable));
-            assertInstanceOf(IllegalStateException.class, rejected.getCause());
+            String rejectedMessage = assertInstanceOf(IllegalStateException.class, rejected.getCause()).getMessage();
+            assertTrue(rejectedMessage.contains("physicalHash="), "the conflict must name the physical table hash");
+            assertTrue(PaimonJvmPhysicalTableRegistry.activeOwners().values().stream()
+                    .anyMatch(rejectedMessage::contains), "the conflict must name the current owner");
         }
 
         private void assertResourcesNotClosed() throws Exception {

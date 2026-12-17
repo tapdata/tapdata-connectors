@@ -246,28 +246,25 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             fixture.writer.compact(fixture.writer.getPartition(rowFactory.apply(0)), 0, true);
             assertTrue(entered.await(10, TimeUnit.SECONDS));
             assertRealSpillStack(io);
-            CountDownLatch prepareUnwound = new CountDownLatch(1);
+            CountDownLatch waitEntered = new CountDownLatch(1);
             fixture.closer = new Thread(() -> {
                 try {
                     fixture.outcome.set(fixture.context.closeForStop(true, phase -> {
-                        if ("WAIT_COMPACTION".equals(phase)) { prepareUnwound.countDown(); }
+                        if ("WAIT_COMPACTION".equals(phase)) { waitEntered.countDown(); }
                     }));
                 } catch (Throwable failure) { fixture.closeFailure.set(failure); }
                 finally { fixture.closeReturned.countDown(); }
             });
             fixture.closer.setDaemon(true); fixture.closer.start();
+            assertTrue(waitEntered.await(3, TimeUnit.SECONDS), "STOP 必须直接进入 WAIT_COMPACTION 并主动取消在途任务");
             long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt cancellation = null;
-            while (cancellation == null && System.nanoTime() < end) {
-                cancellation = controller.pollCancellation();
-                if (cancellation == null) { Thread.sleep(5); }
+            while (!fixture.lifecycle.compactionExecutor().isShutdown() && System.nanoTime() < end) {
+                Thread.sleep(5);
             }
-            assertNotNull(cancellation);
-            cancellation.requestCancellation();
-            assertTrue(prepareUnwound.await(3, TimeUnit.SECONDS), "真实 CompactFutureManager/prepare 必须异常退出");
+            assertTrue(fixture.lifecycle.compactionExecutor().isShutdown(), "STOP 必须立即受控取消在途 Compaction");
             assertFalse(fixture.lifecycle.isTerminated(), "Future 已取消，但真实 Spill 仍在 latch 内");
             assertFalse(((org.apache.paimon.operation.AbstractFileStoreWrite<?>) fixture.writer.getWrite()).writers().isEmpty(),
-                    "不能把取消吞为空结果后内联关闭/移除 bucket writer");
+                    "未取得物理退出前不得内联关闭/移除 bucket writer");
             assertEquals(0, io.closeCount());
             for (File directory : spillingDirsOf(io)) {
                 assertTrue(directory.exists());
@@ -281,7 +278,7 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             assertNull(fixture.closeFailure.get());
             assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED, fixture.outcome.get());
             assertEquals(snapshot, table.latestSnapshot().orElseThrow(AssertionError::new).id());
-            assertEquals(filesBefore, activeFileCount(table), "取消 final attempt 不得提交其 Compaction 文件");
+            assertEquals(filesBefore, activeFileCount(table), "取消 STOP 压缩不得提交其 Compaction 文件");
         }
     }
 
@@ -317,12 +314,8 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             assertEquals(2, ((PaimonCompactionExecutor) fixture.lifecycle.compactionExecutor()).outstandingCount());
             fixture.startClose(true);
             assertTrue(fixture.closePhaseEntered.await(3, TimeUnit.SECONDS));
-            io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt cancellation = null;
-            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (cancellation == null && System.nanoTime() < end) { cancellation = controller.pollCancellation(); if (cancellation == null) { Thread.sleep(5); } }
-            assertNotNull(cancellation); cancellation.requestCancellation();
-            // 给真实 prepare 机会展开：只剩运行中的阻塞 task，queued native Future 已完成取消。
-            end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            // 立即取消排队中的 BucketedAppendCompactManager.FullCompactTask：只剩运行中的阻塞 task。
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
             while (((PaimonCompactionExecutor) fixture.lifecycle.compactionExecutor()).outstandingCount() != 1 && System.nanoTime() < end) { Thread.sleep(5); }
             assertFalse(fixture.lifecycle.isTerminated()); assertEquals(0, io.closeCount());
             assertFalse(((org.apache.paimon.operation.AbstractFileStoreWrite<?>) fixture.writer.getWrite()).writers().isEmpty());
@@ -366,20 +359,17 @@ class PaimonCompactionSpillLifecycleIntegrationTest {
             assertTrue(fixture.closeReturned.await(30L, TimeUnit.SECONDS));
             joinAndAssertStopped(fixture.closer);
             assertNull(fixture.closeFailure.get());
-            assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS, fixture.outcome.get());
+            assertEquals(finalizeCompaction
+                    ? PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED
+                    : PaimonTableWriteContext.StopOutcome.SUCCESS, fixture.outcome.get());
             assertTrue(fixture.lifecycle.compactionExecutor().isTerminated());
             assertTrue(fixture.context.cleanupComplete());
             assertEquals(1, io.closeCount());
 
             Snapshot finalSnapshot = table.latestSnapshot().orElseThrow(AssertionError::new);
-            // 原生 stream commit 保留空 APPEND，再写 COMPACT；纯资源 close 不提交结果。
-            assertEquals(businessSnapshot + (finalizeCompaction ? 2L : 0L), finalSnapshot.id());
-            if (finalizeCompaction) {
-                assertEquals(Snapshot.CommitKind.COMPACT, finalSnapshot.commitKind());
-                assertEquals(1, activeFileCount(table));
-            } else {
-                assertEquals(3, activeFileCount(table));
-            }
+            // 取消停机强制 Compaction 后，STOP 与纯资源 close 均不追加停机专有 COMPACT 快照。
+            assertEquals(businessSnapshot, finalSnapshot.id());
+            assertEquals(3, activeFileCount(table));
         }
     }
 
