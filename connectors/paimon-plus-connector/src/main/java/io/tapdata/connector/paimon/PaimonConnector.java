@@ -177,7 +177,15 @@ public class PaimonConnector extends ConnectorBase {
     public void discoverSchema(TapConnectionContext connectionContext, List<String> tables, 
                                int tableSize, Consumer<List<TapTable>> consumer) throws Throwable {
         List<TapTable> tapTables = paimonService.discoverTables(tables);
-        consumer.accept(tapTables);
+        if (tableSize <= 0 || tapTables.size() <= tableSize) {
+            consumer.accept(tapTables);
+            return;
+        }
+        for (int start = 0; start < tapTables.size();) {
+            int end = start + Math.min(tableSize, tapTables.size() - start);
+            consumer.accept(new ArrayList<>(tapTables.subList(start, end)));
+            start = end;
+        }
     }
 
     /**
