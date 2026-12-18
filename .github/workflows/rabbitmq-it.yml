@@ -66,14 +66,17 @@ jobs:
             --env RABBITMQ_MNESIA_BASE=/var/lib/rabbitmq/mnesia \
             --env RABBITMQ_PID_FILE=/var/lib/rabbitmq/rabbitmq.pid \
             rabbitmq:3.8.34-management
-          if ! timeout 90 bash -c 'until docker exec rabbitmq-it rabbitmq-diagnostics -q check_running; do
-            test "$(docker inspect -f "{{.State.Running}}" rabbitmq-it)" = true || exit 1
-            sleep 2
-          done'; then
+          # Let the broker create its cookie before any Erlang CLI starts.
+          if ! timeout 90 bash -c '
+            until docker exec --user rabbitmq rabbitmq-it test -s /var/lib/rabbitmq/.erlang.cookie &&
+                  docker exec --user rabbitmq rabbitmq-it rabbitmq-diagnostics -q check_running; do
+              test "$(docker inspect -f "{{.State.Running}}" rabbitmq-it)" = true || exit 1
+              sleep 2
+            done'; then
             docker logs rabbitmq-it
             exit 1
           fi
-          version=$(docker exec rabbitmq-it rabbitmq-diagnostics -q server_version)
+          version=$(docker exec --user rabbitmq rabbitmq-it rabbitmq-diagnostics -q server_version)
           echo "RabbitMQ server version: $version"
           test "$version" = 3.8.35
 
@@ -81,12 +84,12 @@ jobs:
           amqp_password=$(openssl rand -hex 24)
           echo "::add-mask::$password"
           echo "::add-mask::$amqp_password"
-          docker exec rabbitmq-it rabbitmqctl add_vhost "$RABBITMQ_IT_VHOST"
-          docker exec rabbitmq-it rabbitmqctl add_user "$RABBITMQ_IT_USER" "$password"
-          docker exec rabbitmq-it rabbitmqctl set_user_tags "$RABBITMQ_IT_USER" management
-          docker exec rabbitmq-it rabbitmqctl add_user "$RABBITMQ_IT_AMQP_ONLY_USER" "$amqp_password"
+          docker exec --user rabbitmq rabbitmq-it rabbitmqctl add_vhost "$RABBITMQ_IT_VHOST"
+          docker exec --user rabbitmq rabbitmq-it rabbitmqctl add_user "$RABBITMQ_IT_USER" "$password"
+          docker exec --user rabbitmq rabbitmq-it rabbitmqctl set_user_tags "$RABBITMQ_IT_USER" management
+          docker exec --user rabbitmq rabbitmq-it rabbitmqctl add_user "$RABBITMQ_IT_AMQP_ONLY_USER" "$amqp_password"
           for user in "$RABBITMQ_IT_USER" "$RABBITMQ_IT_AMQP_ONLY_USER"; do
-            docker exec rabbitmq-it rabbitmqctl set_permissions -p "$RABBITMQ_IT_VHOST" "$user" '.*' '.*' '.*'
+            docker exec --user rabbitmq rabbitmq-it rabbitmqctl set_permissions -p "$RABBITMQ_IT_VHOST" "$user" '.*' '.*' '.*'
           done
           curl --fail --silent --show-error --retry 10 --retry-connrefused \
             --user "$RABBITMQ_IT_USER:$password" "http://$RABBITMQ_IT_HOST:$RABBITMQ_IT_HTTP_PORT/api/overview" \
