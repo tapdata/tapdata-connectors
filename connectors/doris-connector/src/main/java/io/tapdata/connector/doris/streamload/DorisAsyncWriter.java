@@ -150,10 +150,11 @@ public final class DorisAsyncWriter implements AutoCloseable {
             for (TapRecordEvent event : records) {
                 check();
                 byte[] data = serializer.serialize(table, event, aggregate);
-                if (pending.bytes + data.length > batch.maxBytes && pending.rows > 0) seal();
+                if (pending.bytes + data.length > batch.maxBytes && pending.rows > 0) seal("bytes");
                 pending.add(table, DorisStreamLoader.getDataColumns(event), aggregate, data);
                 metrics.increase(event);
-                if (pending.rows >= batch.maxRows || pending.bytes >= batch.maxBytes) seal();
+                if (pending.rows >= batch.maxRows) seal("rows");
+                else if (pending.bytes >= batch.maxBytes) seal("bytes");
             }
             WriteListResult<TapRecordEvent> result = writeListResult();
             metrics.writeIntoResultList(result);
@@ -192,7 +193,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
         try {
             // Keep accepting during a slow upload. Only hard limits and explicit drains block.
             if (inFlight.isDone()) {
-                seal();
+                seal("timer");
             } else {
                 inFlight.thenRunAsync(() -> flushIfCurrent(window), worker);
             }
@@ -203,7 +204,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
 
     // Caller holds the admission monitor. Only one window can submit work, at most batch.maxRows
     // parts. A table belongs to exactly one worker until all of its parts have completed.
-    private void seal() {
+    private void seal(String trigger) {
         awaitUpload();
         if (pending.rows == 0 && pending.positions.isEmpty()) return;
         if (deadline != null) deadline.cancel(false);
@@ -227,10 +228,10 @@ public final class DorisAsyncWriter implements AutoCloseable {
                     }
                     if (window.rows > 0) {
                         TapLogger.info("DorisAsyncWriter", "rows={} tables={} loads={} tableChanges={} "
-                                        + "columnChanges={} capacitySplits={} confirmed={} elapsedMs={}",
+                                        + "columnChanges={} capacitySplits={} confirmed={} elapsedMs={} trigger={} bytes={}",
                                 window.rows, window.tables.size(), window.parts, window.tableChanges,
                                 window.columnChanges, window.capacitySplits, window.positions.size(),
-                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), trigger, window.bytes);
                     }
                 }, uploads).whenComplete((unused, error) -> {
                     if (error != null) fail(error);
@@ -276,7 +277,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
     }
 
     public synchronized void drain() {
-        seal();
+        seal("drain");
         awaitUpload();
     }
 
