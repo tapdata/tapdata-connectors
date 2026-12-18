@@ -9,13 +9,18 @@ import io.tapdata.mongodb.entity.MongoCdcOffset;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import org.bson.BsonDocument;
+import org.bson.BsonBinary;
+import org.bson.BsonInt64;
 import org.bson.BsonString;
 import org.bson.BsonTimestamp;
 import org.bson.RawBsonDocument;
+import org.bson.codecs.BsonDocumentCodec;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.Arguments;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.Collections;
 import java.util.Map;
 import io.tapdata.pdk.core.api.impl.JsonParserImpl;
 import io.tapdata.pdk.core.api.impl.serialize.ObjectSerializableImplV2;
@@ -118,13 +123,58 @@ class MongodbV4StreamReaderTest {
         when(database.runCommand(any())).thenReturn(new Document("$clusterTime",
                 new Document("clusterTime", captured)));
         Object offset = reader.streamOffset(null);
-        ObjectSerializableImplV2 serializer = new ObjectSerializableImplV2();
-        ReflectionTestUtils.setField(serializer, "jsonParser", new JsonParserImpl());
-        Object restored = serializer.toObject(serializer.fromObject(new MongoCdcOffset(null, offset).toOffset()));
-        Object restoredCdc = MongoCdcOffset.fromOffset(restored).getCdcOffset();
+        Object restoredCdc = roundTrip(offset);
         Assertions.assertEquals(offset, restoredCdc);
         Assertions.assertEquals(new BsonTimestamp(captured.getValue() + 1), operationTime(restoredCdc));
         return restoredCdc;
+    }
+
+    private static Object roundTrip(Object offset) {
+        ObjectSerializableImplV2 serializer = new ObjectSerializableImplV2();
+        ReflectionTestUtils.setField(serializer, "jsonParser", new JsonParserImpl());
+        Object restored = serializer.toObject(serializer.fromObject(new MongoCdcOffset(null, offset).toOffset()));
+        return MongoCdcOffset.fromOffset(restored).getCdcOffset();
+    }
+
+    private static BsonDocument token() {
+        return new BsonDocument("_data", new BsonString("8266AABBCC"))
+                .append("_typeBits", new BsonBinary(new byte[]{1, 2, 3}));
+    }
+
+    @Test
+    void shouldPersistPlainBsonForRawCursorTokens() {
+        RawBsonDocument raw = new RawBsonDocument(token(), new BsonDocumentCodec());
+        Object saved = new MongodbV4StreamReader.OffsetEvent(null, raw).getOffset();
+        Assertions.assertEquals(BsonDocument.class, saved.getClass());
+        Assertions.assertEquals(token(), roundTrip(saved));
+    }
+
+    @Test
+    void shouldRestoreLegacyRawTokenAfterPdkRoundTrip() throws Exception {
+        Object restored = roundTrip(new RawBsonDocument(token(), new BsonDocumentCodec()));
+        Assertions.assertTrue(restored instanceof LinkedHashMap);
+        assertReadOffset(restored, token());
+    }
+
+    @Test
+    void shouldRestoreStringDataWithoutLosingOtherBsonFields() throws Exception {
+        Map<String, Object> legacy = new LinkedHashMap<>(token());
+        legacy.put("_data", "8266AABBCC");
+        legacy.put("extra", new BsonInt64(7));
+        assertReadOffset(legacy, token().append("extra", new BsonInt64(7)));
+    }
+
+    @Test
+    void shouldRejectUnrecoverableOffsetsWithoutPrintingTheToken() {
+        Map<String, Object> lossy = new LinkedHashMap<>(token());
+        lossy.put("_typeBits", "secret-token");
+        for (Object invalid : Arrays.asList(Collections.emptyMap(), Collections.singletonMap("_data", 42),
+                Collections.singletonMap("_data", ""), lossy, "secret-token")) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> assertReadOffset(invalid, null));
+            Assertions.assertTrue(error.getMessage().contains("resume token"));
+            assertFalse(error.getMessage().contains("secret-token"));
+        }
     }
 
     static Stream<Arguments> readOffsets() {
@@ -141,8 +191,12 @@ class MongodbV4StreamReaderTest {
 
     @ParameterizedTest
     @MethodSource("readOffsets")
-    @SuppressWarnings("unchecked")
     void shouldApplyCompatibleReadOffset(Object offset) throws Exception {
+        assertReadOffset(offset, offset instanceof BsonDocument ? (BsonDocument) offset : null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertReadOffset(Object offset, BsonDocument expectedToken) throws Exception {
         MongoDatabase database = mock(MongoDatabase.class);
         ChangeStreamIterable<RawBsonDocument> stream = mock(ChangeStreamIterable.class, RETURNS_SELF);
         MongodbV4StreamReader reader = new MongodbV4StreamReader();
@@ -161,7 +215,10 @@ class MongodbV4StreamReaderTest {
         reader.read(mock(TapConnectorContext.class), Arrays.asList("test"), offset, 10,
                 mock(StreamReadConsumer.class));
 
-        if (offset instanceof Map && !(offset instanceof BsonDocument)) {
+        if (expectedToken != null) {
+            verify(stream).startAfter(expectedToken);
+            verify(stream, never()).startAtOperationTime(any());
+        } else if (offset instanceof Map) {
             verify(stream).startAtOperationTime(operationTime(offset));
             verify(stream, never()).startAfter(any());
         } else if (offset instanceof BsonTimestamp) {
@@ -170,9 +227,6 @@ class MongodbV4StreamReaderTest {
         } else if (offset instanceof Integer) {
             verify(stream).startAtOperationTime(new BsonTimestamp((Integer) offset, 0));
             verify(stream, never()).startAfter(any());
-        } else if (offset instanceof BsonDocument) {
-            verify(stream).startAfter((BsonDocument) offset);
-            verify(stream, never()).startAtOperationTime(any());
         } else {
             verify(stream, never()).startAfter(any());
             verify(stream, never()).startAtOperationTime(any());
