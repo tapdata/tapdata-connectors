@@ -36,6 +36,7 @@ public class FtpFileStorage implements TapFileStorage {
     private final Object lifecycleMonitor = new Object();
     private final Set<AutoCloseable> activeStreams = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private long lastActivityNanos = System.nanoTime();
+    private boolean reconnectRequired;
     private volatile boolean destroying;
     private FtpConfig ftpConfig;
     private FTPClient ftpClient;
@@ -92,6 +93,7 @@ public class FtpFileStorage implements TapFileStorage {
             if (!client.setFileType(FTP.BINARY_FILE_TYPE)) {
                 throw new IOException("set ftp binary file type failed: " + client.getReplyString());
             }
+            reconnectRequired = false;
             return client;
         } catch (Throwable throwable) {
             closeClient(client, false);
@@ -424,7 +426,17 @@ public class FtpFileStorage implements TapFileStorage {
             if (isFileExistLocked(path) && !canReplace) {
                 return getFileLocked(path);
             }
-            if (!ftpClient.storeFile(encodeISO(path), inputStream)) {
+            String remote = encodeISO(path);
+            boolean stored;
+            try {
+                stored = ftpClient.storeFile(remote, inputStream);
+            } catch (IOException | RuntimeException failure) {
+                // A failed copy can leave a pending 426 or even a 226 that would fool NOOP.
+                // Discard this connection before the next operation; never replay the upload.
+                reconnectRequired = true;
+                throw failure;
+            }
+            if (!stored) {
                 throw new IOException("save ftp file failed: " + ftpClient.getReplyString());
             }
             return getFileLocked(path);
@@ -602,12 +614,12 @@ public class FtpFileStorage implements TapFileStorage {
         }
         // A callback may reenter on the same thread with a transfer still pending.
         if (!activeStreams.isEmpty()) {
-            if (ftpClient == null || !ftpClient.isConnected()) {
+            if (reconnectRequired || ftpClient == null || !ftpClient.isConnected()) {
                 throw new IOException("FTP connection lost during transfer");
             }
             return;
         }
-        if (!isControlConnectionLive()) {
+        if (reconnectRequired || !isControlConnectionLive()) {
             closeClient(ftpClient, false);
             ftpClient = null;
             if (destroying) {
