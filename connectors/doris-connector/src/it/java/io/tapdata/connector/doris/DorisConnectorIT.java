@@ -223,11 +223,16 @@ public class DorisConnectorIT extends ConnectorIT {
         }
 
         Target(DataMap connection, String address, Consumer<Object> callback) throws Throwable {
+            this(connection, address, callback, null);
+        }
+
+        Target(DataMap connection, String address, Consumer<Object> callback, String cacheMode) throws Throwable {
             DataMap config = DataMap.create();
             config.putAll(connection);
             config.put("dorisHttp", address);
             session = newContext(config, callback);
             prepareContext(session);
+            if (cacheMode != null) session.getNodeContext().getNodeConfig().put("asyncCacheMode", cacheMode);
             session.getConnector().init(session.getNodeContext());
         }
 
@@ -282,11 +287,22 @@ public class DorisConnectorIT extends ConnectorIT {
     @Timeout(180)
     @UnderTest(value = "writeRecord", requiresVerifier = true)
     void should_batch_490_serial_calls_and_confirm_only_after_the_last_table() throws Throwable {
+        verifyAsyncBatch("memory");
+    }
+
+    @Test
+    @Timeout(180)
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_stream_disk_batches_and_confirm_only_after_the_last_table() throws Throwable {
+        verifyAsyncBatch(null);
+    }
+
+    private void verifyAsyncBatch(String cacheMode) throws Throwable {
         List<TapTable> tables = new ArrayList<>();
         for (int i = 0; i < 49; i++) tables.add(seeded("async" + i));
         BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
         try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), tables.get(48).getId());
-             Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
+             Target target = new Target(context.getConfig(), gate.address(), offsets::add, cacheMode)) {
             long position = 0;
             for (int id = 1; id <= 10; id++) {
                 for (TapTable table : tables) {
@@ -803,6 +819,9 @@ public class DorisConnectorIT extends ConnectorIT {
         TapTable table = seeded("async_crash");
         try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), table.getId(), 0)) {
             killWriter(work, table, gate, "async");
+            try (java.util.stream.Stream<Path> files = Files.list(work.resolve("tapdata-doris"))) {
+                assertFalse(files.findAny().isPresent(), "Disk cache left after writer exit");
+            }
         }
         BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
         try (StreamLoadGate retry = gate(null);
@@ -819,7 +838,8 @@ public class DorisConnectorIT extends ConnectorIT {
     private void killWriter(Path work, TapTable table, StreamLoadGate gate, String mode) throws Exception {
         String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
         String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        ProcessBuilder builder = new ProcessBuilder(java, "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        ProcessBuilder builder = new ProcessBuilder(java, "-Djava.io.tmpdir=" + work,
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "-cp", cp, CrashWriter.class.getName(),
                 work.toString(), gate.address(), table.getId());
         boolean merged = !"ordered".equals(mode);

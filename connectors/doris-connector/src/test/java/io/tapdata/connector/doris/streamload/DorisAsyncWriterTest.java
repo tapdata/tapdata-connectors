@@ -12,6 +12,7 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,12 +32,16 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.util.ReflectionTestUtils.getField;
 
 @Timeout(35)
 class DorisAsyncWriterTest {
@@ -46,10 +52,15 @@ class DorisAsyncWriterTest {
     private final CountDownLatch release = new CountDownLatch(1);
     private final TapTable table = table("orders");
     private final DorisConfig config = new DorisConfig();
+    private final ExecutorService handlers = Executors.newFixedThreadPool(3);
+    private final BlockingQueue<String> arrivals = new LinkedBlockingQueue<>();
     private HttpServer server;
     private DorisAsyncWriter writer;
     private volatile boolean block;
     private volatile boolean reject;
+    private volatile long beLimit;
+    private volatile boolean ambiguous;
+    private final List<Integer> loaded = new CopyOnWriteArrayList<>();
 
     private static TapTable table(String id) {
         return new TapTable(id, id).add(new TapField("id", "bigint").primaryKeyPos(1))
@@ -60,14 +71,22 @@ class DorisAsyncWriterTest {
     void setup() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/", this::respond);
+        server.setExecutor(handlers);
         server.start();
         config.setDorisHttp("127.0.0.1:" + server.getAddress().getPort());
         config.setWriteByteBufferCapacity(1);
         config.setUser("test");
         config.setDatabase("test");
+        configure(new DataMap());
+    }
+
+    private void configure(DataMap settings) {
+        if (writer != null) writer.close();
+        config.load(settings);
         DorisJdbcContext jdbc = mock(DorisJdbcContext.class);
         when(jdbc.getConfig()).thenReturn(config);
         TapConnectorContext node = mock(TapConnectorContext.class, RETURNS_DEEP_STUBS);
+        when(node.getNodeConfig()).thenReturn(settings);
         when(node.getFlushOffsetCallback()).thenReturn(offset ->
                 confirmed.add((Long) ((TapCallbackOffset) offset).get("streamOffset")));
         writer = new DorisAsyncWriter(node, jdbc);
@@ -78,17 +97,30 @@ class DorisAsyncWriterTest {
         release.countDown();
         if (writer != null) writer.close();
         if (server != null) server.stop(0);
+        handlers.shutdownNow();
     }
 
     private void respond(HttpExchange request) throws IOException {
         try {
-            int rows = json.readTree(request.getRequestBody()).size();
+            com.fasterxml.jackson.databind.JsonNode data = json.readTree(request.getRequestBody());
+            int rows = data.size();
             sizes.add(rows);
+            arrivals.add(request.getRequestURI().getPath());
             received.countDown();
             if (block && !release.await(20, TimeUnit.SECONDS)) return;
             String result = "{\"Status\":\"Success\",\"NumberTotalRows\":" + rows
                     + ",\"NumberLoadedRows\":" + (reject ? 0 : rows)
                     + ",\"NumberFilteredRows\":0,\"NumberUnselectedRows\":0}";
+            if (beLimit > 0) {
+                long length = Long.parseLong(request.getRequestHeaders().getFirst("Content-Length"));
+                if (length > beLimit) {
+                    result = "{\"Status\":\"Fail\",\"TxnId\":" + (ambiguous ? 42 : -1)
+                            + ",\"NumberTotalRows\":0,\"NumberLoadedRows\":0,\"Message\":\"json body size "
+                            + length + " exceed BE's conf `streaming_load_json_max_mb` " + beLimit + ".\"}";
+                } else {
+                    data.forEach(item -> loaded.add(item.path("id").asInt()));
+                }
+            }
             byte[] bytes = result.getBytes(StandardCharsets.UTF_8);
             request.sendResponseHeaders(200, bytes.length);
             request.getResponseBody().write(bytes);
@@ -122,6 +154,111 @@ class DorisAsyncWriterTest {
     }
 
     @Test
+    void learnsRequestLimitWithoutChangingWindowOrRowOrder() throws Throwable {
+        for (String mode : Arrays.asList("memory", "disk")) {
+            configure(new DataMap().kv("asyncCacheMode", mode));
+            sizes.clear();
+            loaded.clear();
+            beLimit = 128;
+            String value = String.join("", Collections.nCopies(40, "x"));
+            submit(table, row(1, value), row(2, value), row(3, value));
+            writer.control(position(3));
+            writer.drain();
+            assertEquals(3L, confirmed.poll());
+            submit(table, row(4, value), row(5, value));
+            writer.drain();
+            assertEquals(Arrays.asList(3, 1, 1, 1, 1, 1), sizes);
+            assertEquals(Arrays.asList(1, 2, 3, 4, 5), loaded);
+        }
+    }
+
+    @Test
+    void neverSplitsAnAmbiguousRejectionOrConfirmsAnOversizeRow() throws Throwable {
+        beLimit = 100;
+        ambiguous = true;
+        submit(table, row(1, "a"), row(2, String.join("", Collections.nCopies(110, "x"))));
+        writer.control(position(2));
+        assertThrows(DorisRuntimeException.class, writer::drain);
+        assertEquals(Collections.singletonList(2), sizes);
+        assertTrue(confirmed.isEmpty());
+
+        configure(new DataMap().kv("asyncCacheMode", "disk"));
+        ambiguous = false;
+        submit(table, row(1, "a"), row(2, String.join("", Collections.nCopies(110, "x"))));
+        writer.control(position(2));
+        assertThrows(DorisRuntimeException.class, writer::drain);
+        assertEquals(Collections.singletonList(1), loaded);
+        assertTrue(confirmed.isEmpty());
+    }
+
+    @Test
+    void readsByteCountsFromLegacyAndReadableDorisErrors() {
+        for (String message : Arrays.asList(
+                "The size of this batch exceed the max size [1048576]  of json type data  data [ 1200001 ].",
+                "[E-217]json body size 1200001 bytes (1.14 MiB) exceeds the limit of 1048576 bytes (1 MiB) "
+                        + "set by BE's conf streaming_load_json_max_mb.")) {
+            DorisRequestLimit error = assertThrows(DorisRequestLimit.class, () -> DorisRequestLimit.check(message));
+            assertEquals(1048576, error.limit);
+            assertEquals(1200001, error.sent);
+        }
+    }
+
+    @Test
+    void rowLimitCombinesCallsAndCapsConcurrentTableUploads() throws Throwable {
+        config.setWriteByteBufferCapacity(10240);
+        configure(new DataMap().kv("asyncBatchRows", 100).kv("asyncUploadConcurrency", 2)
+                .kv("asyncFlushIntervalMs", 10000));
+        block = true;
+        for (int i = 0; i < 98; i++) submit(table, row(100 + i, null));
+        submit(table("payments"), row(2, null));
+        writer.control(position(2));
+        assertTrue(sizes.isEmpty());
+        submit(table("items"), row(3, null));
+        assertNotNull(arrivals.poll(5, TimeUnit.SECONDS));
+        assertNotNull(arrivals.poll(5, TimeUnit.SECONDS));
+        assertNull(arrivals.poll(500, TimeUnit.MILLISECONDS));
+        assertTrue(confirmed.isEmpty());
+        release.countDown();
+        writer.drain();
+        assertEquals(3, sizes.size());
+        assertTrue(sizes.contains(98));
+        assertEquals(2L, confirmed.poll());
+    }
+
+    @Test
+    void byteLimitSplitsBeforeSecondHalfMiBRowEvenWithLargeTableBuffer() throws Throwable {
+        config.setWriteByteBufferCapacity(10240);
+        configure(new DataMap().kv("asyncBatchSizeMiB", 1).kv("asyncFlushIntervalMs", 10000));
+        char[] chars = new char[512 * 1024];
+        Arrays.fill(chars, 'x');
+        String payload = new String(chars);
+        submit(table, row(1, payload), row(2, payload));
+        assertTrue(received.await(5, TimeUnit.SECONDS));
+        assertEquals(Collections.singletonList(1), sizes);
+        writer.drain();
+        assertEquals(Arrays.asList(1, 1), sizes);
+    }
+
+    @Test
+    void configuredTimerFlushesSmallBatchWithoutExplicitDrain() throws Throwable {
+        configure(new DataMap().kv("asyncFlushIntervalMs", 1000));
+        block = true;
+        // Check the timer independently of HTTP startup and callback latency.
+        synchronized (writer) {
+            submit(table, row(1, null));
+            writer.control(position(1));
+            ScheduledFuture<?> timer = (ScheduledFuture<?>) getField(writer, "deadline");
+            assertNotNull(timer);
+            assertTrue(timer.getDelay(TimeUnit.MILLISECONDS) <= 1000);
+        }
+        assertTrue(received.await(12, TimeUnit.SECONDS), "Timer did not send the batch");
+        assertTrue(confirmed.isEmpty());
+        release.countDown();
+        assertEquals(1L, confirmed.poll(6, TimeUnit.SECONDS));
+        assertEquals(Collections.singletonList(1), sizes);
+    }
+
+    @Test
     void splitsStayLocalUntilDrainAndOnlyLatestControlIsConfirmed() throws Throwable {
         submit(table, row(1, null));
         submit(table, row(2, null), row(3, "a"), row(4, String.join("", Collections.nCopies(1100, "x"))));
@@ -151,7 +288,79 @@ class DorisAsyncWriterTest {
     }
 
     @Test
+    void diskReusesOrderingAndKeepsTheNextWindowSeparate() throws Throwable {
+        configure(new DataMap().kv("asyncCacheMode", "disk").kv("asyncFlushIntervalMs", 1000));
+        block = true;
+        submit(table, row(1, null));
+        submit(table("other"), row(2, null));
+        submit(table, row(3, null));
+        writer.control(position(3));
+        assertTrue(received.await(6, TimeUnit.SECONDS));
+        submit(table, row(4, null));
+        writer.control(position(4));
+        assertTrue(confirmed.isEmpty());
+        release.countDown();
+        writer.drain();
+        assertEquals(Arrays.asList(3L, 4L), new ArrayList<>(confirmed));
+        assertEquals(3, sizes.size());
+        assertEquals(2, Collections.max(sizes).intValue());
+    }
+
+    private FileChannel pendingChannel() {
+        Object file = getField(getField(writer, "pending"), "file");
+        assertNotNull(file);
+        return (FileChannel) getField(file, "channel");
+    }
+
+    @Test
+    void diskFailureReleasesBothWindowsBeforeConnectorStop() throws Throwable {
+        configure(new DataMap().kv("asyncCacheMode", "disk").kv("asyncBatchRows", 2));
+        block = true;
+        reject = true;
+        submit(table, row(1, null));
+        FileChannel uploading = pendingChannel();
+        writer.control(position(1));
+        submit(table, row(2, null));
+        assertTrue(received.await(6, TimeUnit.SECONDS));
+        submit(table, row(3, null));
+        FileChannel collecting = pendingChannel();
+        assertTrue(uploading.isOpen() && collecting.isOpen());
+        release.countDown();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while ((uploading.isOpen() || collecting.isOpen()) && System.nanoTime() < deadline) Thread.sleep(10);
+        assertFalse(uploading.isOpen());
+        assertFalse(collecting.isOpen());
+        assertTrue(confirmed.isEmpty());
+        assertThrows(DorisRuntimeException.class, writer::drain);
+    }
+
+    @Test
+    void truncatedDiskWindowFailsDrainAndClosesImmediately() throws Throwable {
+        configure(new DataMap().kv("asyncCacheMode", "disk"));
+        submit(table, row(1, null));
+        writer.control(position(1));
+        FileChannel file = pendingChannel();
+        file.truncate(0);
+        assertThrows(java.io.UncheckedIOException.class, writer::drain);
+        assertFalse(file.isOpen());
+        assertThrows(DorisRuntimeException.class, () -> writer.control(position(2)));
+        assertTrue(confirmed.isEmpty());
+        assertTrue(sizes.isEmpty());
+    }
+
+    @Test
+    void diskRejectionDoesNotConfirm() throws Throwable {
+        configure(new DataMap().kv("asyncCacheMode", "disk"));
+        assertRejection();
+    }
+
+    @Test
     void incompleteImportPreventsAllLaterAcknowledgements() throws Throwable {
+        configure(new DataMap().kv("asyncCacheMode", "memory"));
+        assertRejection();
+    }
+
+    private void assertRejection() throws Throwable {
         reject = true;
         submit(table, row(1, null));
         writer.control(position(1));
@@ -223,8 +432,10 @@ class DorisAsyncWriterTest {
     @Test
     void closeCancelsPendingWorkAndRejectsNewPositions() throws Throwable {
         submit(table, row(1, null));
+        FileChannel file = pendingChannel();
         writer.control(position(1));
         writer.close();
+        assertFalse(file.isOpen());
         assertThrows(IllegalStateException.class, () -> writer.control(position(2)));
         assertTrue(sizes.isEmpty());
         assertTrue(confirmed.isEmpty());
