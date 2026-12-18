@@ -165,9 +165,10 @@ public class DorisStreamLoader {
             // add the DORIS_DELETE_SIGN at the end of the column
             columns.add(Constants.DORIS_DELETE_SIGN);
             HttpPutBuilder putBuilder = new HttpPutBuilder();
-            ReplayableStreamLoadEntity entity = batch == null
-                    ? new ReplayableStreamLoadEntity(recordStream, diagnostics)
-                    : new ReplayableStreamLoadEntity(batch.body(), diagnostics);
+            org.apache.http.HttpEntity entity;
+            if (batch == null) entity = new ReplayableStreamLoadEntity(recordStream, diagnostics);
+            else if (batch.disk != null) entity = batch.disk.request(diagnostics);
+            else entity = new ReplayableStreamLoadEntity(batch.body(), diagnostics);
             putBuilder.setUrl(loadUrl)
                     // 前端表单传出来的值和tdd json加载的值可能有差别，如前端传的pwd可能是null，tdd的是空字符串
                     .baseAuth(dorisConfig.getUser(), dorisConfig.getPassword())
@@ -239,6 +240,10 @@ public class DorisStreamLoader {
         if (body == null || !body.isObject()) throw new StreamLoadException("Missing Stream Load result");
         RespContent result = OBJECT_MAPPER.treeToValue(body, RespContent.class);
         if (!"Success".equals(result.getStatus())) {
+            if ("Fail".equals(result.getStatus()) && matches(body, "TxnId", -1)
+                    && matches(body, "NumberTotalRows", 0) && matches(body, "NumberLoadedRows", 0)) {
+                DorisRequestLimit.check(result.getMessage());
+            }
             throw new StreamLoadException("Stream load not confirmed: " + result.getStatus());
         }
         if (!matches(body, "NumberTotalRows", rows) || !matches(body, "NumberLoadedRows", rows)

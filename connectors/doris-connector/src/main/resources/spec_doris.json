@@ -536,10 +536,35 @@
             }
           ]
         },
+        "asyncCacheMode": {
+          "type": "string",
+          "title": "${asyncCacheMode}",
+          "default": "disk",
+          "x-index": 9,
+          "x-decorator": "FormItem",
+          "x-decorator-props": {
+            "tooltip": "${asyncCacheModeTip}"
+          },
+          "x-component": "Select",
+          "enum": [
+            {"label": "${asyncCacheMemory}", "value": "memory"},
+            {"label": "${asyncCacheDisk}", "value": "disk"}
+          ],
+          "x-reactions": {
+            "dependencies": ["$inputs", ".asyncBatchSizeMiB"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? 'visible' : 'hidden'}}",
+                "disabled": "{{$deps[1] > 128 && $self.value !== 'memory'}}"
+              }
+            }
+          },
+          "apiServerKey": "node_asyncCacheMode"
+        },
         "asyncBatchRows": {
           "required": false,
           "type": "int",
-          "x-index": 9,
+          "x-index": 10,
           "title": "${asyncBatchRows}",
           "default": 10000,
           "minimum": 1,
@@ -568,16 +593,16 @@
         "asyncBatchSizeMiB": {
           "required": false,
           "type": "int",
-          "x-index": 10,
+          "x-index": 11,
           "title": "${asyncBatchSizeMiB}",
           "default": 64,
           "minimum": 1,
-          "maximum": 256,
+          "maximum": 2048,
           "x-decorator": "FormItem",
           "x-component": "InputNumber",
           "x-component-props": {
             "min": 1,
-            "max": 256,
+            "max": 2048,
             "step": 1,
             "precision": 0
           },
@@ -585,8 +610,11 @@
             "tooltip": "${asyncBatchSizeMiBTip}"
           },
           "x-reactions": {
-            "dependencies": ["$inputs"],
+            "dependencies": ["$inputs", ".asyncCacheMode"],
             "fulfill": {
+              "schema": {
+                "x-component-props.max": "{{$deps[1] === 'memory' ? 128 : 2048}}"
+              },
               "state": {
                 "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
               }
@@ -597,7 +625,7 @@
         "asyncFlushIntervalMs": {
           "required": false,
           "type": "int",
-          "x-index": 11,
+          "x-index": 12,
           "title": "${asyncFlushIntervalMs}",
           "default": 5000,
           "minimum": 1000,
@@ -626,7 +654,7 @@
         "asyncUploadConcurrency": {
           "required": false,
           "type": "int",
-          "x-index": 12,
+          "x-index": 13,
           "title": "${asyncUploadConcurrency}",
           "default": 12,
           "minimum": 1,
@@ -677,10 +705,14 @@
       "writeByteBufferCapacity": "Write buffer capacity(KB)",
       "applyDefault": "Apply default value",
       "applyDefaultTooltip": "When the switch is turned on, the default value will be applied to the target. If there are unadapted functions or expressions, it may cause an error",
+      "asyncCacheMode": "Async cache mode",
+      "asyncCacheMemory": "Memory",
+      "asyncCacheDisk": "Local disk",
+      "asyncCacheModeTip": "Local disk (default) uses temporary files on the engine. Reduce the size to 128 MiB or less before switching to memory.",
       "asyncBatchRows": "Async batch rows",
       "asyncBatchRowsTip": "Rows across all tables. The first row, size or time threshold reached triggers an upload. A low row limit creates many small loads. Range 1–50000, default 10000.",
       "asyncBatchSizeMiB": "Async batch size (MiB)",
-      "asyncBatchSizeMiBTip": "Serialized size across all tables. Allow heap for two batches, upload copies and metadata. The per-table buffer and Doris request limits apply separately. A single row may exceed this threshold. Range 1–256 MiB, default 64.",
+      "asyncBatchSizeMiBTip": "Total serialized data across tables. Memory 1–128 MiB, disk 1–2048 MiB, default 64. Allow space for two batches. Per-table and server request limits apply separately.",
       "asyncFlushIntervalMs": "Async flush interval (ms)",
       "asyncFlushIntervalMsTip": "Delay before requesting an upload. A previous upload may still be running. Short delays increase load frequency. Range 1000–60000 ms, default 5000.",
       "asyncUploadConcurrency": "Stream Load concurrency",
@@ -723,10 +755,14 @@
       "writeByteBufferCapacity": "写入缓冲区容量(KB)",
       "applyDefault": "应用默认值",
       "applyDefaultTooltip": "开关打开时会将默认值应用到目标，如果有未适配的函数或表达式，可能会导致报错",
+      "asyncCacheMode": "异步缓存模式",
+      "asyncCacheMemory": "内存",
+      "asyncCacheDisk": "本地磁盘",
+      "asyncCacheModeTip": "默认使用本地磁盘，缓存文件存放在引擎临时目录。切回内存前请先将攒批容量调至 128 MiB 以内。",
       "asyncBatchRows": "异步攒批行数",
       "asyncBatchRowsTip": "按节点汇总所有表的行数，行数、容量或等待时间任一达到阈值即触发上传。行数过小会产生大量小批次。范围 1–50000，默认 10000。",
       "asyncBatchSizeMiB": "异步攒批容量 (MiB)",
-      "asyncBatchSizeMiBTip": "按节点汇总所有表的序列化数据量。请为两批数据、上传副本和元数据预留堆内存。单行可超出阈值。单表缓冲区与 Doris 单请求限制另行生效。范围 1–256 MiB，默认 64。",
+      "asyncBatchSizeMiBTip": "按节点汇总所有表的序列化数据量。内存 1–128 MiB，本地磁盘 1–2048 MiB，默认 64。请为两批数据预留空间。单表缓冲与单请求限制独立生效。",
       "asyncFlushIntervalMs": "异步攒批等待时间 (ms)",
       "asyncFlushIntervalMsTip": "到期触发上传，上一批仍在上传时需等待。时间越短，提交越频繁。范围 1000–60000 ms，默认 5000。",
       "asyncUploadConcurrency": "Stream Load 并发数",
@@ -769,10 +805,14 @@
       "writeByteBufferCapacity": "寫入緩沖區容量(KB)",
       "applyDefault": "應用默認值",
       "applyDefaultTooltip": "開關打開時會將默認值應用到目標，如果有未適配的函數或表達式，可能會導致報錯",
+      "asyncCacheMode": "非同步快取模式",
+      "asyncCacheMemory": "記憶體",
+      "asyncCacheDisk": "本機磁碟",
+      "asyncCacheModeTip": "預設使用本機磁碟，快取檔案存放在引擎暫存目錄。切回記憶體前請先將批次容量調至 128 MiB 以內。",
       "asyncBatchRows": "非同步批次行數",
       "asyncBatchRowsTip": "按節點彙總所有資料表的行數，行數、容量或等待時間任一達到閾值即觸發上傳。行數過小會產生大量小批次。範圍 1–50000，預設 10000。",
       "asyncBatchSizeMiB": "非同步批次容量 (MiB)",
-      "asyncBatchSizeMiBTip": "按節點彙總所有資料表的序列化資料量。請為兩批資料、上傳副本和中繼資料預留堆積記憶體。單列可超出閾值。單表緩衝區與 Doris 單次請求限制另行生效。範圍 1–256 MiB，預設 64。",
+      "asyncBatchSizeMiBTip": "按節點彙總所有資料表的序列化資料量。記憶體 1–128 MiB，本機磁碟 1–2048 MiB，預設 64。請為兩批資料預留空間。單表緩衝與單次請求限制獨立生效。",
       "asyncFlushIntervalMs": "非同步批次等待時間 (ms)",
       "asyncFlushIntervalMsTip": "到期觸發上傳，上一批仍在上傳時需等待。時間越短，提交越頻繁。範圍 1000–60000 ms，預設 5000。",
       "asyncUploadConcurrency": "Stream Load 並行數",
