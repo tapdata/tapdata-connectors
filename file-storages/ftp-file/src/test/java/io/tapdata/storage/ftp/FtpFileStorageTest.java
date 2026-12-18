@@ -284,6 +284,37 @@ class FtpFileStorageTest {
         assertEquals(java.util.concurrent.atomic.AtomicBoolean.class, closed.getType());
     }
 
+    @Test
+    void noProbeWhileStreamIsActiveAndNoReconnectAfterDestroy() throws Exception {
+        try (InputStream stream = storage.readFile("/source.txt")) {
+            setField(storage, "lastActivityNanos", System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+            storage.getFile("/source.txt");
+            assertEquals(0, client.probes);
+            client.connected = false;
+            assertThrows(IOException.class, () -> storage.getFile("/source.txt"));
+            client.connected = true;
+        }
+        storage.destroy();
+        assertThrows(IOException.class, () -> storage.getFile("/source.txt"));
+    }
+
+    @Test
+    void probesOnlyOnceAfterIdle() throws Exception {
+        setField(storage, "lastActivityNanos", System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+        storage.getFile("/source.txt");
+        storage.getFile("/source.txt");
+        assertEquals(1, client.probes);
+    }
+
+    @Test
+    void doesNotReplayFailedUpload() throws Exception {
+        try (InputStream input = new ByteArrayInputStream(new byte[]{1, 2})) {
+            assertThrows(IOException.class, () -> storage.saveFile("/target", input, true));
+            assertEquals(1, client.uploads);
+            assertEquals(1, input.available());
+        }
+    }
+
     private static void setField(Object target, String name, Object value) throws Exception {
         Field field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);
@@ -291,6 +322,23 @@ class FtpFileStorageTest {
     }
 
     private static final class RecordingFtpClient extends FTPClient {
+        private boolean connected = true;
+        private int probes;
+        private int uploads;
+
+        @Override
+        public boolean sendNoOp() {
+            probes++;
+            return true;
+        }
+
+        @Override
+        public boolean storeFile(String remote, InputStream input) throws IOException {
+            uploads++;
+            input.read();
+            throw new IOException("connection lost during transfer");
+        }
+
         private boolean completePendingCommandCalled;
         private boolean blockCompletePendingCommand;
         private boolean disconnectCalled;
@@ -394,7 +442,7 @@ class FtpFileStorageTest {
 
         @Override
         public boolean isConnected() {
-            return true;
+            return connected;
         }
     }
 }
