@@ -21,6 +21,7 @@ import io.tapdata.it.performance.PerformanceAdapter;
 import io.tapdata.it.support.TestStateMap;
 import io.tapdata.it.tpcc.TpccAdapter;
 import io.tapdata.it.tpcc.TpccConnectorIT;
+import io.tapdata.mongodb.entity.MongoCdcOffset;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.cdc.CdcBeforeImage;
@@ -31,6 +32,7 @@ import io.tapdata.pdk.apis.entity.cdc.CdcEventEmission;
 import io.tapdata.pdk.apis.entity.cdc.CdcStartPosition;
 import io.tapdata.pdk.apis.entity.cdc.CdcStartPositionKind;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapdata.pdk.apis.functions.connector.source.TimestampToStreamOffsetFunction;
 import io.tapdata.pdk.core.api.impl.JsonParserImpl;
 import io.tapdata.pdk.core.api.impl.serialize.ObjectSerializableImplV2;
 import org.bson.BsonDocument;
@@ -245,8 +247,18 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
         collection().insertOne(new Document("_id", "resume-seed").append("value", "seed"));
         TapTable table = discoverTable();
         registerTable(table);
-        Object savedOffset = currentOffset();
-        collection().insertOne(new Document("_id", "resume-1").append("value", "written-while-stopped"));
+        long runnerNow = System.currentTimeMillis();
+        Object savedOffset = functions().getTimestampToStreamOffsetFunction()
+                .timestampToStreamOffset(nodeContext(), runnerNow);
+        try (ClientSession session = directClient().startSession()) {
+            collection().insertOne(session, new Document("_id", "resume-1").append("value", "written-while-stopped"));
+            BsonTimestamp write = session.getOperationTime();
+            assertNotNull(write, "the replica set must report the insert operation time");
+            int start = (Integer) MongoCdcOffset.fromOffset(savedOffset).getCdcOffset();
+            System.out.printf("[IT] MongoDB boundary: runnerSec=%d startSec=%d writeSec=%d%n",
+                    runnerNow / 1000, start, write.getTime());
+            assertTrue(start <= write.getTime(), "saved timestamp must not skip the first write");
+        }
         Capture capture = startCapture(table, savedOffset);
         try {
             waitForIds(capture, "resume-1");
@@ -678,7 +690,7 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
 
             isolatedConnector.onStart(isolatedContext);
             Object offset = isolatedFunctions.getTimestampToStreamOffsetFunction()
-                    .timestampToStreamOffset(isolatedContext, System.currentTimeMillis());
+                    .timestampToStreamOffset(isolatedContext, null);
 
             capture = new Capture();
             final Capture activeCapture = capture;
@@ -837,6 +849,12 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
         ConnectorFunctions functions = new ConnectorFunctions();
         TapCodecsRegistry codecRegistry = TapCodecsRegistry.create();
         connector.registerCapabilities(functions, codecRegistry);
+        // ConnectorIT supplies the runner's wall clock for "now". Translate that clock
+        // only in this fixture, keeping the real connector's explicit timestamp path.
+        TimestampToStreamOffsetFunction timestampOffset = functions.getTimestampToStreamOffsetFunction();
+        assertNotNull(timestampOffset, "MongoDB must register timestampToStreamOffset");
+        functions.supportTimestampToStreamOffset((node, runnerTime) ->
+                timestampOffset.timestampToStreamOffset(node, runnerTime == null ? null : mongoTime(runnerTime)));
         ConnectorTestContext testContext = ConnectorTestContext.builder()
                 .connector(connector)
                 .nodeContext(nodeContext)
@@ -1020,18 +1038,35 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
     }
 
     private Object currentOffset() throws Throwable {
-        return functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), System.currentTimeMillis());
+        return functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), null);
+    }
+
+    private long mongoTime(long runnerTime) {
+        MongoDatabase db = directClient().getDatabase(context.getConfig().getString("database"));
+        long before = System.currentTimeMillis();
+        Date serverTime = db.runCommand(new Document("isMaster", 1)).getDate("localTime");
+        long after = System.currentTimeMillis();
+        assertNotNull(serverTime, "MongoDB must report localTime");
+        // The sample was taken between before and after. Use the lower bound so
+        // network latency cannot move the start past an immediately following write.
+        System.out.printf("[IT] MongoDB clock: runnerMinusServerMs=[%d,%d]%n",
+                before - serverTime.getTime(), after - serverTime.getTime());
+        return serverTime.getTime() - (after - runnerTime);
     }
 
     private MongoClient client() {
         return MongoClients.create(context.getConfig().getString("uri"));
     }
 
-    private MongoCollection<Document> collection() {
+    private MongoClient directClient() {
         if (directClient == null) {
             directClient = client();
         }
-        return collection(directClient);
+        return directClient;
+    }
+
+    private MongoCollection<Document> collection() {
+        return collection(directClient());
     }
 
     private MongoCollection<Document> collection(MongoClient client) {
