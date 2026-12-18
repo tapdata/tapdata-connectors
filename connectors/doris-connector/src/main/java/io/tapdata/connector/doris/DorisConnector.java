@@ -338,12 +338,62 @@ public class DorisConnector extends CommonDbConnector {
             tapLogger.info("Field ddl handler: {}", sqlList);
             jdbcContext.batchExecute(sqlList);
         } catch (SQLException e) {
-            if (e.getErrorCode() == 1105 && e.getMessage().contains("Nothing is changed")) {
+            if (tapFieldBaseEvent instanceof TapNewFieldEvent && isDuplicateColumn(e)) {
+                try {
+                    if (addedColumnsMatch((TapNewFieldEvent) tapFieldBaseEvent, commonDbConfig.getDatabase(), jdbcContext)) {
+                        tapLogger.warn("Doris ADD COLUMN already applied, verified target columns for table {}",
+                                tapFieldBaseEvent.getTableId());
+                        return;
+                    }
+                } catch (SQLException verificationFailure) {
+                    e.addSuppressed(verificationFailure);
+                }
+            }
+            if (e.getErrorCode() == 1105 && String.valueOf(e.getMessage()).contains("Nothing is changed")) {
                 return;
             }
             exceptionCollector.collectWritePrivileges("execute sqls: " + TapSimplify.toJson(sqlList), Collections.emptyList(), e);
             throw e;
         }
+    }
+
+    static boolean isDuplicateColumn(SQLException error) {
+        return error.getErrorCode() == 1060 || String.valueOf(error.getMessage())
+                .contains("Can not add column which already exists in base table:");
+    }
+
+    static boolean addedColumnsMatch(TapNewFieldEvent event, String database, io.tapdata.common.JdbcContext jdbcContext) throws SQLException {
+        String sql = "DESC `" + database.replace("`", "``") + "`.`"
+                + event.getTableId().replace("`", "``") + "`";
+        Map<String, TapField> pending = new LinkedHashMap<>();
+        for (TapField field : event.getNewFields()) {
+            if (pending.put(DorisDDLSqlGenerator.addedColumnName(field.getName()), field) != null) {
+                return false;
+            }
+        }
+        if (pending.isEmpty()) {
+            return false;
+        }
+        jdbcContext.query(sql, rows -> {
+            while (rows.next()) {
+                String name = rows.getString("Field");
+                TapField field = pending.get(name);
+                if (field != null && matchesColumn(field, rows)) {
+                    pending.remove(name);
+                }
+            }
+        });
+        return pending.isEmpty();
+    }
+
+    private static boolean matchesColumn(TapField field, java.sql.ResultSet rows) throws SQLException {
+        String defaultValue = rows.getString("Default");
+        return field.getDataType().equalsIgnoreCase(rows.getString("Type"))
+                && field.getNullable() != null
+                && (field.getNullable() ? "YES" : "NO").equalsIgnoreCase(rows.getString("Null"))
+                && (Boolean.TRUE.equals(field.getPrimaryKey()) ? "true" : "false").equalsIgnoreCase(rows.getString("Key"))
+                && (field.getDefaultValue() == null ? defaultValue == null
+                        : field.getDefaultValue().toString().equals(defaultValue));
     }
 
     @Override

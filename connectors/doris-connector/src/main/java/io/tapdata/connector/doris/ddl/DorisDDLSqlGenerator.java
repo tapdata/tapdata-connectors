@@ -18,6 +18,14 @@ public class DorisDDLSqlGenerator implements DDLSqlGenerator {
 
     protected static final String ALTER_TABLE_PREFIX = "alter table `%s`.`%s`";
 
+    // NEW_FIELD may carry an already quoted identifier. DESC returns the raw name.
+    public static String addedColumnName(String name) {
+        if (name != null && name.length() >= 2 && name.startsWith("`") && name.endsWith("`")) {
+            return name.substring(1, name.length() - 1).replace("``", "`");
+        }
+        return name;
+    }
+
     @Override
     public List<String> addColumn(CommonDbConfig config, TapNewFieldEvent tapNewFieldEvent) {
         if (null == tapNewFieldEvent) {
@@ -34,9 +42,9 @@ public class DorisDDLSqlGenerator implements DDLSqlGenerator {
         StringBuilder totalSql = new StringBuilder(String.format(ALTER_TABLE_PREFIX, config.getDatabase(), tableId)).append(" add column (");
         totalSql.append(newFields.stream().map(v -> {
             StringBuilder sql = new StringBuilder();
-            String fieldName = v.getName();
+            String fieldName = addedColumnName(v.getName());
             if (StringUtils.isNotBlank(fieldName)) {
-                sql.append(" `").append(fieldName).append("`");
+                sql.append(" `").append(fieldName.replace("`", "``")).append("`");
             } else {
                 throw new RuntimeException("Append add column ddl sql failed, field name is blank");
             }
