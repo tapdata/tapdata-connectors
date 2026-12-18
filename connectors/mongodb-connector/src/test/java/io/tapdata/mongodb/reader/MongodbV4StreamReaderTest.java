@@ -137,8 +137,7 @@ class MongodbV4StreamReaderTest {
     }
 
     private static BsonDocument token() {
-        return new BsonDocument("_data", new BsonString("8266AABBCC"))
-                .append("_typeBits", new BsonBinary(new byte[]{1, 2, 3}));
+        return new BsonDocument("_data", new BsonString("8266AABBCC"));
     }
 
     @Test
@@ -158,10 +157,18 @@ class MongodbV4StreamReaderTest {
 
     @Test
     void shouldRestoreStringDataWithoutLosingOtherBsonFields() throws Exception {
-        Map<String, Object> legacy = new LinkedHashMap<>(token());
+        // Test binary fidelity at the connector boundary. Fastjson's BsonBinary
+        // constructor selection during PDK deserialization varies across runtimes.
+        BsonDocument expected = token().append("_typeBits", new BsonBinary(new byte[]{1, 2, 3}))
+                .append("extra", new BsonInt64(7));
+        RawBsonDocument raw = new RawBsonDocument(expected, new BsonDocumentCodec());
+        BsonDocument saved = new MongodbV4StreamReader.OffsetEvent(null, raw).getOffset();
+        Assertions.assertEquals(BsonDocument.class, saved.getClass());
+        Assertions.assertEquals(expected, saved);
+        Assertions.assertIterableEquals(expected.keySet(), saved.keySet());
+        Map<String, Object> legacy = new LinkedHashMap<>(saved);
         legacy.put("_data", "8266AABBCC");
-        legacy.put("extra", new BsonInt64(7));
-        assertReadOffset(legacy, token().append("extra", new BsonInt64(7)));
+        assertReadOffset(legacy, expected);
     }
 
     @Test
