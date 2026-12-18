@@ -10,14 +10,11 @@ final class DorisBatchOptions {
     final int flushIntervalMs;
     final int uploadConcurrency;
 
-    // These are per-node operating bounds, not server limits. With two windows and
-    // replay buffers, budget up to three payloads plus per-row/column metadata.
-    // Row and byte ceilings use the Doris Kafka connector's batch defaults as a
-    // client budget. The timer spans 1 s to 60 s. Parallelism caps this writer,
-    // not total concurrency across all clients of a BE. Preserve legacy defaults.
+    // The capacity threshold counts serialized bytes across all tables. Allow heap
+    // for both windows, upload copies and metadata. Per-table limits are separate.
     DorisBatchOptions(Map<String, ?> node) {
         maxRows = integer(node, "asyncBatchRows", 10000, 1, 50000);
-        maxBytes = (long) integer(node, "asyncBatchSizeMiB", 64, 1, 100) << 20;
+        maxBytes = (long) integer(node, "asyncBatchSizeMiB", 64, 1, 256) << 20;
         flushIntervalMs = integer(node, "asyncFlushIntervalMs", 5000, 1000, 60000);
         uploadConcurrency = integer(node, "asyncUploadConcurrency", 12, 1, 128);
     }

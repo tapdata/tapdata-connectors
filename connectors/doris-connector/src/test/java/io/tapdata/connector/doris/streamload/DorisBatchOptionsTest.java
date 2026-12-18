@@ -49,12 +49,20 @@ class DorisBatchOptionsTest {
     }
 
     @Test
+    void batchCapacityAcceptsLegacyAndLargerValuesInMiB() {
+        for (int mib : new int[]{100, 101, 128, 256}) {
+            DorisBatchOptions options = new DorisBatchOptions(Collections.singletonMap("asyncBatchSizeMiB", mib));
+            assertEquals(mib * 1024L * 1024L, options.maxBytes);
+        }
+    }
+
+    @Test
     void nodeFormAndRuntimeEnforceTheSameBounds() throws IOException {
         try (InputStream stream = getClass().getResourceAsStream("/spec_doris.json")) {
             assertNotNull(stream);
             JsonNode spec = new ObjectMapper().readTree(stream);
             checkField(spec, "asyncBatchRows", 10000, 1, 50000);
-            checkField(spec, "asyncBatchSizeMiB", 64, 1, 100);
+            checkField(spec, "asyncBatchSizeMiB", 64, 1, 256);
             checkField(spec, "asyncFlushIntervalMs", 5000, 1000, 60000);
             checkField(spec, "asyncUploadConcurrency", 12, 1, 128);
         }
