@@ -10,7 +10,11 @@ final class ReplayableStreamLoadEntity extends ByteArrayEntity {
     private final StreamLoadDiagnostics diagnostics;
 
     ReplayableStreamLoadEntity(RecordStream stream, StreamLoadDiagnostics diagnostics) throws IOException {
-        super(snapshot(stream));
+        this(snapshot(stream), diagnostics);
+    }
+
+    ReplayableStreamLoadEntity(byte[] body, StreamLoadDiagnostics diagnostics) {
+        super(body);
         this.diagnostics = diagnostics;
         setContentEncoding("UTF-8");
         setContentType("application/json");
