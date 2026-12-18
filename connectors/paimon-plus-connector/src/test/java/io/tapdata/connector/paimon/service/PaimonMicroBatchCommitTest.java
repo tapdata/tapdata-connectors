@@ -1,6 +1,8 @@
 package io.tapdata.connector.paimon.service;
 
+import io.tapdata.PDKExCode_10;
 import io.tapdata.connector.paimon.commit.PaimonMicroBatchCoordinator;
+import io.tapdata.connector.paimon.write.PaimonCompactionExecutor;
 
 import io.tapdata.connector.paimon.write.PaimonTableCommitter;
 import io.tapdata.connector.paimon.write.PaimonTableWriteContext;
@@ -16,15 +18,22 @@ import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.logger.Log;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.utils.cache.KVMap;
+import io.tapdata.exception.TapCodeException;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
+import org.apache.paimon.compact.CompactResult;
+import org.apache.paimon.compact.CompactTask;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -163,6 +172,34 @@ class PaimonMicroBatchCommitTest {
         assertEquals(0L, fixture.state().committedGeneration());
         assertEquals(1L, fixture.state().bufferedRecordCount());
         assertTrue(fixture.state().hasPendingCommit());
+    }
+
+    @Test
+    void nativeCompactionFailureBeforeCommitRequestsTaskRestart() throws Exception {
+        Fixture fixture = fixture(1, 30_000);
+        PaimonCompactionExecutor executor = new PaimonCompactionExecutor("default.t");
+        IOException cause = new IOException("native compaction failed");
+        ExecutionException nativeFailure;
+        try {
+            Future<CompactResult> future = executor.submit(new CompactTask(null) {
+                @Override
+                protected CompactResult doCompact() throws Exception {
+                    throw cause;
+                }
+            });
+            nativeFailure = assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
+        when(fixture.strategy.prepareCommit(anyLong())).thenThrow(nativeFailure);
+
+        TapCodeException failure = assertThrows(TapCodeException.class, () -> fixture.write(cdcEvent(1)));
+
+        assertEquals(PDKExCode_10.TASK_RETRY_ONLY, failure.getCode());
+        assertSame(nativeFailure, failure.getCause());
+        verify(fixture.committer, never()).commit(anyLong(), anyList());
+        verify(fixture.committer, never()).filterAndCommit(anyMap());
+        assertEquals(0L, fixture.state().committedGeneration());
     }
 
     private static TapInsertRecordEvent cdcEvent(int id) {
