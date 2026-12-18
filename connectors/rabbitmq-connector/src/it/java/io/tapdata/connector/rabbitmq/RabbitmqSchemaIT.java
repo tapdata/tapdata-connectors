@@ -3,8 +3,10 @@ package io.tapdata.connector.rabbitmq;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.GetResponse;
 import io.tapdata.connector.rabbitmq.config.RabbitmqConfig;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.kit.EmptyKit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,6 +19,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -62,6 +65,35 @@ class RabbitmqSchemaIT {
                 assertTrue(table.getNameFieldMap().containsKey("sampleField"));
             }
         }
+    }
+
+    @Test
+    void keepsNonJsonQueueAndRequeuesSamplesAcrossBatches() throws Throwable {
+        String plain = "not a JSON object";
+        String json = "{\"sampleField\":123}";
+        publishSample(first, plain);
+        publishSample(second, json);
+
+        try (RabbitmqService service = start(config)) {
+            // Discover one queue per batch, without relying on broker enumeration order.
+            Map<String, TapTable> tables = discover(service).stream()
+                    .collect(Collectors.toMap(TapTable::getId, table -> table));
+            assertEquals(new HashSet<>(Arrays.asList(first, second)), tables.keySet());
+            assertEquals(first, tables.get(first).getName());
+            assertTrue(EmptyKit.isEmpty(tables.get(first).getNameFieldMap()));
+            assertTrue(tables.get(second).getNameFieldMap().containsKey("sampleField"));
+        }
+
+        try (Channel channel = fixture.createChannel()) {
+            assertSample(channel, first, plain);
+            assertSample(channel, second, json);
+        }
+    }
+
+    private static void assertSample(Channel channel, String queue, String expected) throws IOException {
+        GetResponse message = channel.basicGet(queue, true);
+        assertNotNull(message, "Schema discovery consumed the sample from " + queue);
+        assertEquals(expected, new String(message.getBody(), StandardCharsets.UTF_8));
     }
 
     @Test
@@ -112,9 +144,13 @@ class RabbitmqSchemaIT {
     }
 
     private void publishSample(String queue) throws Exception {
+        publishSample(queue, "{\"sampleField\":123}");
+    }
+
+    private void publishSample(String queue, String body) throws Exception {
         try (Channel channel = fixture.createChannel()) {
             channel.queueDeclare(queue, true, false, false, null);
-            channel.basicPublish("", queue, null, "{\"sampleField\":123}".getBytes(StandardCharsets.UTF_8));
+            channel.basicPublish("", queue, null, body.getBytes(StandardCharsets.UTF_8));
         }
     }
 
