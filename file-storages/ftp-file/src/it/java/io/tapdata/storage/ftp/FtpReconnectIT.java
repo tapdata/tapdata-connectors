@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -145,6 +146,32 @@ class FtpReconnectIT {
         } finally {
             workers.shutdownNow();
         }
+    }
+
+    @Test
+    void failedUploadDoesNotCorruptTheNextFileLookup() throws Exception {
+        Files.write(root.resolve("known.bin"), new byte[]{42});
+        IOException interrupted = new IOException("source interrupted");
+        InputStream source = new InputStream() {
+            private int remaining = 16 * 1024;
+
+            @Override
+            public int read() throws IOException {
+                if (remaining-- > 0) return 1;
+                throw interrupted;
+            }
+        };
+
+        IOException failure = assertThrows(IOException.class,
+                () -> storage.saveFile("/partial.bin", source, true));
+        assertSame(interrupted, failure.getCause());
+        assertEquals(1, storage.connections);
+
+        // The server can still send a final transfer reply on the old control socket.
+        assertTrue(storage.isFileExist("/known.bin"));
+        assertEquals(2, storage.connections);
+        assertTrue(storage.isFileExist("/known.bin"));
+        assertEquals(2, storage.connections);
     }
 
     @Test
