@@ -1,0 +1,71 @@
+package io.tapdata.connector.doris.streamload;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.tapdata.entity.utils.DataMap;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Arrays;
+import java.util.Collections;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class DorisBatchOptionsTest {
+    @Test
+    void oldTasksAndClearedFieldsKeepOriginalThresholds() {
+        for (DataMap node : Arrays.asList(null, new DataMap(), new DataMap()
+                .kv("writeByteBufferCapacity", 10240).kv("asyncBatchRows", null).kv("asyncBatchSizeMiB", ""))) {
+            DorisBatchOptions options = new DorisBatchOptions(node);
+            assertEquals(10000, options.maxRows);
+            assertEquals(64L << 20, options.maxBytes);
+            assertEquals(5000, options.flushIntervalMs);
+            assertEquals(12, options.uploadConcurrency);
+        }
+    }
+
+    @Test
+    void acceptsIntegralNumbersAndNumericStringsWithoutChangingOtherDefaults() {
+        DorisBatchOptions options = new DorisBatchOptions(new DataMap()
+                .kv("asyncBatchRows", " 125 ").kv("asyncBatchSizeMiB", 8L).kv("asyncFlushIntervalMs", 200.0));
+        assertEquals(125, options.maxRows);
+        assertEquals(8L << 20, options.maxBytes);
+        assertEquals(200, options.flushIntervalMs);
+        assertEquals(12, options.uploadConcurrency);
+    }
+
+    @Test
+    void nodeFormAndRuntimeEnforceTheSameBounds() throws IOException {
+        try (InputStream stream = getClass().getResourceAsStream("/spec_doris.json")) {
+            assertNotNull(stream);
+            JsonNode spec = new ObjectMapper().readTree(stream);
+            checkField(spec, "asyncBatchRows", 10000, 1, 100000);
+            checkField(spec, "asyncBatchSizeMiB", 64, 1, 256);
+            checkField(spec, "asyncFlushIntervalMs", 5000, 100, 60000);
+            checkField(spec, "asyncUploadConcurrency", 12, 1, 32);
+        }
+    }
+
+    private void checkField(JsonNode spec, String key, int fallback, int min, int max) {
+        JsonNode fields = spec.at("/configOptions/node/properties");
+        JsonNode field = fields.path(key);
+        assertEquals(fallback, field.path("default").asInt());
+        assertFalse(field.path("required").asBoolean());
+        assertEquals(fields.at("/writeByteBufferCapacity/x-reactions"), field.path("x-reactions"));
+        assertEquals(min, field.at("/x-component-props/min").asInt());
+        assertEquals(max, field.at("/x-component-props/max").asInt());
+        for (String locale : Arrays.asList("en_US", "zh_CN", "zh_TW")) {
+            JsonNode labels = spec.path("messages").path(locale);
+            assertFalse(labels.path(key).asText().isEmpty());
+            assertFalse(labels.path(key + "Tip").asText().isEmpty());
+        }
+        new DorisBatchOptions(Collections.singletonMap(key, min));
+        new DorisBatchOptions(Collections.singletonMap(key, max));
+        for (Object invalid : Arrays.asList(min - 1, max + 1, min + 0.5, "invalid", "4294967297", true)) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> new DorisBatchOptions(Collections.singletonMap(key, invalid)));
+            assertTrue(error.getMessage().contains(key));
+        }
+    }
+}
