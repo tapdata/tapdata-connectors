@@ -24,15 +24,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 public class SftpFileStorage implements TapFileStorage {
 
+    private static final long IDLE_PROBE_NANOS = TimeUnit.SECONDS.toNanos(30);
     private final TransferableReentrantLock operationLock = new TransferableReentrantLock();
     private final Object lifecycleMonitor = new Object();
     private final Set<AutoCloseable> activeStreams = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private long lastActivityNanos = System.nanoTime();
     private volatile boolean destroying;
     private SftpConfig sftpConfig;
     private Session session;
@@ -43,39 +46,47 @@ public class SftpFileStorage implements TapFileStorage {
         closeActiveStreams(beginLifecycleClose());
         TransferableReentrantLock.Permit permit = operationLock.acquireUninterruptibly();
         try {
-            destroyUnlocked();
-            sftpConfig = new SftpConfig().load(params);
-            sftpConfig.validate();
-
-            JSch jsch = new JSch();
-            if (EmptyKit.isNotBlank(sftpConfig.getSftpKnownHosts())) {
-                jsch.setKnownHosts(sftpConfig.getSftpKnownHosts());
-            }
-            Session newSession = jsch.getSession(sftpConfig.getSftpUsername(),
-                    sftpConfig.getSftpHost(), sftpConfig.getSftpPort());
-            if (EmptyKit.isNotBlank(sftpConfig.getSftpPassword())) {
-                newSession.setPassword(sftpConfig.getSftpPassword());
-            }
-            Properties config = new Properties();
-            config.put("StrictHostKeyChecking", sftpConfig.getSftpStrictHostKeyChecking());
-            newSession.setConfig(config);
-            newSession.setTimeout(sftpConfig.getSftpConnectionTimeoutMillis());
-            ChannelSftp newChannel = null;
-            try {
-                newSession.connect(sftpConfig.getSftpConnectionTimeoutMillis());
-                newChannel = (ChannelSftp) newSession.openChannel("sftp");
-                newChannel.connect(sftpConfig.getSftpConnectionTimeoutMillis());
-                newChannel.setFilenameEncoding(sftpConfig.getEncoding());
-                session = newSession;
-                channel = newChannel;
-            } catch (JSchException | SftpException e) {
-                if (newChannel != null) newChannel.disconnect();
-                newSession.disconnect();
-                throw e;
-            }
+            disconnectUnlocked();
+            sftpConfig = null;
+            SftpConfig config = new SftpConfig().load(params);
+            config.validate();
+            connect(config);
+            sftpConfig = config;
+            lastActivityNanos = System.nanoTime();
         } finally {
             permit.release();
             endLifecycleClose();
+        }
+    }
+
+    private void connect(SftpConfig config) throws JSchException, SftpException {
+        JSch jsch = new JSch();
+        if (EmptyKit.isNotBlank(config.getSftpKnownHosts())) {
+            jsch.setKnownHosts(config.getSftpKnownHosts());
+        }
+        Session newSession = jsch.getSession(config.getSftpUsername(),
+                config.getSftpHost(), config.getSftpPort());
+        if (EmptyKit.isNotBlank(config.getSftpPassword())) {
+            newSession.setPassword(config.getSftpPassword());
+        }
+        Properties options = new Properties();
+        options.put("StrictHostKeyChecking", config.getSftpStrictHostKeyChecking());
+        newSession.setConfig(options);
+        // JSch uses the server-alive interval as its socket timeout.
+        newSession.setServerAliveInterval(Math.min(30_000, config.getSftpConnectionTimeoutMillis()));
+        newSession.setServerAliveCountMax(3);
+        ChannelSftp newChannel = null;
+        try {
+            newSession.connect(config.getSftpConnectionTimeoutMillis());
+            newChannel = (ChannelSftp) newSession.openChannel("sftp");
+            newChannel.connect(config.getSftpConnectionTimeoutMillis());
+            newChannel.setFilenameEncoding(config.getEncoding());
+            session = newSession;
+            channel = newChannel;
+        } catch (JSchException | SftpException e) {
+            if (newChannel != null) newChannel.disconnect();
+            newSession.disconnect();
+            throw e;
         }
     }
 
@@ -84,7 +95,8 @@ public class SftpFileStorage implements TapFileStorage {
         closeActiveStreams(beginLifecycleClose());
         TransferableReentrantLock.Permit permit = operationLock.acquireUninterruptibly();
         try {
-            destroyUnlocked();
+            sftpConfig = null;
+            disconnectUnlocked();
         } finally {
             permit.release();
             endLifecycleClose();
@@ -136,7 +148,7 @@ public class SftpFileStorage implements TapFileStorage {
         }
     }
 
-    private void destroyUnlocked() {
+    private void disconnectUnlocked() {
         if (channel != null) {
             channel.disconnect();
             channel = null;
@@ -391,9 +403,46 @@ public class SftpFileStorage implements TapFileStorage {
                 + (sftpConfig.getSftpPort() == 22 ? "" : (":" + sftpConfig.getSftpPort())) + "/";
     }
 
+    // Only replace the connection at an operation boundary while holding operationLock.
     private void ensureConnected() throws SftpException {
-        if (session == null || !session.isConnected() || channel == null || !channel.isConnected()) {
-            throw new SftpException(ChannelSftp.SSH_FX_CONNECTION_LOST, "SFTP session/channel is down");
+        if (sftpConfig == null || destroying) {
+            throw new SftpException(ChannelSftp.SSH_FX_CONNECTION_LOST, "SFTP storage is not initialized");
+        }
+        boolean connected = session != null && session.isConnected() && channel != null && channel.isConnected();
+        if (!activeStreams.isEmpty()) {
+            if (!connected) {
+                throw new SftpException(ChannelSftp.SSH_FX_CONNECTION_LOST, "SFTP connection lost during transfer");
+            }
+            return;
+        }
+        if (!connected || !isChannelLive()) {
+            disconnectUnlocked();
+            if (destroying) {
+                throw new SftpException(ChannelSftp.SSH_FX_CONNECTION_LOST, "SFTP storage is being destroyed");
+            }
+            try {
+                connect(sftpConfig);
+            } catch (JSchException e) {
+                throw new SftpException(ChannelSftp.SSH_FX_CONNECTION_LOST, "SFTP reconnect failed", e);
+            }
+        }
+        lastActivityNanos = System.nanoTime();
+    }
+
+    private boolean isChannelLive() {
+        if (System.nanoTime() - lastActivityNanos < IDLE_PROBE_NANOS) {
+            return true;
+        }
+        try {
+            // pwd() can return a cached value. REALPATH requires a server response.
+            channel.realpath(".");
+            return true;
+        } catch (SftpException e) {
+            // A remote path or permission error is still a response from a live server.
+            return session.isConnected() && channel.isConnected()
+                    && e.id != ChannelSftp.SSH_FX_CONNECTION_LOST
+                    && e.id != ChannelSftp.SSH_FX_NO_CONNECTION
+                    && !(e.getCause() instanceof IOException);
         }
     }
 
