@@ -35,10 +35,7 @@ import static io.tapdata.base.ConnectorBase.writeListResult;
  * A checkpoint belongs to a complete group of table loads, never to a single table.
  */
 public final class DorisAsyncWriter implements AutoCloseable {
-    private static final int MAX_ROWS = 10000;
-    private static final long MAX_BYTES = 64L << 20;
-    private static final int WAIT_MS = 5000;
-    private static final int MAX_UPLOADS = 12;
+    private final DorisBatchOptions batch;
     private final TapConnectorContext context;
     private final Consumer<Object> callback;
     private final DorisConfig config;
@@ -104,6 +101,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
     }
 
     public DorisAsyncWriter(TapConnectorContext context, DorisJdbcContext jdbc) {
+        batch = new DorisBatchOptions(context.getNodeConfig());
         this.context = context;
         callback = context.getFlushOffsetCallback();
         config = (DorisConfig) jdbc.getConfig();
@@ -119,7 +117,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
             return loader;
         });
         // The pool worker owns its loader across windows. Only that thread can clear its binding.
-        uploads = Executors.newFixedThreadPool(MAX_UPLOADS, workerTask -> daemon(() -> {
+        uploads = Executors.newFixedThreadPool(batch.uploadConcurrency, workerTask -> daemon(() -> {
             try {
                 workerTask.run();
             } finally {
@@ -152,10 +150,10 @@ public final class DorisAsyncWriter implements AutoCloseable {
             for (TapRecordEvent event : records) {
                 check();
                 byte[] data = serializer.serialize(table, event, aggregate);
-                if (pending.bytes + data.length > MAX_BYTES && pending.rows > 0) seal();
+                if (pending.bytes + data.length > batch.maxBytes && pending.rows > 0) seal();
                 pending.add(table, DorisStreamLoader.getDataColumns(event), aggregate, data);
                 metrics.increase(event);
-                if (pending.rows >= MAX_ROWS || pending.bytes >= MAX_BYTES) seal();
+                if (pending.rows >= batch.maxRows || pending.bytes >= batch.maxBytes) seal();
             }
             WriteListResult<TapRecordEvent> result = writeListResult();
             metrics.writeIntoResultList(result);
@@ -186,7 +184,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
     private void schedule() {
         if (deadline != null || (pending.rows == 0 && pending.positions.isEmpty())) return;
         Window window = pending;
-        deadline = worker.schedule(() -> flushIfCurrent(window), WAIT_MS, TimeUnit.MILLISECONDS);
+        deadline = worker.schedule(() -> flushIfCurrent(window), batch.flushIntervalMs, TimeUnit.MILLISECONDS);
     }
 
     private synchronized void flushIfCurrent(Window window) {
@@ -203,7 +201,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
         }
     }
 
-    // Caller holds the admission monitor. Only one window can submit work, at most MAX_ROWS
+    // Caller holds the admission monitor. Only one window can submit work, at most batch.maxRows
     // parts. A table belongs to exactly one worker until all of its parts have completed.
     private void seal() {
         awaitUpload();

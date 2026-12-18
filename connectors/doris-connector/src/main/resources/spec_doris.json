@@ -535,6 +535,122 @@
               }
             }
           ]
+        },
+        "asyncBatchRows": {
+          "required": false,
+          "type": "int",
+          "x-index": 9,
+          "title": "${asyncBatchRows}",
+          "default": 10000,
+          "minimum": 1,
+          "maximum": 100000,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 1,
+            "max": 100000,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${asyncBatchRowsTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_asyncBatchRows"
+        },
+        "asyncBatchSizeMiB": {
+          "required": false,
+          "type": "int",
+          "x-index": 10,
+          "title": "${asyncBatchSizeMiB}",
+          "default": 64,
+          "minimum": 1,
+          "maximum": 256,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 1,
+            "max": 256,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${asyncBatchSizeMiBTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_asyncBatchSizeMiB"
+        },
+        "asyncFlushIntervalMs": {
+          "required": false,
+          "type": "int",
+          "x-index": 11,
+          "title": "${asyncFlushIntervalMs}",
+          "default": 5000,
+          "minimum": 100,
+          "maximum": 60000,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 100,
+            "max": 60000,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${asyncFlushIntervalMsTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_asyncFlushIntervalMs"
+        },
+        "asyncUploadConcurrency": {
+          "required": false,
+          "type": "int",
+          "x-index": 12,
+          "title": "${asyncUploadConcurrency}",
+          "default": 12,
+          "minimum": 1,
+          "maximum": 32,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 1,
+            "max": 32,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${asyncUploadConcurrencyTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_asyncUploadConcurrency"
         }
       }
     }
@@ -561,6 +677,14 @@
       "writeByteBufferCapacity": "Write buffer capacity(KB)",
       "applyDefault": "Apply default value",
       "applyDefaultTooltip": "When the switch is turned on, the default value will be applied to the target. If there are unadapted functions or expressions, it may cause an error",
+      "asyncBatchRows": "Async batch rows",
+      "asyncBatchRowsTip": "Rows across all tables. The first of the row, size or time thresholds triggers an upload. Range 1–100000, default 10000.",
+      "asyncBatchSizeMiB": "Async batch size (MiB)",
+      "asyncBatchSizeMiBTip": "Serialized size across tables. One batch can upload while another fills. A single row can exceed the threshold. The write buffer still splits per-table requests. Range 1–256, default 64.",
+      "asyncFlushIntervalMs": "Async flush interval (ms)",
+      "asyncFlushIntervalMsTip": "Trigger an upload after this delay even for a small batch. An upload in progress must finish first. Range 100–60000, default 5000.",
+      "asyncUploadConcurrency": "Stream Load concurrency",
+      "asyncUploadConcurrencyTip": "Maximum tables uploading concurrently on this node. Uploads for one table remain ordered. Higher values increase connections and Doris load. Range 1–32, default 12.",
       "writeFormat": "Write format",
       "doc": "docs/readme_en_US.md",
       "duplicateKey": "duplicateKey",
@@ -599,6 +723,14 @@
       "writeByteBufferCapacity": "写入缓冲区容量(KB)",
       "applyDefault": "应用默认值",
       "applyDefaultTooltip": "开关打开时会将默认值应用到目标，如果有未适配的函数或表达式，可能会导致报错",
+      "asyncBatchRows": "异步攒批行数",
+      "asyncBatchRowsTip": "所有表合计达到此行数时触发上传。行数、容量和等待时间满足任一条件即可触发。范围 1–100000，默认 10000。",
+      "asyncBatchSizeMiB": "异步攒批容量 (MiB)",
+      "asyncBatchSizeMiBTip": "按所有表的序列化数据量触发上传。收集和上传可各占一批，单条大记录可超过阈值。单表请求仍按写入缓冲区容量拆分。范围 1–256，默认 64。",
+      "asyncFlushIntervalMs": "异步攒批等待时间 (ms)",
+      "asyncFlushIntervalMsTip": "未达到行数或容量阈值时，到期触发上传。若上一批仍在上传，则等待其完成。范围 100–60000，默认 5000。",
+      "asyncUploadConcurrency": "Stream Load 并发数",
+      "asyncUploadConcurrencyTip": "限制本节点同时上传的表数，同一张表仍按顺序写入。增大并发会增加连接数和 Doris 负载。范围 1–32，默认 12。",
       "writeFormat": "写入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",
@@ -637,6 +769,14 @@
       "writeByteBufferCapacity": "寫入緩沖區容量(KB)",
       "applyDefault": "應用默認值",
       "applyDefaultTooltip": "開關打開時會將默認值應用到目標，如果有未適配的函數或表達式，可能會導致報錯",
+      "asyncBatchRows": "非同步批次行數",
+      "asyncBatchRowsTip": "所有資料表合計達到此行數時觸發上傳。行數、容量和等待時間滿足任一條件即可觸發。範圍 1–100000，預設 10000。",
+      "asyncBatchSizeMiB": "非同步批次容量 (MiB)",
+      "asyncBatchSizeMiBTip": "依所有資料表的序列化資料量觸發上傳。收集與上傳可各佔一批，單筆大記錄可超過閾值。單表請求仍依寫入緩衝區容量拆分。範圍 1–256，預設 64。",
+      "asyncFlushIntervalMs": "非同步批次等待時間 (ms)",
+      "asyncFlushIntervalMsTip": "未達行數或容量閾值時，到期觸發上傳。若上一批仍在上傳，則等待其完成。範圍 100–60000，預設 5000。",
+      "asyncUploadConcurrency": "Stream Load 並行數",
+      "asyncUploadConcurrencyTip": "限制此節點同時上傳的資料表數，同一張表仍依序寫入。提高並行數會增加連線數與 Doris 負載。範圍 1–32，預設 12。",
       "writeFormat": "寫入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",

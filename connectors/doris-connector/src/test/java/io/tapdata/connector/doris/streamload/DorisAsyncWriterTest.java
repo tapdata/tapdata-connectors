@@ -12,6 +12,7 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,6 +31,8 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +49,8 @@ class DorisAsyncWriterTest {
     private final CountDownLatch release = new CountDownLatch(1);
     private final TapTable table = table("orders");
     private final DorisConfig config = new DorisConfig();
+    private final ExecutorService handlers = Executors.newFixedThreadPool(3);
+    private final BlockingQueue<String> arrivals = new LinkedBlockingQueue<>();
     private HttpServer server;
     private DorisAsyncWriter writer;
     private volatile boolean block;
@@ -60,14 +65,22 @@ class DorisAsyncWriterTest {
     void setup() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/", this::respond);
+        server.setExecutor(handlers);
         server.start();
         config.setDorisHttp("127.0.0.1:" + server.getAddress().getPort());
         config.setWriteByteBufferCapacity(1);
         config.setUser("test");
         config.setDatabase("test");
+        configure(new DataMap());
+    }
+
+    private void configure(DataMap settings) {
+        if (writer != null) writer.close();
+        config.load(settings);
         DorisJdbcContext jdbc = mock(DorisJdbcContext.class);
         when(jdbc.getConfig()).thenReturn(config);
         TapConnectorContext node = mock(TapConnectorContext.class, RETURNS_DEEP_STUBS);
+        when(node.getNodeConfig()).thenReturn(settings);
         when(node.getFlushOffsetCallback()).thenReturn(offset ->
                 confirmed.add((Long) ((TapCallbackOffset) offset).get("streamOffset")));
         writer = new DorisAsyncWriter(node, jdbc);
@@ -78,12 +91,14 @@ class DorisAsyncWriterTest {
         release.countDown();
         if (writer != null) writer.close();
         if (server != null) server.stop(0);
+        handlers.shutdownNow();
     }
 
     private void respond(HttpExchange request) throws IOException {
         try {
             int rows = json.readTree(request.getRequestBody()).size();
             sizes.add(rows);
+            arrivals.add(request.getRequestURI().getPath());
             received.countDown();
             if (block && !release.await(20, TimeUnit.SECONDS)) return;
             String result = "{\"Status\":\"Success\",\"NumberTotalRows\":" + rows
@@ -119,6 +134,49 @@ class DorisAsyncWriterTest {
 
     private void submit(TapTable target, TapRecordEvent... rows) throws Throwable {
         assertTrue(writer.accept(Arrays.asList(rows), target, result -> assertNotNull(result)));
+    }
+
+    @Test
+    void rowLimitCombinesCallsAndCapsConcurrentTableUploads() throws Throwable {
+        configure(new DataMap().kv("asyncBatchRows", 3).kv("asyncUploadConcurrency", 2)
+                .kv("asyncFlushIntervalMs", 60000));
+        block = true;
+        submit(table, row(1, null));
+        submit(table("payments"), row(2, null));
+        writer.control(position(2));
+        assertTrue(sizes.isEmpty());
+        submit(table("items"), row(3, null));
+        assertNotNull(arrivals.poll(5, TimeUnit.SECONDS));
+        assertNotNull(arrivals.poll(5, TimeUnit.SECONDS));
+        assertNull(arrivals.poll(500, TimeUnit.MILLISECONDS));
+        assertTrue(confirmed.isEmpty());
+        release.countDown();
+        writer.drain();
+        assertEquals(3, sizes.size());
+        assertEquals(2L, confirmed.poll());
+    }
+
+    @Test
+    void byteLimitSplitsBeforeSecondHalfMiBRowEvenWithLargeTableBuffer() throws Throwable {
+        config.setWriteByteBufferCapacity(10240);
+        configure(new DataMap().kv("asyncBatchSizeMiB", 1).kv("asyncFlushIntervalMs", 60000));
+        char[] chars = new char[512 * 1024];
+        Arrays.fill(chars, 'x');
+        String payload = new String(chars);
+        submit(table, row(1, payload), row(2, payload));
+        assertTrue(received.await(5, TimeUnit.SECONDS));
+        assertEquals(Collections.singletonList(1), sizes);
+        writer.drain();
+        assertEquals(Arrays.asList(1, 1), sizes);
+    }
+
+    @Test
+    void configuredTimerFlushesSmallBatchWithoutExplicitDrain() throws Throwable {
+        configure(new DataMap().kv("asyncFlushIntervalMs", 100));
+        submit(table, row(1, null));
+        writer.control(position(1));
+        assertEquals(1L, confirmed.poll(3, TimeUnit.SECONDS));
+        assertEquals(Collections.singletonList(1), sizes);
     }
 
     @Test
