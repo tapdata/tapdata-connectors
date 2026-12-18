@@ -28,10 +28,10 @@ class DorisBatchOptionsTest {
     @Test
     void acceptsIntegralNumbersAndNumericStringsWithoutChangingOtherDefaults() {
         DorisBatchOptions options = new DorisBatchOptions(new DataMap()
-                .kv("asyncBatchRows", " 125 ").kv("asyncBatchSizeMiB", 8L).kv("asyncFlushIntervalMs", 200.0));
+                .kv("asyncBatchRows", " 125 ").kv("asyncBatchSizeMiB", 8L).kv("asyncFlushIntervalMs", 2000.0));
         assertEquals(125, options.maxRows);
         assertEquals(8L << 20, options.maxBytes);
-        assertEquals(200, options.flushIntervalMs);
+        assertEquals(2000, options.flushIntervalMs);
         assertEquals(12, options.uploadConcurrency);
     }
 
@@ -40,10 +40,10 @@ class DorisBatchOptionsTest {
         try (InputStream stream = getClass().getResourceAsStream("/spec_doris.json")) {
             assertNotNull(stream);
             JsonNode spec = new ObjectMapper().readTree(stream);
-            checkField(spec, "asyncBatchRows", 10000, 1, 100000);
-            checkField(spec, "asyncBatchSizeMiB", 64, 1, 256);
-            checkField(spec, "asyncFlushIntervalMs", 5000, 100, 60000);
-            checkField(spec, "asyncUploadConcurrency", 12, 1, 32);
+            checkField(spec, "asyncBatchRows", 10000, 100, 20000);
+            checkField(spec, "asyncBatchSizeMiB", 64, 1, 100);
+            checkField(spec, "asyncFlushIntervalMs", 5000, 1000, 10000);
+            checkField(spec, "asyncUploadConcurrency", 12, 1, 24);
         }
     }
 
@@ -53,12 +53,14 @@ class DorisBatchOptionsTest {
         assertEquals(fallback, field.path("default").asInt());
         assertFalse(field.path("required").asBoolean());
         assertEquals(fields.at("/writeByteBufferCapacity/x-reactions"), field.path("x-reactions"));
+        assertEquals(min, field.path("minimum").asInt());
+        assertEquals(max, field.path("maximum").asInt());
         assertEquals(min, field.at("/x-component-props/min").asInt());
         assertEquals(max, field.at("/x-component-props/max").asInt());
         for (String locale : Arrays.asList("en_US", "zh_CN", "zh_TW")) {
             JsonNode labels = spec.path("messages").path(locale);
             assertFalse(labels.path(key).asText().isEmpty());
-            assertFalse(labels.path(key + "Tip").asText().isEmpty());
+            assertTrue(labels.path(key + "Tip").asText().contains(min + "–" + max));
         }
         new DorisBatchOptions(Collections.singletonMap(key, min));
         new DorisBatchOptions(Collections.singletonMap(key, max));

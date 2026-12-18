@@ -141,10 +141,11 @@ class DorisAsyncWriterTest {
 
     @Test
     void rowLimitCombinesCallsAndCapsConcurrentTableUploads() throws Throwable {
-        configure(new DataMap().kv("asyncBatchRows", 3).kv("asyncUploadConcurrency", 2)
-                .kv("asyncFlushIntervalMs", 60000));
+        config.setWriteByteBufferCapacity(10240);
+        configure(new DataMap().kv("asyncBatchRows", 100).kv("asyncUploadConcurrency", 2)
+                .kv("asyncFlushIntervalMs", 10000));
         block = true;
-        submit(table, row(1, null));
+        for (int i = 0; i < 98; i++) submit(table, row(100 + i, null));
         submit(table("payments"), row(2, null));
         writer.control(position(2));
         assertTrue(sizes.isEmpty());
@@ -156,13 +157,14 @@ class DorisAsyncWriterTest {
         release.countDown();
         writer.drain();
         assertEquals(3, sizes.size());
+        assertTrue(sizes.contains(98));
         assertEquals(2L, confirmed.poll());
     }
 
     @Test
     void byteLimitSplitsBeforeSecondHalfMiBRowEvenWithLargeTableBuffer() throws Throwable {
         config.setWriteByteBufferCapacity(10240);
-        configure(new DataMap().kv("asyncBatchSizeMiB", 1).kv("asyncFlushIntervalMs", 60000));
+        configure(new DataMap().kv("asyncBatchSizeMiB", 1).kv("asyncFlushIntervalMs", 10000));
         char[] chars = new char[512 * 1024];
         Arrays.fill(chars, 'x');
         String payload = new String(chars);
@@ -175,7 +177,7 @@ class DorisAsyncWriterTest {
 
     @Test
     void configuredTimerFlushesSmallBatchWithoutExplicitDrain() throws Throwable {
-        configure(new DataMap().kv("asyncFlushIntervalMs", 100));
+        configure(new DataMap().kv("asyncFlushIntervalMs", 1000));
         submit(table, row(1, null));
         writer.control(position(1));
         assertEquals(1L, confirmed.poll(3, TimeUnit.SECONDS));

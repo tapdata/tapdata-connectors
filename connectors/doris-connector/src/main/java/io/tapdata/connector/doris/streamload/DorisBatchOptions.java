@@ -10,11 +10,14 @@ final class DorisBatchOptions {
     final int flushIntervalMs;
     final int uploadConcurrency;
 
+    // These are per-node operating bounds, not server limits. With two windows and
+    // replay buffers, budget up to three payloads plus per-row/column metadata.
+    // Keep the original defaults for existing tasks without node settings.
     DorisBatchOptions(Map<String, ?> node) {
-        maxRows = integer(node, "asyncBatchRows", 10000, 1, 100000);
-        maxBytes = (long) integer(node, "asyncBatchSizeMiB", 64, 1, 256) << 20;
-        flushIntervalMs = integer(node, "asyncFlushIntervalMs", 5000, 100, 60000);
-        uploadConcurrency = integer(node, "asyncUploadConcurrency", 12, 1, 32);
+        maxRows = integer(node, "asyncBatchRows", 10000, 100, 20000);
+        maxBytes = (long) integer(node, "asyncBatchSizeMiB", 64, 1, 100) << 20;
+        flushIntervalMs = integer(node, "asyncFlushIntervalMs", 5000, 1000, 10000);
+        uploadConcurrency = integer(node, "asyncUploadConcurrency", 12, 1, 24);
     }
 
     private static int integer(Map<String, ?> node, String key, int fallback, int min, int max) {
