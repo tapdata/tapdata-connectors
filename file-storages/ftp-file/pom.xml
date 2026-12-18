@@ -16,6 +16,7 @@
 
     <properties>
         <java.version>8</java.version>
+        <skipITs>true</skipITs>
     </properties>
     <!--<dependencyManagement>-->
     <dependencies>
@@ -44,6 +45,12 @@
             <groupId>commons-net</groupId>
             <artifactId>commons-net</artifactId>
             <version>3.8.0</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.ftpserver</groupId>
+            <artifactId>ftpserver-core</artifactId>
+            <version>1.2.0</version>
+            <scope>test</scope>
         </dependency>
     </dependencies>
     <build>
@@ -74,6 +81,27 @@
                     </execution>
                 </executions>
             </plugin>
+            <plugin>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.2</version>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>pdk-cglib-access</id>
+            <activation><jdk>[9,)</jdk></activation>
+            <properties>
+                <argLine>--add-opens=java.base/java.lang=ALL-UNNAMED</argLine>
+            </properties>
+        </profile>
+    </profiles>
 </project>
