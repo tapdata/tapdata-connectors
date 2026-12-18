@@ -36,6 +36,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -241,9 +242,19 @@ class DorisAsyncWriterTest {
     @Test
     void configuredTimerFlushesSmallBatchWithoutExplicitDrain() throws Throwable {
         configure(new DataMap().kv("asyncFlushIntervalMs", 1000));
-        submit(table, row(1, null));
-        writer.control(position(1));
-        assertEquals(1L, confirmed.poll(3, TimeUnit.SECONDS));
+        block = true;
+        // Check the timer independently of HTTP startup and callback latency.
+        synchronized (writer) {
+            submit(table, row(1, null));
+            writer.control(position(1));
+            ScheduledFuture<?> timer = (ScheduledFuture<?>) getField(writer, "deadline");
+            assertNotNull(timer);
+            assertTrue(timer.getDelay(TimeUnit.MILLISECONDS) <= 1000);
+        }
+        assertTrue(received.await(12, TimeUnit.SECONDS), "Timer did not send the batch");
+        assertTrue(confirmed.isEmpty());
+        release.countDown();
+        assertEquals(1L, confirmed.poll(6, TimeUnit.SECONDS));
         assertEquals(Collections.singletonList(1), sizes);
     }
 
