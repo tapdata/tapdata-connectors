@@ -3,12 +3,14 @@ package io.tapdata.connector.doris;
 import io.tapdata.common.CommonDbConnector;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.ddl.DorisDDLSqlGenerator;
+import io.tapdata.connector.doris.streamload.DorisAsyncWriter;
 import io.tapdata.connector.doris.streamload.DorisStreamLoader;
 import io.tapdata.connector.doris.streamload.DorisTableType;
 import io.tapdata.connector.doris.streamload.HttpUtil;
 import io.tapdata.connector.doris.streamload.exception.DorisRetryableException;
 import io.tapdata.connector.mysql.bean.MysqlColumn;
 import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.ddl.table.*;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapField;
@@ -57,6 +59,7 @@ public class DorisConnector extends CommonDbConnector {
 
     private DorisJdbcContext dorisJdbcContext;
     private DorisConfig dorisConfig;
+    private volatile DorisAsyncWriter asyncWriter;
     private final Map<String, DorisStreamLoader> dorisStreamLoaderMap = new ConcurrentHashMap<>();
 
 
@@ -76,6 +79,8 @@ public class DorisConnector extends CommonDbConnector {
             ddlSqlGenerator = new DorisDDLSqlGenerator();
         }
         tapLogger = tapConnectionContext.getLog();
+        asyncWriter = tapConnectionContext instanceof TapConnectorContext && tapConnectionContext.getFlushOffsetCallback() != null
+                ? new DorisAsyncWriter((TapConnectorContext) tapConnectionContext, dorisJdbcContext) : null;
         commonDbConfig = dorisConfig;
         jdbcContext = dorisJdbcContext;
         commonSqlMaker = new DorisSqlMaker();
@@ -110,9 +115,19 @@ public class DorisConnector extends CommonDbConnector {
         connectorFunctions.supportQueryByAdvanceFilter(this::queryByAdvanceFilterWithOffset);
         connectorFunctions.supportCountByPartitionFilterFunction(this::countByAdvanceFilter);
         connectorFunctions.supportWriteRecord(this::writeRecord);
+        connectorFunctions.supportProcessControlFunction((context, event) -> {
+            DorisAsyncWriter writer = asyncWriter;
+            if (writer != null && event instanceof HeartbeatEvent) writer.control((HeartbeatEvent) event);
+        });
         connectorFunctions.supportCreateTableV2(this::createDorisTable);
-        connectorFunctions.supportClearTable(this::clearTable);
-        connectorFunctions.supportDropTable(this::dropTable);
+        connectorFunctions.supportClearTable((context, event) -> {
+            drainPending();
+            clearTable(context, event);
+        });
+        connectorFunctions.supportDropTable((context, event) -> {
+            drainPending();
+            dropTable(context, event);
+        });
         connectorFunctions.supportQueryByFilter(this::queryByFilter);
         connectorFunctions.supportExecuteCommandFunction(this::executeCommand);
 
@@ -199,6 +214,8 @@ public class DorisConnector extends CommonDbConnector {
 
     private void writeRecord(TapConnectorContext connectorContext, List<TapRecordEvent> tapRecordEvents, TapTable tapTable, Consumer<WriteListResult<TapRecordEvent>> writeListResultConsumer) throws Throwable {
         try {
+            DorisAsyncWriter writer = asyncWriter;
+            if (writer != null && writer.accept(tapRecordEvents, tapTable, writeListResultConsumer)) return;
             if (checkStreamLoad()) {
                 getDorisStreamLoader().writeRecord(tapRecordEvents, tapTable, writeListResultConsumer);
             } else {
@@ -214,7 +231,13 @@ public class DorisConnector extends CommonDbConnector {
         }
     }
 
+    private void drainPending() {
+        DorisAsyncWriter writer = asyncWriter;
+        if (writer != null) writer.drain();
+    }
+
     protected CreateTableOptions createDorisTable(TapConnectorContext connectorContext, TapCreateTableEvent createTableEvent) throws SQLException {
+        drainPending();
         TapTable tapTable = createTableEvent.getTable();
         CreateTableOptions createTableOptions = new CreateTableOptions();
         if (jdbcContext.queryAllTables(Collections.singletonList(tapTable.getId())).size() > 0) {
@@ -359,6 +382,8 @@ public class DorisConnector extends CommonDbConnector {
 
     @Override
     public void onStop(TapConnectionContext connectionContext) {
+        DorisAsyncWriter writer = asyncWriter;
+        if (writer != null) writer.close();
         ErrorKit.ignoreAnyError(() -> {
             for (DorisStreamLoader dorisStreamLoader : dorisStreamLoaderMap.values()) {
                 if (EmptyKit.isNotNull(dorisStreamLoader)) {
@@ -366,6 +391,7 @@ public class DorisConnector extends CommonDbConnector {
                 }
             }
         });
+        dorisStreamLoaderMap.clear();
         EmptyKit.closeQuietly(dorisJdbcContext);
     }
 
@@ -383,6 +409,7 @@ public class DorisConnector extends CommonDbConnector {
     }
 
     protected void fieldDDLHandler(TapConnectorContext tapConnectorContext, TapFieldBaseEvent tapFieldBaseEvent) throws SQLException {
+        drainPending();
         List<String> sqlList = fieldDDLHandlers.handle(tapFieldBaseEvent, tapConnectorContext);
         if (null == sqlList) {
             return;

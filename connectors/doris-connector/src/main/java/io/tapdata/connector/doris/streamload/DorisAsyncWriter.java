@@ -1,0 +1,282 @@
+package io.tapdata.connector.doris.streamload;
+
+import io.tapdata.connector.doris.DorisJdbcContext;
+import io.tapdata.connector.doris.bean.DorisConfig;
+import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
+import io.tapdata.entity.event.TapCallbackOffset;
+import io.tapdata.entity.event.control.HeartbeatEvent;
+import io.tapdata.entity.event.dml.TapRecordEvent;
+import io.tapdata.entity.logger.TapLogger;
+import io.tapdata.entity.schema.TapTable;
+import io.tapdata.pdk.apis.context.TapConnectorContext;
+import io.tapdata.pdk.apis.entity.WriteListResult;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+
+import static io.tapdata.base.ConnectorBase.writeListResult;
+
+/**
+ * One collecting window and at most one uploading window per target. No PUT on the caller.
+ * A checkpoint belongs to a complete group of table loads, never to a single table.
+ */
+public final class DorisAsyncWriter implements AutoCloseable {
+    private static final int MAX_ROWS = 10000;
+    private static final long MAX_BYTES = 64L << 20;
+    private static final int WAIT_MS = 5000;
+    private static final int MAX_UPLOADS = 12;
+    private final TapConnectorContext context;
+    private final Consumer<Object> callback;
+    private final DorisConfig config;
+    private final DorisJdbcContext jdbc;
+    private final MessageSerializer serializer;
+    private final DorisStreamLoader uploader;
+    private final ExecutorService uploads;
+    private final Object confirmation = new Object();
+    private final long tableLimit;
+    private final ScheduledExecutorService worker;
+    private Window pending = new Window();
+    private ScheduledFuture<?> deadline;
+    private CompletableFuture<Void> inFlight = CompletableFuture.completedFuture(null);
+    private volatile boolean closed;
+    private volatile Throwable failure;
+
+    private final class Window {
+        final Map<String, List<DorisBatch>> tables = new LinkedHashMap<>();
+        final Map<String, TapCallbackOffset> positions = new LinkedHashMap<>();
+        long bytes;
+        int rows;
+        final AtomicInteger loads = new AtomicInteger();
+        int tableChanges;
+        int columnChanges;
+        int capacitySplits;
+
+        void add(TapTable table, TapRecordEvent event, boolean aggregate, byte[] data) {
+            Set<String> columns = DorisStreamLoader.getDataColumns(event);
+            List<DorisBatch> partsForTable = tables.computeIfAbsent(table.getId(), key -> new ArrayList<>());
+            DorisBatch part = partsForTable.isEmpty() ? null : partsForTable.get(partsForTable.size() - 1);
+            if (part != null) {
+                // Count all matching predicates. One boundary can have more than one cause.
+                boolean tableChanged = part.table != table;
+                boolean columnsChanged = !aggregate && !part.columns.equals(columns);
+                boolean full = !part.fits(data.length, tableLimit);
+                if (tableChanged) tableChanges++;
+                if (columnsChanged) columnChanges++;
+                if (full) capacitySplits++;
+                if (tableChanged || columnsChanged || full) part = null;
+            }
+            if (part == null) {
+                part = new DorisBatch(table, columns, serializer,
+                        DorisTableType.Unique.name().equals(config.getUniqueKeyType(table.getId())));
+                partsForTable.add(part);
+                bytes += part.size();
+            }
+            long before = part.size();
+            part.add(event, data);
+            bytes += part.size() - before;
+            rows++;
+        }
+    }
+
+    public DorisAsyncWriter(TapConnectorContext context, DorisJdbcContext jdbc) {
+        this.context = context;
+        this.jdbc = jdbc;
+        callback = context.getFlushOffsetCallback();
+        config = (DorisConfig) jdbc.getConfig();
+        serializer = config.getWriteFormatEnum() == DorisConfig.WriteFormat.json ? new JsonSerializer() : new CsvSerializer();
+        tableLimit = config.getWriteByteBufferCapacity() == null ? Constants.CACHE_BUFFER_SIZE
+                : config.getWriteByteBufferCapacity() * 1024L;
+        uploader = new DorisStreamLoader(jdbc, HttpUtil.uploadClient(Boolean.TRUE.equals(config.getUseHTTPS()), MAX_UPLOADS));
+        uploads = Executors.newFixedThreadPool(MAX_UPLOADS, r -> daemon(r, "doris-stream-load"));
+        worker = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "doris-window-timer"));
+    }
+
+    private static Thread daemon(Runnable r, String name) {
+        Thread thread = new Thread(r, name);
+        thread.setDaemon(true);
+        return thread;
+    }
+
+    public synchronized boolean accept(List<TapRecordEvent> records, TapTable table,
+                                       Consumer<WriteListResult<TapRecordEvent>> notify) throws Throwable {
+        check();
+        if (records.isEmpty()) return false;
+        for (TapRecordEvent event : records) {
+            // The engine owns snapshot offsets. Never return early for an untagged or mixed call.
+            if (!"CDC".equals(event.getInfo("syncStage"))) {
+                drain();
+                return false;
+            }
+        }
+        boolean aggregate = DorisTableType.Aggregate.name().equals(config.getUniqueKeyType(table.getId()));
+        DorisStreamLoader.Metrics metrics = new DorisStreamLoader.Metrics();
+        try {
+            for (TapRecordEvent event : records) {
+                check();
+                byte[] data = serializer.serialize(table, event, aggregate);
+                if (pending.bytes + data.length > MAX_BYTES && pending.rows > 0) seal();
+                pending.add(table, event, aggregate, data);
+                metrics.increase(event);
+                if (pending.rows >= MAX_ROWS || pending.bytes >= MAX_BYTES) seal();
+            }
+            WriteListResult<TapRecordEvent> result = writeListResult();
+            metrics.writeIntoResultList(result);
+            notify.accept(result);
+            schedule();
+            return true;
+        } catch (Throwable error) {
+            synchronized (confirmation) {
+                if (failure == null) failure = error;
+            }
+            throw error;
+        }
+    }
+
+    // Never promote an individual table's DML offset. Without a new control
+    // position we can keep uploading, but recovery must replay from the last one.
+    public synchronized void control(HeartbeatEvent event) {
+        check();
+        Object offset = event.getInfo("streamOffset");
+        Object sourceTime = event.getInfo("sourceTime");
+        Object ids = event.getInfo("nodeIds");
+        if (offset == null || !(sourceTime instanceof Long) || !(ids instanceof List)
+                || ((List<?>) ids).isEmpty() || !"CDC".equals(String.valueOf(event.getInfo("syncStage")))) return;
+        List<?> path = new ArrayList<>((List<?>) ids);
+        pending.positions.put(String.valueOf(path.get(0)), new TapCallbackOffset().streamOffset(offset)
+                .syncStage("CDC").sourceTime((Long) sourceTime).eventTime(event.getReferenceTime()).nodeIds(path));
+        schedule();
+    }
+
+    private void schedule() {
+        if (deadline != null || (pending.rows == 0 && pending.positions.isEmpty())) return;
+        Window window = pending;
+        deadline = worker.schedule(() -> flushIfCurrent(window), WAIT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void flushIfCurrent(Window window) {
+        if (pending != window || closed || failure != null) return;
+        try {
+            // Keep accepting during a slow upload. Only hard limits and explicit drains block.
+            if (inFlight.isDone()) {
+                seal();
+            } else {
+                inFlight.thenRunAsync(() -> flushIfCurrent(window), worker);
+            }
+        } catch (Throwable error) {
+            fail(error);
+        }
+    }
+
+    // Caller holds the admission monitor. Only one window can submit work, at most MAX_ROWS
+    // parts. A table belongs to exactly one worker until all of its parts have completed.
+    private void seal() {
+        awaitUpload();
+        if (pending.rows == 0 && pending.positions.isEmpty()) return;
+        if (deadline != null) deadline.cancel(false);
+        deadline = null;
+        Window window = pending;
+        pending = new Window();
+        long started = System.nanoTime();
+        List<CompletableFuture<Void>> tasks = new ArrayList<>();
+        for (List<DorisBatch> parts : window.tables.values()) {
+            tasks.add(CompletableFuture.runAsync(() -> upload(window, parts), uploads));
+        }
+        inFlight = CompletableFuture.allOf(tasks.toArray(new CompletableFuture<?>[0]))
+                .thenRunAsync(() -> {
+                    context.configContext();
+                    synchronized (confirmation) {
+                        check();
+                        for (TapCallbackOffset position : window.positions.values()) {
+                            check();
+                            callback.accept(position);
+                        }
+                    }
+                    if (window.rows > 0) {
+                        TapLogger.info("DorisAsyncWriter", "rows={} tables={} loads={} tableChanges={} "
+                                        + "columnChanges={} capacitySplits={} confirmed={} elapsedMs={}",
+                                window.rows, window.tables.size(), window.loads.get(), window.tableChanges,
+                                window.columnChanges, window.capacitySplits, window.positions.size(),
+                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                    }
+                }, uploads).whenComplete((unused, error) -> {
+                    if (error != null) fail(error);
+                });
+    }
+
+    private void upload(Window window, List<DorisBatch> parts) {
+        try {
+            context.configContext();
+            check();
+            for (DorisBatch part : DorisBatch.compact(parts, jdbc, tableLimit)) {
+                check();
+                window.loads.incrementAndGet();
+                uploader.put(part.table, part.columns, part);
+            }
+        } catch (Throwable error) {
+            fail(error);
+            throw new DorisRuntimeException("Doris table upload failed", error);
+        }
+    }
+
+    private void fail(Throwable error) {
+        synchronized (confirmation) {
+            if (closed || failure != null) return;
+            failure = error;
+        }
+        context.getLog().error("Doris asynchronous Stream Load failed", error);
+    }
+
+    private void awaitUpload() {
+        while (true) {
+            check();
+            try {
+                inFlight.get(100, TimeUnit.MILLISECONDS);
+                check();
+                return;
+            } catch (TimeoutException ignored) {
+                // A stopped executor can discard queued tasks. Recheck cancellation and failures.
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DorisRuntimeException("Doris drain interrupted", e);
+            } catch (ExecutionException e) {
+                throw new DorisRuntimeException("Doris did not confirm the complete flush", e.getCause());
+            }
+        }
+    }
+
+    public synchronized void drain() {
+        seal();
+        awaitUpload();
+    }
+
+    private void check() {
+        if (closed || Thread.currentThread().isInterrupted()) throw new IllegalStateException("Doris write stopped");
+        if (failure != null) throw new DorisRuntimeException("Previous Doris write failed", failure);
+    }
+
+    @Override
+    public void close() {
+        synchronized (confirmation) {
+            closed = true;
+        }
+        worker.shutdownNow();
+        uploads.shutdownNow();
+        uploader.shutdown();
+        synchronized (this) {
+            pending = new Window();
+        }
+    }
+}
