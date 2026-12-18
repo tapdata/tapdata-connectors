@@ -13,6 +13,7 @@ on:
       - 'connectors/**'
       - 'connectors-common/**'
       - 'connectors-javascript/**'
+      - 'file-storages/**'
       - 'pom.xml'
       - '.github/**'
   pull_request:
@@ -21,6 +22,7 @@ on:
       - 'connectors/**'
       - 'connectors-common/**'
       - 'connectors-javascript/**'
+      - 'file-storages/**'
       - 'pom.xml'
       - '.github/**'
   workflow_dispatch:
