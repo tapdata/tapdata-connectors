@@ -8,6 +8,9 @@
     "tags": ["Database"]
   },
   "configOptions": {
+    "capabilities": [
+      { "id": "flush_offset_callback" }
+    ],
     "connection": {
       "type": "object",
       "properties": {
