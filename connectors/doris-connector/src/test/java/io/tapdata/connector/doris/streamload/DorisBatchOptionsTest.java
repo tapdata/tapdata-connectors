@@ -36,14 +36,27 @@ class DorisBatchOptionsTest {
     }
 
     @Test
+    void nodeThresholdsAreIndependentOfThePerTableBuffer() {
+        DataMap node = new DataMap().kv("writeByteBufferCapacity", 1024)
+                .kv("asyncBatchRows", 50000).kv("asyncBatchSizeMiB", 100)
+                .kv("asyncFlushIntervalMs", 60000).kv("asyncUploadConcurrency", 128);
+        DorisBatchOptions options = new DorisBatchOptions(node);
+        assertEquals(50000, options.maxRows);
+        assertEquals(100L << 20, options.maxBytes);
+        assertEquals(60000, options.flushIntervalMs);
+        assertEquals(128, options.uploadConcurrency);
+        assertEquals(1024, node.get("writeByteBufferCapacity"));
+    }
+
+    @Test
     void nodeFormAndRuntimeEnforceTheSameBounds() throws IOException {
         try (InputStream stream = getClass().getResourceAsStream("/spec_doris.json")) {
             assertNotNull(stream);
             JsonNode spec = new ObjectMapper().readTree(stream);
-            checkField(spec, "asyncBatchRows", 10000, 100, 20000);
+            checkField(spec, "asyncBatchRows", 10000, 1, 50000);
             checkField(spec, "asyncBatchSizeMiB", 64, 1, 100);
-            checkField(spec, "asyncFlushIntervalMs", 5000, 1000, 10000);
-            checkField(spec, "asyncUploadConcurrency", 12, 1, 24);
+            checkField(spec, "asyncFlushIntervalMs", 5000, 1000, 60000);
+            checkField(spec, "asyncUploadConcurrency", 12, 1, 128);
         }
     }
 
