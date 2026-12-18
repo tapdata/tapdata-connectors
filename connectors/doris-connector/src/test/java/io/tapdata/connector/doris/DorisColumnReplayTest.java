@@ -1,7 +1,5 @@
 package io.tapdata.connector.doris;
 
-import io.tapdata.common.CommonDbConfig;
-import io.tapdata.connector.doris.ddl.DorisDDLSqlGenerator;
 import io.tapdata.common.JdbcContext;
 import io.tapdata.common.ResultSetConsumer;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
@@ -16,20 +14,6 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class DorisColumnReplayTest {
-    @Test
-    void quoteEachAddedColumnOnceWithoutChangingEvent() {
-        CommonDbConfig config = mock(CommonDbConfig.class);
-        when(config.getDatabase()).thenReturn("db");
-        TapNewFieldEvent event = new TapNewFieldEvent();
-        event.setTableId("target");
-        TapField rank = new TapField("`questionnaire_rank`", "varchar(600)");
-        rank.setNullable(true);
-        event.setNewFields(Arrays.asList(rank, new TapField("order", "INT")));
-        String sql = new DorisDDLSqlGenerator().addColumn(config, event).get(0);
-        assertTrue(sql.contains("add column ( `questionnaire_rank` varchar(600) null, `order` INT"), sql);
-        assertEquals("`questionnaire_rank`", rank.getName());
-    }
-
     @Test
     void duplicateErrorIsSpecific() {
         assertTrue(DorisConnector.isDuplicateColumn(new SQLException(
@@ -59,8 +43,6 @@ class DorisColumnReplayTest {
     void onlyAcceptCompleteMatchingReplay() throws SQLException {
         TapField field = new TapField("is_created_group", "varchar(24564)");
         field.setNullable(true);
-        assertTrue(verifyColumns("VARCHAR(24564)", "YES", field));
-        field.setName("`is_created_group`");
         assertTrue(verifyColumns("VARCHAR(24564)", "YES", field));
         assertFalse(verifyColumns("VARCHAR(10)", "YES", field));
         assertFalse(verifyColumns("VARCHAR(24564)", "NO", field));

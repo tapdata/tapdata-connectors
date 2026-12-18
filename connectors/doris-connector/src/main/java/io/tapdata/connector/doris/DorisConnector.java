@@ -367,7 +367,7 @@ public class DorisConnector extends CommonDbConnector {
                 + event.getTableId().replace("`", "``") + "`";
         Map<String, TapField> pending = new LinkedHashMap<>();
         for (TapField field : event.getNewFields()) {
-            if (pending.put(DorisDDLSqlGenerator.addedColumnName(field.getName()), field) != null) {
+            if (pending.put(field.getName(), field) != null) {
                 return false;
             }
         }
