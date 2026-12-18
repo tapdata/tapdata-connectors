@@ -87,7 +87,7 @@ final class DorisWindowFile implements AutoCloseable {
             start = serializer.batchStart();
             separator = serializer.lineEnd();
             end = serializer.batchEnd();
-            bytes = start.length + end.length;
+            bytes = (long) start.length + end.length;
             setContentEncoding("UTF-8");
             setContentType("application/json");
         }
