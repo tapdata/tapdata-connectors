@@ -14,10 +14,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DorisBatchOptionsTest {
     @Test
-    void oldTasksAndClearedFieldsKeepOriginalThresholds() {
+    void missingModeUsesDiskAndKeepsOriginalThresholds() {
         for (DataMap node : Arrays.asList(null, new DataMap(), new DataMap()
                 .kv("writeByteBufferCapacity", 10240).kv("asyncBatchRows", null).kv("asyncBatchSizeMiB", ""))) {
             DorisBatchOptions options = new DorisBatchOptions(node);
+            assertTrue(options.disk);
             assertEquals(10000, options.maxRows);
             assertEquals(64L << 20, options.maxBytes);
             assertEquals(5000, options.flushIntervalMs);
@@ -50,7 +51,7 @@ class DorisBatchOptionsTest {
 
     @Test
     void batchCapacityAcceptsLegacyAndLargerValuesInMiB() {
-        for (int mib : new int[]{100, 101, 128, 256}) {
+        for (int mib : new int[]{100, 101, 128, 256, 2048}) {
             DorisBatchOptions options = new DorisBatchOptions(Collections.singletonMap("asyncBatchSizeMiB", mib));
             assertEquals(mib * 1024L * 1024L, options.maxBytes);
         }
@@ -62,10 +63,26 @@ class DorisBatchOptionsTest {
             assertNotNull(stream);
             JsonNode spec = new ObjectMapper().readTree(stream);
             checkField(spec, "asyncBatchRows", 10000, 1, 50000);
-            checkField(spec, "asyncBatchSizeMiB", 64, 1, 256);
+            checkField(spec, "asyncBatchSizeMiB", 64, 1, 2048);
             checkField(spec, "asyncFlushIntervalMs", 5000, 1000, 60000);
             checkField(spec, "asyncUploadConcurrency", 12, 1, 128);
         }
+    }
+
+    @Test
+    void diskAllowsTwoGiBWithoutByteCountOverflow() {
+        DataMap disk = new DataMap().kv("asyncCacheMode", "disk");
+        assertEquals(64L << 20, new DorisBatchOptions(disk).maxBytes);
+        assertEquals(1L << 30, new DorisBatchOptions(disk.kv("asyncBatchSizeMiB", 1024)).maxBytes);
+        assertEquals(2L << 30, new DorisBatchOptions(disk.kv("asyncBatchSizeMiB", 2048)).maxBytes);
+        assertThrows(IllegalArgumentException.class, () -> new DorisBatchOptions(disk.kv("asyncBatchSizeMiB", 2049)));
+        DataMap memory = new DataMap().kv("asyncCacheMode", "memory").kv("asyncBatchSizeMiB", 129);
+        assertThrows(IllegalArgumentException.class, () -> new DorisBatchOptions(memory));
+        assertThrows(IllegalArgumentException.class, () -> new DorisBatchOptions(Collections.singletonMap("asyncCacheMode", "unknown")));
+        assertTrue(new DorisBatchOptions(Collections.singletonMap("asyncCacheMode", " ")).disk);
+        DorisBatchOptions explicit = new DorisBatchOptions(memory.kv("asyncBatchSizeMiB", 128));
+        assertFalse(explicit.disk);
+        assertEquals(128L << 20, explicit.maxBytes);
     }
 
     private void checkField(JsonNode spec, String key, int fallback, int min, int max) {
@@ -73,7 +90,15 @@ class DorisBatchOptionsTest {
         JsonNode field = fields.path(key);
         assertEquals(fallback, field.path("default").asInt());
         assertFalse(field.path("required").asBoolean());
-        assertEquals(fields.at("/writeByteBufferCapacity/x-reactions"), field.path("x-reactions"));
+        boolean capacity = "asyncBatchSizeMiB".equals(key);
+        if (capacity) {
+            assertEquals("disk", fields.at("/asyncCacheMode/default").asText());
+            assertEquals(".asyncCacheMode", field.at("/x-reactions/dependencies/1").asText());
+            assertTrue(field.at("/x-reactions/fulfill/schema/x-component-props.max").asText().contains("'memory' ? 128 : " + max));
+            assertTrue(fields.at("/asyncCacheMode/x-reactions/fulfill/state/disabled").asText().contains("> 128"));
+        } else {
+            assertEquals(fields.at("/writeByteBufferCapacity/x-reactions"), field.path("x-reactions"));
+        }
         assertEquals(min, field.path("minimum").asInt());
         assertEquals(max, field.path("maximum").asInt());
         assertEquals(min, field.at("/x-component-props/min").asInt());
@@ -81,6 +106,10 @@ class DorisBatchOptionsTest {
         for (String locale : Arrays.asList("en_US", "zh_CN", "zh_TW")) {
             JsonNode labels = spec.path("messages").path(locale);
             assertFalse(labels.path(key).asText().isEmpty());
+            if (capacity) {
+                assertTrue(labels.path(key + "Tip").asText().contains("1–128 MiB"));
+                assertTrue(labels.path("asyncCacheModeTip").asText().contains("128 MiB"));
+            }
             assertTrue(labels.path(key + "Tip").asText().contains(min + "–" + max));
         }
         new DorisBatchOptions(Collections.singletonMap(key, min));

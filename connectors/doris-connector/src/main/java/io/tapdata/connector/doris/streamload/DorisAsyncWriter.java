@@ -26,6 +26,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import static io.tapdata.base.ConnectorBase.writeListResult;
@@ -45,8 +47,10 @@ public final class DorisAsyncWriter implements AutoCloseable {
     private final ExecutorService uploads;
     private final Object confirmation = new Object();
     private final long tableLimit;
+    private final AtomicLong requestLimit = new AtomicLong(Long.MAX_VALUE);
     private final ScheduledExecutorService worker;
     private Window pending = new Window();
+    private DorisWindowFile uploadingFile;
     private ScheduledFuture<?> deadline;
     private CompletableFuture<Void> inFlight = CompletableFuture.completedFuture(null);
     private volatile boolean closed;
@@ -55,12 +59,19 @@ public final class DorisAsyncWriter implements AutoCloseable {
     private final class Window {
         final Map<String, List<Part>> tables = new LinkedHashMap<>();
         final Map<String, TapCallbackOffset> positions = new LinkedHashMap<>();
+        DorisWindowFile file;
         long bytes;
         int rows;
-        int parts;
+        final AtomicInteger loads = new AtomicInteger();
         int tableChanges;
         int columnChanges;
         int capacitySplits;
+
+        DorisWindowFile.Part diskPart() {
+            if (!batch.disk) return null;
+            if (file == null) file = new DorisWindowFile();
+            return file.new Part(serializer);
+        }
 
         void add(TapTable table, Set<String> columns, boolean aggregate, byte[] data) {
             List<Part> partsForTable = tables.computeIfAbsent(table.getId(), key -> new ArrayList<>());
@@ -76,9 +87,8 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 if (tableChanged || columnsChanged || full) part = null;
             }
             if (part == null) {
-                part = new Part(table, columns);
+                part = new Part(table, columns, diskPart());
                 partsForTable.add(part);
-                parts++;
                 bytes += part.batch.getContentLength();
             }
             long before = part.batch.getContentLength();
@@ -91,9 +101,10 @@ public final class DorisAsyncWriter implements AutoCloseable {
     private final class Part {
         final TapTable table;
         final Set<String> columns;
-        final DorisBatch batch = new DorisBatch(tableLimit, serializer);
+        final DorisBatch batch;
 
-        Part(TapTable table, Set<String> columns) {
+        Part(TapTable table, Set<String> columns, DorisWindowFile.Part disk) {
+            batch = new DorisBatch(tableLimit, serializer, disk);
             this.table = table;
             this.columns = new HashSet<>(columns);
             batch.write(serializer.batchStart());
@@ -162,7 +173,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
             schedule();
             return true;
         } catch (Throwable error) {
-            failure = error;
+            fail(error);
             throw error;
         }
     }
@@ -210,11 +221,13 @@ public final class DorisAsyncWriter implements AutoCloseable {
         if (deadline != null) deadline.cancel(false);
         deadline = null;
         Window window = pending;
+        if (window.file != null) window.file.seal();
+        uploadingFile = window.file;
         pending = new Window();
         long started = System.nanoTime();
         List<CompletableFuture<Void>> tasks = new ArrayList<>();
         for (List<Part> parts : window.tables.values()) {
-            tasks.add(CompletableFuture.runAsync(() -> upload(parts), uploads));
+            tasks.add(CompletableFuture.runAsync(() -> upload(window, parts), uploads));
         }
         inFlight = CompletableFuture.allOf(tasks.toArray(new CompletableFuture<?>[0]))
                 .thenRunAsync(() -> {
@@ -228,22 +241,22 @@ public final class DorisAsyncWriter implements AutoCloseable {
                     }
                     if (window.rows > 0) {
                         TapLogger.info("DorisAsyncWriter", "rows={} tables={} loads={} tableChanges={} "
-                                        + "columnChanges={} capacitySplits={} confirmed={} elapsedMs={} trigger={} bytes={}",
-                                window.rows, window.tables.size(), window.parts, window.tableChanges,
+                                        + "columnChanges={} capacitySplits={} confirmed={} elapsedMs={} trigger={} bytes={} cache={}",
+                                window.rows, window.tables.size(), window.loads.get(), window.tableChanges,
                                 window.columnChanges, window.capacitySplits, window.positions.size(),
-                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), trigger, window.bytes);
+                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), trigger, window.bytes, batch.disk ? "disk" : "memory");
                     }
                 }, uploads).whenComplete((unused, error) -> {
+                    if (window.file != null) window.file.close();
                     if (error != null) fail(error);
                 });
     }
 
-    private void upload(List<Part> parts) {
+    private void upload(Window window, List<Part> parts) {
         try {
             context.configContext();
             for (Part part : parts) {
-                check();
-                uploader.get().uploadBatch(part.table, part.columns, part.batch);
+                uploadPart(window, part);
             }
         } catch (Throwable error) {
             fail(error);
@@ -251,11 +264,44 @@ public final class DorisAsyncWriter implements AutoCloseable {
         }
     }
 
-    private void fail(Throwable error) {
-        if (!closed && failure == null) {
-            failure = error;
-            context.getLog().error("Doris asynchronous Stream Load failed", error);
+    // Each successful prefix is sent once. Never retry timeouts or ambiguous responses here.
+    private void uploadPart(Window window, Part part) throws Exception {
+        DorisBatch original = part.batch;
+        int from = 0;
+        while (from < original.rows()) {
+            check();
+            long max = requestLimit.get();
+            DorisBatch request = max == Long.MAX_VALUE ? original : original.jsonPart(from, max, serializer);
+            window.loads.incrementAndGet();
+            try {
+                uploader.get().uploadBatch(part.table, part.columns, request);
+                from += request.rows();
+            } catch (DorisRequestLimit rejected) {
+                if (!(serializer instanceof JsonSerializer) || request.rows() == 1 || rejected.sent != request.getContentLength()
+                        || rejected.limit <= 0 || rejected.limit >= rejected.sent) throw rejected;
+                long effective = requestLimit.accumulateAndGet(rejected.limit, Math::min);
+                TapLogger.info("DorisAsyncWriter", "Splitting rejected JSON request of {} bytes at {} bytes",
+                        rejected.sent, effective);
+            }
         }
+    }
+
+    private void fail(Throwable error) {
+        synchronized (confirmation) {
+            if (closed || failure != null) return;
+            failure = error;
+        }
+        // Publish failure before waiting for the admission lock: drain may be waiting for this worker.
+        releaseWindows();
+        context.getLog().error("Doris asynchronous Stream Load failed", error);
+    }
+
+    private synchronized void releaseWindows() {
+        if (deadline != null) deadline.cancel(false);
+        if (pending.file != null) pending.file.close();
+        if (uploadingFile != null) uploadingFile.close();
+        pending = new Window();
+        uploadingFile = null;
     }
 
     private void awaitUpload() {
@@ -277,8 +323,13 @@ public final class DorisAsyncWriter implements AutoCloseable {
     }
 
     public synchronized void drain() {
-        seal("drain");
-        awaitUpload();
+        try {
+            seal("drain");
+            awaitUpload();
+        } catch (RuntimeException | Error error) {
+            fail(error);
+            throw error;
+        }
     }
 
     private void check() {
@@ -291,11 +342,10 @@ public final class DorisAsyncWriter implements AutoCloseable {
         synchronized (confirmation) {
             closed = true;
         }
+        // Cancelled upload tasks may never run their completion handlers.
+        releaseWindows();
         worker.shutdownNow();
         uploads.shutdownNow();
         loaders.forEach(DorisStreamLoader::shutdown);
-        synchronized (this) {
-            pending = new Window();
-        }
     }
 }
