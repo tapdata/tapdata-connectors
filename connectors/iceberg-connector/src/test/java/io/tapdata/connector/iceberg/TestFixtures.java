@@ -42,6 +42,15 @@ public final class TestFixtures {
 
     private TestFixtures() {}
 
+    /**
+     * File format of every table a fixture creates. The unit test suite runs once per format: the
+     * second pass sets {@code -Dtapdata.iceberg.test.fileFormat=orc} (see the surefire execution
+     * in pom.xml), so the same read-back tests cover Parquet and ORC.
+     */
+    public static final String TEST_FILE_FORMAT =
+            System.getProperty("tapdata.iceberg.test.fileFormat", "parquet");
+    public static final String DATA_FILE_EXTENSION = "." + TEST_FILE_FORMAT;
+
     public static final class MemoryKVMap implements KVMap<Object> {
         private final Map<String, Object> delegate = new LinkedHashMap<>();
 
@@ -176,6 +185,7 @@ public final class TestFixtures {
             Map<String, String> extraProps) {
         Map<String, String> props = new LinkedHashMap<>();
         props.put(TableProperties.FORMAT_VERSION, String.valueOf(formatVersion));
+        props.put(TableProperties.DEFAULT_FILE_FORMAT, TEST_FILE_FORMAT);
         if (extraProps != null) {
             props.putAll(extraProps);
         }

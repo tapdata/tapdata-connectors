@@ -15,7 +15,7 @@ description: "Iceberg 目标端连接器的实现任务清单"
 ## Format: `[ID] [P?] [Story] Description`
 
 - **[P]**: 可并行（不同文件，不依赖未完成的任务）
-- **[Story]**: 所属用户故事（US1–US7）
+- **[Story]**: 所属用户故事（US1–US8）
 - 描述里给出确切文件路径
 
 ## Path Conventions
@@ -264,6 +264,55 @@ description: "Iceberg 目标端连接器的实现任务清单"
 
 ---
 
+## Phase 12: User Story 8 - 写入 ORC 格式的表 (Priority: P2)
+
+> 2026-12-19 增补。依据 Spec US8、FR-027–FR-031 与附录 §23。O-5、O-6、O-7 尚待用户确认，如结论变化先改 Spec 再调整对应任务。
+
+**Goal**: ORC 表获得与 Parquet 表完全相同的写入能力；每张表的文件格式按规则一次确定，可配置、可预检
+
+**Independent Test**: 连接配置指定 ORC 后，对版本 1、2、3 新建表做初始同步与混合变更，读回结果与同一份数据写进 Parquet 表一致；对事先设为 ORC 的已有表、默认格式不受支持的已有表各验证一次（Spec A11–A14；`quickstart.md` 尚未补故事 8）
+
+**验证关口（Spec §23.7）**: 先于本阶段其余任务，结论不成立时回到 Spec §23 调整方案
+
+- [X] T078 在 `connectors/iceberg-connector/pom.xml` 加入 `org.apache.iceberg:iceberg-orc:1.12.0`，跑 `mvn dependency:tree`：依赖树新增的只有 `iceberg-orc` 一条，ORC 相关构件原本就由 `iceberg-data` 以运行期依赖带入（Spec F15）；`hive-metastore` 仍排除旧版 `orc-core`；现有单元测试全绿
+- [X] T079 [P] 验证写入属性对 ORC 删除文件同样生效：**成立**。按文件大小比较会得出错误结论（只含主键的删除文件经 ORC 游程编码后几乎压不动），改为用 ORC 读取器读出文件内的压缩标记，五种编码对数据文件、按主键删除、位置删除全部一致，见 `OrcCompressionTest`
+- [X] T080 [P] 验证 ORC 的数据文件在 S3A（RustFS）上可写可读：**成立**（`RustfsSmokeIT` 的 ORC 用例）。已验证 V2 跨提交等值删除、同批位置删除和读回（§23.7 关口 3）
+- [X] T081 [P] 验证 1582 年 10 月 15 日之前的时间戳写入 ORC 列后读回一致（Spec R-10）：**成立**，`1000-01-01`、`1582-10-04` 等值在两种格式下均原样读回，无需拒绝逻辑
+- [X] T082 [P] shaded jar 从 834,408,590 字节变为 834,587,022 字节，增加 178,432 字节（约 0.02%）；ORC 类原本就在包里，增量来自连接器自身的代码。引擎加载耗时的变化未测
+- [X] T083 把 T078–T082 的结论汇总为 `research.md` 的 R-11；任何一项不成立都要先更新 Spec §23
+
+**验证关口结论（2026-12-19）**: 五项全部有记录，结论见各任务与 `research.md` R-11。过程中发现一个与 ORC 无关的既有隐患 Hadoop 文件系统缓存不比较配置，记为 Spec R-12，已修复。
+
+### Tests for User Story 8 ⚠️
+
+- [X] T084 [P] [US8] 写测试 `T/config/DataFileFormatTest.java`，按 Spec §23.2 逐行覆盖：未指定时跟随已有表的默认格式；显式指定时按配置；表的默认格式不受支持时 `ICEBERG_CONFIG_INVALID`；新建表登记最终格式；显式配置与 `tableProperties` 冲突时以配置为准；`write.delete.format.default` 被忽略
+- [X] T085 [P] [US8] 写测试 `T/config/IcebergWriteOptionsTest.java`：`fileFormat` 与 `orcCompressionCodec` 的合法值原样保留（大小写、首尾空白归一），非法值报 `ICEBERG_CONFIG_INVALID`
+- [X] T086 [P] [US8] 测试矩阵改为整体再跑一遍而不是逐个参数化：`TestFixtures` 建表时统一使用系统属性 `tapdata.iceberg.test.fileFormat` 指定的格式，`pom.xml` 的 surefire 增加第二个执行 `orc-test`，整套单元测试用 Parquet、ORC 各跑一遍；去掉测试里写死的 Parquet 断言（删除文件格式、数据文件后缀）
+- [X] T087 [P] [US8] 边界值往返 `T/schema/FileTypeEdgeValueRoundTripTest.java`（1582 年前后的时间戳、微秒精度、`decimal(38)`，两种格式各跑一遍）；全部类型的往返由现有的 `TapTypeMapperTest` 在 ORC 那一轮覆盖（NaN 由类型映射转为空值，不进文件）
+- [X] T088 [P] [US8] `src/it/java/.../RustfsSmokeIT.java` 按格式参数化（Parquet、ORC 各一例）：指定 `fileFormat`，建表、写入、读回，断言数据文件后缀与表属性；禁用全局 S3A 缓存后，两轮使用相同桶名、不同端点，未手动驱逐客户端（Spec R-12）
+- [X] T089 [P] [US8] 扩展 `T/service/LoggingTest.java`：`iceberg_commit` 带 `fileFormat`；配置与表格式不一致时有一条 `iceberg_file_format_mismatch`，字段齐全且不含凭据
+
+### Implementation for User Story 8
+
+- [X] T090 [US8] 新增 `M/config/DataFileFormat.java`：枚举 `PARQUET`、`ORC`；集中实现 Spec §23.2 的解析、校验、错误消息，以及转成 Iceberg `FileFormat` 与压缩属性名
+- [X] T091 [US8] `M/table/TableHandle.java` 增加 `format` 字段；`M/table/TableResolver.java` 在 `load` 与 `create` 返回前解析格式，`create` 把最终格式登记为表属性 `write.format.default`
+- [X] T092 [US8] 改 `M/write/RecordAppendTaskWriter.java` 与 `M/write/RecordDeltaTaskWriter.java`：写死的 `FileFormat.PARQUET` 全部换成按表取格式；数据文件与删除文件传同一个格式；增量路径同时覆盖数据与删除文件的压缩属性
+- [X] T093 [US8] `M/config/IcebergWriteOptions.java`、`M/config/IcebergConfig.java` 增加 `fileFormat` 与 `orcCompressionCodec` 的解析与校验
+- [ ] T094 [US8] `connectors/iceberg-connector/src/main/resources/spec.json` 及其 i18n 键增加两个节点级配置项；`fileFormat` 为下拉（跟随表 / parquet / orc）。**定义已加，剩“在引擎界面确认可选可保存”未做**
+- [X] T095 [US8] 提交日志事件增加 `fileFormat`；实现 `iceberg_file_format_mismatch` 告警
+- [X] T096 [US8] 更新 `connectors/iceberg-connector/README.md` 与 `src/main/resources/docs/iceberg_{zh_CN,en_US}.md`：支持 Parquet 与 ORC、格式决定规则、O-5 带来的行为变化、ORC 的内存与压缩说明、Hive 早先写出的 ORC 表读回注意事项
+- [X] T097 [US8] 完整构建通过：单元测试 Parquet、ORC 各 92 个全绿；集成测试 7 个（`RustfsSmokeIT` 两种格式均通过，共 5 个通过，外部 Hive 和 MinIO 各跳过 1 个）；shaded jar 不含 `org/testcontainers`。**Spec A11、A12 的引擎内验收未做**
+
+### 2026-12-19 正确性回归
+
+- [X] 通过不同表默认格式和异常属性验证 ORC 全量、V2 增量物理文件、读回、告警和跨批次日志。单独验证连接发现包含 Avro 表及按请求分批返回。
+- [X] 通过并发测试验证同一源通道的回调先后顺序。忽略缺同步阶段或缺位点的心跳。V1 滚动后只累计剩余段，阶段切换与全量结束均派发就绪位点。
+- [X] 对齐 Web 目标节点表级配置、Hadoop 3.4.3 存储协议和时间类型转换。测试覆盖表级值覆盖空节点字段、非法日期及上游变换。
+
+**Checkpoint**: ORC 表与 Parquet 表写入能力对等
+
+---
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies
@@ -278,6 +327,7 @@ description: "Iceberg 目标端连接器的实现任务清单"
 - **US5（Phase 8）、US6（Phase 9）**: 依赖 Phase 3；彼此独立
 - **US7（Phase 10）**: 依赖 Phase 6（覆盖最终提交、恢复日志与 `CatalogHandle` 关闭）
 - **Polish（Phase 11）**: 依赖以上全部
+- **US8（Phase 12）**: 依赖 Phase 3–6（在现有写入与提交路径上改）；**阻塞所有**：T079–T082 可并行，T083 汇总后才开始 T084 以后的任务
 
 ### User Story Dependencies
 

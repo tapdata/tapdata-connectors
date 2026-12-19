@@ -1,5 +1,6 @@
 package io.tapdata.connector.iceberg.write;
 
+import io.tapdata.connector.iceberg.config.DataFileFormat;
 import io.tapdata.connector.iceberg.config.IcebergWriteOptions;
 import io.tapdata.connector.iceberg.table.TableHandle;
 import org.apache.iceberg.FileFormat;
@@ -34,7 +35,7 @@ import java.util.Set;
  * to {@link Record} + {@link InternalRecordWrapper} (Spec §4.6.2 & §22.2).
  *
  * <p>Uses {@code useDv = tableHandle.formatVersion() >= 3} so V3 tables emit Puffin deletion
- * vectors for same-commit deduplication while V2 tables emit Parquet position deletes, with
+ * vectors for same-commit deduplication while V2 tables emit position deletes, with
  * equality deletes for cross-commit updates/deletes. Partitioned tables route via
  * {@code new PartitionKey(spec, deleteSchema)} so PK-only {@code DELETE} events work seamlessly.
  */
@@ -62,7 +63,9 @@ public final class RecordDeltaTaskWriter extends BaseTaskWriter<Record> {
             throw new IllegalArgumentException("equalityFieldIds must not be empty");
         }
 
-        Table table = tableHandle.table();
+        Table table = WriterTable.forHandle(tableHandle);
+        DataFileFormat format = tableHandle.format();
+        FileFormat icebergFormat = format.toIceberg();
         Schema schema = table.schema();
         Schema deleteSchema = TypeUtil.select(schema, equalityFieldIds);
         int[] eqIds = equalityFieldIds.stream().mapToInt(Integer::intValue).toArray();
@@ -74,13 +77,15 @@ public final class RecordDeltaTaskWriter extends BaseTaskWriter<Record> {
                         TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT);
 
         Map<String, String> writerProps = new LinkedHashMap<>();
-        writerProps.put(
-                TableProperties.PARQUET_COMPRESSION, options.getParquetCompressionCodec());
+        String codec = options.compressionCodecFor(format);
+        writerProps.put(format.compressionProperty(), codec);
+        writerProps.put(format.deleteCompressionProperty(), codec);
 
+        // Delete files share the data file format, so both are passed explicitly.
         FileWriterFactory<Record> fileWriterFactory =
                 new GenericFileWriterFactory.Builder(table)
-                        .dataFileFormat(FileFormat.PARQUET)
-                        .deleteFileFormat(FileFormat.PARQUET)
+                        .dataFileFormat(icebergFormat)
+                        .deleteFileFormat(icebergFormat)
                         .dataSchema(schema)
                         .equalityFieldIds(eqIds)
                         .equalityDeleteRowSchema(deleteSchema)
@@ -90,13 +95,13 @@ public final class RecordDeltaTaskWriter extends BaseTaskWriter<Record> {
         // Omit operationId so OutputFileFactory assigns a fresh UUID per writer and retries never overwrite files.
         OutputFileFactory outputFileFactory =
                 OutputFileFactory.builderFor(table, 0, commitSeq)
-                        .format(FileFormat.PARQUET)
+                        .format(icebergFormat)
                         .build();
 
         boolean useDv = tableHandle.formatVersion() >= 3;
         return new RecordDeltaTaskWriter(
                 table.spec(),
-                FileFormat.PARQUET,
+                icebergFormat,
                 fileWriterFactory,
                 outputFileFactory,
                 table.io(),

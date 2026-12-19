@@ -7,6 +7,9 @@ import io.tapdata.connector.iceberg.commit.CommitStateStore;
 import io.tapdata.connector.iceberg.commit.MicroBatchCoordinator;
 import io.tapdata.connector.iceberg.commit.TableCommitter;
 import io.tapdata.connector.iceberg.config.IcebergConfig;
+import io.tapdata.connector.iceberg.schema.OperationMarkerColumn;
+import io.tapdata.connector.iceberg.write.AppendOnlyStrategy;
+import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import org.apache.iceberg.PartitionSpec;
@@ -17,6 +20,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -31,6 +35,54 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class V1CdcTest {
+
+    @Test
+    void rollCountsOnlyTheRemainingSegmentAndStageChangesReleaseOffsets(@TempDir Path dir)
+            throws Exception {
+        CatalogHandle catalog = TestFixtures.newLocalHadoopCatalog(dir, "db");
+        IcebergConfig config = TestFixtures.newTestConfig(dir, "db", 2, 60_000);
+        TapTable tapTable = TestFixtures.simpleTapTable("t");
+        Table table = TestFixtures.createTableWithVersion(catalog, "db", "t",
+                new Schema(List.of(Types.NestedField.required(1, "id", Types.LongType.get()),
+                        Types.NestedField.optional(2, "name", Types.StringType.get())), Set.of(1)),
+                PartitionSpec.unpartitioned(), 1, Map.of());
+        List<Object> seen = new ArrayList<>();
+        CommitStateStore store = new CommitStateStore(new TestFixtures.MemoryKVMap());
+        String user = store.commitUser();
+        MicroBatchCoordinator coordinator = new MicroBatchCoordinator(2, 60_000);
+        IcebergService service = new IcebergService(config, catalog, store,
+                new TableCommitter(new CommitPlanner(user), user), coordinator,
+                offset -> seen.add(((TapCallbackOffset) offset).get(TapCallbackOffset.KEY_STREAM_OFFSET)), null);
+        try {
+            service.writeRecords(null, List.of(
+                    TestFixtures.cdcInsert("t", Map.of("id", 1L), "lane", "1", 1L)), tapTable);
+            // Advance only the encoded row index to avoid writing 16 million fixture rows.
+            Field sessions = IcebergService.class.getDeclaredField("sessions");
+            sessions.setAccessible(true);
+            Field writers = TableSessionManager.class.getDeclaredField("openWriters");
+            writers.setAccessible(true);
+            var writer = (TableSessionManager.OpenTableWriter)
+                    ((Map<?, ?>) writers.get(sessions.get(service))).get("db.t");
+            Field pending = AppendOnlyStrategy.class.getDeclaredField("pendingRecords");
+            pending.setAccessible(true);
+            pending.setLong(writer.strategy, OperationMarkerColumn.MAX_ROWS_PER_COMMIT - 1);
+
+            service.writeRecords(null, List.of(
+                    TestFixtures.cdcInsert("t", Map.of("id", 2L), "lane", "2", 2L),
+                    TestFixtures.cdcInsert("t", Map.of("id", 3L), "lane", "3", 3L)), tapTable);
+            assertEquals(1, coordinator.captureCommitTarget("db.t").getBufferedRecords());
+            assertEquals(List.of("1"), seen);
+            service.writeRecords(null, List.of(TestFixtures.initialInsert("t", Map.of("id", 4L))), tapTable);
+            assertEquals(List.of("1", "2", "3"), seen);
+            service.writeRecords(null, List.of(
+                    TestFixtures.cdcInsert("t", Map.of("id", 5L), "lane", "5", 5L)), tapTable);
+            service.afterInitialSync(null, tapTable);
+            assertEquals(List.of("1", "2", "3", "5"), seen);
+            assertEquals(5, TestFixtures.readAllRows(table).size());
+        } finally {
+            service.stop();
+        }
+    }
 
     @Test
     void appendsWithOpMarkersMonotonicAcrossCommitsAndRestartsAndSplitsPkUpdate(@TempDir Path tempDir)

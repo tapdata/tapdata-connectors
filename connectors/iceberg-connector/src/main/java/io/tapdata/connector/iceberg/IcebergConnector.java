@@ -1,6 +1,7 @@
 package io.tapdata.connector.iceberg;
 
 import io.tapdata.base.ConnectorBase;
+import io.tapdata.connector.iceberg.schema.TapTypeMapper;
 import io.tapdata.connector.iceberg.service.IcebergService;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.control.ControlEvent;
@@ -14,18 +15,12 @@ import io.tapdata.entity.event.ddl.table.TapDropTableEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
-import io.tapdata.connector.iceberg.schema.TapTypeMapper;
 import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateTimeValue;
 import io.tapdata.entity.schema.value.TapDateValue;
 import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.entity.schema.value.TapYearValue;
-import java.sql.Date;
-import java.sql.Time;
-import java.sql.Timestamp;
-import java.time.LocalDate;
-import java.time.LocalTime;
 import io.tapdata.pdk.apis.annotations.TapConnectorClass;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
@@ -91,8 +86,15 @@ public class IcebergConnector extends ConnectorBase {
             Consumer<List<TapTable>> consumer)
             throws Throwable {
         List<TapTable> discovered = requireService().discoverTables(tables);
-        if (discovered != null && !discovered.isEmpty()) {
+        if (discovered == null || discovered.isEmpty()) {
+            return;
+        }
+        if (tableSize <= 0 || discovered.size() <= tableSize) {
             consumer.accept(discovered);
+            return;
+        }
+        for (int start = 0; start < discovered.size(); start += tableSize) {
+            consumer.accept(discovered.subList(start, Math.min(start + tableSize, discovered.size())));
         }
     }
 
@@ -124,73 +126,21 @@ public class IcebergConnector extends ConnectorBase {
         // list/map/struct columns preserve structured values; only TapRawValue serializes to text.
         codecRegistry.registerFromTapValue(
                 TapRawValue.class,
-                "STRING",
                 raw -> raw != null && raw.getValue() != null ? toJson(raw.getValue()) : null);
+        codecRegistry.registerFromTapValue(TapYearValue.class, value -> {
+            DateTime year = validDateTime(value == null ? null : value.getValue());
+            return year == null ? null : TapTypeMapper.extractYear(year);
+        });
         codecRegistry.registerFromTapValue(
-                TapYearValue.class,
-                "INT",
-                yearVal -> {
-                    if (yearVal == null) {
-                        return null;
-                    }
-                    Object origin = yearVal.getOriginValue();
-                    if (origin instanceof Number) {
-                        return ((Number) origin).intValue();
-                    }
-                    if (origin instanceof Date) {
-                        return ((Date) origin).toLocalDate().getYear();
-                    }
-                    DateTime dt = yearVal.getValue();
-                    if (dt == null || dt.isContainsIllegal()) {
-                        return null;
-                    }
-                    return TapTypeMapper.extractYear(dt);
-                });
+                TapDateValue.class, value -> validDateTime(value == null ? null : value.getValue()));
         codecRegistry.registerFromTapValue(
-                TapDateValue.class,
-                "DATE",
-                dateVal -> {
-                    if (dateVal == null) {
-                        return null;
-                    }
-                    Object origin = dateVal.getOriginValue();
-                    if (origin instanceof Date) {
-                        return ((Date) origin).toLocalDate();
-                    }
-                    if (origin instanceof LocalDate) {
-                        return origin;
-                    }
-                    return dateVal.getValue();
-                });
+                TapTimeValue.class, value -> validDateTime(value == null ? null : value.getValue()));
         codecRegistry.registerFromTapValue(
-                TapTimeValue.class,
-                "TIME",
-                timeVal -> {
-                    if (timeVal == null) {
-                        return null;
-                    }
-                    Object origin = timeVal.getOriginValue();
-                    if (origin instanceof Time) {
-                        return ((Time) origin).toLocalTime();
-                    }
-                    if (origin instanceof LocalTime) {
-                        return origin;
-                    }
-                    return timeVal.getValue();
-                });
-        codecRegistry.registerFromTapValue(
-                TapDateTimeValue.class,
-                "TIMESTAMP",
-                dtVal -> {
-                    if (dtVal == null) {
-                        return null;
-                    }
-                    Object origin = dtVal.getOriginValue();
-                    if (origin instanceof Timestamp) {
-                        return origin;
-                    }
-                    return dtVal.getValue();
-                });
+                TapDateTimeValue.class, value -> validDateTime(value == null ? null : value.getValue()));
+    }
+
+    private static DateTime validDateTime(DateTime value) {
+        return value == null || value.isContainsIllegal() ? null : value;
     }
 
     private void writeRecord(

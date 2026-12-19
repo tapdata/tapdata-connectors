@@ -103,6 +103,7 @@ class CatalogProviderFactoryTest {
                         new SecretRedactor(java.util.List.of("AKIA_TEST", "SUPER_SECRET_KEY")));
         org.apache.hadoop.conf.Configuration conf = HadoopCatalogProvider.buildHadoopConfiguration(s3Cfg);
         assertEquals("org.apache.hadoop.fs.s3a.S3AFileSystem", conf.get("fs.s3a.impl"));
+        assertTrue(conf.getBoolean("fs.s3a.impl.disable.cache", false));
         assertEquals("AKIA_TEST", conf.get("fs.s3a.access.key"));
         assertEquals("SUPER_SECRET_KEY", conf.get("fs.s3a.secret.key"));
         assertEquals("http://127.0.0.1:9000", conf.get("fs.s3a.endpoint"));
@@ -195,6 +196,13 @@ class CatalogProviderFactoryTest {
         assertEquals(IcebergErrorCode.ICEBERG_CONFIG_INVALID, ex.getErrorCode());
         assertTrue(ex.getMessage().contains("oss"));
 
+        for (String scheme : java.util.List.of("s3", "s3n")) {
+            cfg.put("warehouse", scheme + "://bucket/wh");
+            IcebergConnectorException invalid = assertThrows(
+                    IcebergConnectorException.class, () -> IcebergConfig.fromMaps(cfg, null, null));
+            assertEquals(IcebergErrorCode.ICEBERG_CONFIG_INVALID, invalid.getErrorCode());
+            assertTrue(invalid.getMessage().contains("s3a://"));
+        }
         cfg.put("warehouse", "s3a://bucket/wh");
         cfg.put("pathStyleAccess", false);
         assertEquals(false, IcebergConfig.fromMaps(cfg, null, null).isPathStyleAccess());

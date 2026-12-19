@@ -14,10 +14,10 @@ import io.tapdata.entity.schema.TapTable;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.data.Record;
 import org.junit.jupiter.api.Assumptions;
 import com.github.dockerjava.api.DockerClient;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
@@ -40,9 +40,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Smoke test against a RustFS object store started with Testcontainers: the connector must
- * create a table over S3A, write rows, and read the same rows back through Iceberg.
+ * create a V2 table, append rows and verify cross-commit and same-commit upserts over S3A.
  *
- * <p>Skipped (reported as one skipped test) when no Docker daemon is reachable, or when no configured
+ * <p>Runs once per data file format: the connector creates the table with the configured
+ * {@code fileFormat}, so both the Parquet and the ORC write path are exercised on S3A.
+ *
+ * <p>Skipped per format when no Docker daemon is reachable, or when no configured
  * registry serves the images; see {@link DockerImages}. The assumptions live in the test method on purpose:
  * an assumption aborted in {@code @BeforeAll} is reported as zero tests run.
  */
@@ -58,8 +61,10 @@ public class RustfsSmokeIT {
     private static final String NAMESPACE = "rustfs_db";
     private static final String TABLE = "rustfs_orders";
 
-    @Test
-    void createsTableWritesAndReadsBackThroughS3a() throws Exception {
+    @ParameterizedTest(name = "fileFormat = {0}")
+    @ValueSource(strings = {"parquet", "orc"})
+    void createsTableWritesAndReadsBackThroughS3a(String fileFormat) throws Exception {
+        String tableName = TABLE + "_" + fileFormat;
         DockerClient docker = DockerImages.dockerClientOrNull();
         Assumptions.assumeTrue(docker != null, "Skipping RustFS IT: no Docker daemon is reachable");
         List<String> registries = DockerImages.registries();
@@ -82,7 +87,7 @@ public class RustfsSmokeIT {
             conn.put("endpoint", endpoint);
             conn.put("region", "us-east-1");
             IcebergConfig config =
-                    IcebergConfig.fromMaps(conn, Collections.emptyMap(), Collections.emptyMap());
+                    IcebergConfig.fromMaps(conn, Map.of("fileFormat", fileFormat), Collections.emptyMap());
 
             HadoopCatalogProvider provider = new HadoopCatalogProvider();
             provider.testConnection(CatalogConfig.from(config));
@@ -97,34 +102,17 @@ public class RustfsSmokeIT {
                                 handle,
                                 store,
                                 new TableCommitter(new CommitPlanner(user), user),
-                                new MicroBatchCoordinator(10, 60_000L),
+                                new MicroBatchCoordinator(2, 60_000L),
                                 o -> {},
                                 null);
                 try {
-                    TapTable tapTable = TestFixtures.simpleTapTable(TABLE);
+                    TapTable tapTable = TestFixtures.simpleTapTable(tableName);
                     service.createTable(null, new TapCreateTableEvent().table(tapTable));
-                    service.writeRecords(
-                            null,
-                            List.of(
-                                    TestFixtures.initialInsert(TABLE, Map.of("id", 1L, "name", "alpha")),
-                                    TestFixtures.initialInsert(TABLE, Map.of("id", 2L, "name", "beta")),
-                                    TestFixtures.initialInsert(TABLE, Map.of("id", 3L, "name", "gamma"))),
-                            tapTable);
-                    service.afterInitialSync(null, tapTable);
-
-                    Table table = handle.catalog().loadTable(TableIdentifier.of(NAMESPACE, TABLE));
+                    Table table = handle.catalog().loadTable(TableIdentifier.of(NAMESPACE, tableName));
                     assertEquals("true", table.properties().get(TableProperties.OBJECT_STORE_ENABLED));
                     assertTrue(table.location().startsWith("s3a://" + BUCKET + "/"), table.location());
-                    assertTrue(table.currentSnapshot() != null, "initial sync must produce a snapshot");
-
-                    Map<Long, String> byId = new LinkedHashMap<>();
-                    for (Record row : TestFixtures.readAllRows(table)) {
-                        byId.put((Long) row.getField("id"), (String) row.getField("name"));
-                    }
-                    assertEquals(
-                            Map.of(1L, "alpha", 2L, "beta", 3L, "gamma"),
-                            byId,
-                            "rows written over S3A must read back unchanged from RustFS");
+                    assertEquals(fileFormat, table.properties().get(TableProperties.DEFAULT_FILE_FORMAT));
+                    V2WriteAssertions.assertInitialAndCdc(service, tapTable, table, fileFormat);
                 } finally {
                     service.stop();
                 }

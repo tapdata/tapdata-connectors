@@ -84,6 +84,7 @@ public final class MicroBatchCoordinator {
         private final TapCallbackOffset payload;
         private final Map<String, Long> requiredTableGenerations;
         private final boolean controlEvent;
+        private boolean inFlight; // guarded by the coordinator lock, only possible on a lane head
 
         CallbackReservation(
                 String sourceLane,
@@ -223,11 +224,8 @@ public final class MicroBatchCoordinator {
             CallbackReservation reservation =
                     new CallbackReservation(sourceLane, offset, barrier, true);
             Deque<CallbackReservation> queue = laneQueue(sourceLane);
-            if (queue.isEmpty() && reservation.isSatisfiedBy(tables)) {
-                return reservation;
-            }
             queue.addLast(reservation);
-            return null;
+            return claimHeadLocked(queue);
         }
     }
 
@@ -240,8 +238,8 @@ public final class MicroBatchCoordinator {
     }
 
     /**
-     * Marks {@code target} as committed and drains all newly satisfied reservations from the heads
-     * of every {@code sourceLane} queue in arrival order.
+     * Marks the target committed and claims at most one ready callback per idle lane.
+     * Each successful invocation must be acknowledged with {@link #callbackSucceeded}.
      */
     public List<CallbackReservation> markCommitted(CommitTarget target) {
         Objects.requireNonNull(target, "target");
@@ -306,11 +304,37 @@ public final class MicroBatchCoordinator {
     private List<CallbackReservation> drainReadyReservationsLocked() {
         List<CallbackReservation> ready = new ArrayList<>();
         for (Deque<CallbackReservation> queue : laneQueues.values()) {
-            while (!queue.isEmpty() && queue.peekFirst().isSatisfiedBy(tables)) {
-                ready.add(queue.removeFirst());
+            CallbackReservation head = claimHeadLocked(queue);
+            if (head != null) {
+                ready.add(head);
             }
         }
         return ready;
+    }
+
+    private CallbackReservation claimHeadLocked(Deque<CallbackReservation> queue) {
+        CallbackReservation head = queue.peekFirst();
+        if (head == null || head.inFlight || !head.isSatisfiedBy(tables)) {
+            return null;
+        }
+        head.inFlight = true;
+        return head;
+    }
+
+    /** Keep the lane blocked until the engine accepts its offset, then hand off the next head. */
+    public CallbackReservation callbackSucceeded(CallbackReservation completed) {
+        synchronized (lock) {
+            Deque<CallbackReservation> queue = laneQueues.get(completed.sourceLane);
+            if (queue == null || queue.peekFirst() != completed || !completed.inFlight) {
+                throw new IllegalStateException("Unexpected callback for lane " + completed.sourceLane);
+            }
+            queue.removeFirst();
+            if (queue.isEmpty()) {
+                laneQueues.remove(completed.sourceLane);
+                return null;
+            }
+            return claimHeadLocked(queue);
+        }
     }
 
     private Map<String, Long> snapshotLaneBarrierLocked(String sourceLane) {

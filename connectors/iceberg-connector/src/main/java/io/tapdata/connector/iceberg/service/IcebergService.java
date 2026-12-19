@@ -111,7 +111,7 @@ public class IcebergService {
         this.config = config;
         this.admissionValidator = new WriteAdmissionValidator(config);
         this.catalogHandle = catalogHandle;
-        this.tableResolver = new TableResolver(catalogHandle, config);
+        this.tableResolver = new TableResolver(catalogHandle, config, log);
         this.microBatchCoordinator = microBatchCoordinator;
         this.sessions = new TableSessionManager(config, microBatchCoordinator);
         this.callbackDispatcher =
@@ -256,8 +256,7 @@ public class IcebergService {
             if (filter != null && !filter.contains(id.name())) {
                 continue;
             }
-            TableHandle handle = tableResolver.load(id);
-            result.add(TapSchemaMapper.toTapTable(id.name(), handle.table()));
+            result.add(TapSchemaMapper.toTapTable(id.name(), tableResolver.loadForDiscovery(id)));
         }
         return result;
     }
@@ -275,7 +274,7 @@ public class IcebergService {
         }
         TableIdentifier id = tableResolver.identifierOf(tapTable.getName());
         String tableKey = id.toString();
-        List<MicroBatchCoordinator.CallbackReservation> readyCallbacks = Collections.emptyList();
+        List<MicroBatchCoordinator.CallbackReservation> readyCallbacks = new ArrayList<>();
         WriteListResult<TapRecordEvent> result = new WriteListResult<>();
 
         synchronized (sessions.lockFor(id)) {
@@ -291,19 +290,16 @@ public class IcebergService {
 
                 TableSessionManager.OpenTableWriter writerCtx =
                         sessions.getOrCreateWriterLocked(
-                                tableHandle, stage, meta.getPrimaryKeyFieldIds());
+                                tableHandle, stage, meta.getPrimaryKeyFieldIds(), readyCallbacks);
                 EventRecordWriter recordWriter = newRecordWriter(tableHandle, meta);
                 EventRecordWriter.Counts counts = new EventRecordWriter.Counts();
 
                 for (TapRecordEvent event : events) {
                     if (writerCtx.strategy.requiresRollBeforeNextWrite()) {
-                        readyCallbacks =
-                                OffsetCallbackDispatcher.merge(
-                                        readyCallbacks,
-                                        sessions.commitLocked(tableKey, CommitTrigger.SIZE));
+                        readyCallbacks.addAll(rollSegment(tableKey, meta, counts));
                         writerCtx =
                                 sessions.getOrCreateWriterLocked(
-                                        tableHandle, stage, meta.getPrimaryKeyFieldIds());
+                                        tableHandle, stage, meta.getPrimaryKeyFieldIds(), readyCallbacks);
                     }
                     if (!meta.isCdc()) {
                         recordWriter.writeInitial(event, writerCtx.strategy, counts);
@@ -317,13 +313,10 @@ public class IcebergService {
                                     offsetReplayFilter,
                                     counts);
                     if (outcome == EventRecordWriter.CdcResult.ROLL_REQUIRED) {
-                        readyCallbacks =
-                                OffsetCallbackDispatcher.merge(
-                                        readyCallbacks,
-                                        sessions.commitLocked(tableKey, CommitTrigger.SIZE));
+                        readyCallbacks.addAll(rollSegment(tableKey, meta, counts));
                         writerCtx =
                                 sessions.getOrCreateWriterLocked(
-                                        tableHandle, stage, meta.getPrimaryKeyFieldIds());
+                                        tableHandle, stage, meta.getPrimaryKeyFieldIds(), readyCallbacks);
                         recordWriter.writePendingInsert(writerCtx.strategy, counts);
                     }
                     if (outcome != EventRecordWriter.CdcResult.REPLAY_SKIPPED) {
@@ -334,10 +327,7 @@ public class IcebergService {
                 result.incrementInserted(counts.inserted);
                 result.incrementModified(counts.updated);
                 result.incrementRemove(counts.deleted);
-                readyCallbacks =
-                        OffsetCallbackDispatcher.merge(
-                                readyCallbacks,
-                                settleBatch(tableKey, events, tapTable.getName(), meta, counts));
+                readyCallbacks.addAll(settleBatch(tableKey, events, tapTable.getName(), meta, counts));
             } catch (IOException e) {
                 IcebergConnectorException wrapped =
                         new IcebergConnectorException(
@@ -456,10 +446,12 @@ public class IcebergService {
             return;
         }
         TableIdentifier id = tableResolver.identifierOf(table.getName());
+        List<MicroBatchCoordinator.CallbackReservation> ready;
         synchronized (sessions.lockFor(id)) {
             checkStickyFailure();
-            sessions.commitLocked(id.toString(), CommitTrigger.FINAL);
+            ready = sessions.commitLocked(id.toString(), CommitTrigger.FINAL);
         }
+        callbackDispatcher.dispatch(ready);
     }
 
     public void handleUnsupportedDdl(TapConnectorContext connectorContext, TapDDLEvent event) {
@@ -528,6 +520,21 @@ public class IcebergService {
                 OperationMarkerColumn.systemColumns(config.getWriteOptions(), tableHandle.formatVersion()));
     }
 
+    private List<MicroBatchCoordinator.CallbackReservation> rollSegment(
+            String tableKey, WriteAdmissionValidator.BatchMetadata meta, EventRecordWriter.Counts counts)
+            throws Exception {
+        // A split PK change is counted only once, after its pending insert. Reserve offsets
+        // for the full batch in settleBatch so no callback can acknowledge a partial event.
+        if (meta.isCdc()) {
+            microBatchCoordinator.acceptCdc(
+                    tableKey, counts.written, meta.getSourceLanes(), System.currentTimeMillis());
+        } else {
+            microBatchCoordinator.acceptInitial(tableKey, counts.written);
+        }
+        counts.written = 0;
+        return sessions.commitLocked(tableKey, CommitTrigger.SIZE);
+    }
+
     private List<MicroBatchCoordinator.CallbackReservation> settleBatch(
             String tableKey,
             List<TapRecordEvent> events,
@@ -537,7 +544,7 @@ public class IcebergService {
             throws Exception {
         if (!meta.isCdc()) {
             if (microBatchCoordinator.acceptInitial(tableKey, counts.written)) {
-                sessions.commitLocked(tableKey, CommitTrigger.SIZE);
+                return sessions.commitLocked(tableKey, CommitTrigger.SIZE);
             }
             return Collections.emptyList();
         }

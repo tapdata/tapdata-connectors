@@ -99,3 +99,34 @@
 **Decision**: 单元测试用 `InMemoryCatalog` + 临时目录，不依赖集群；集成测试用 MinIO 与本地 Hive Metastore；端到端验收在引擎内执行 Spec 附录 §17.1 的 A1–A10。
 
 **Rationale**: `InMemoryCatalog` 在 `iceberg-core` 里，可直接用于测试提交编排与写入策略。故障注入（提交后回调前杀进程、提交中断网）只能在集成或端到端层做。
+
+## R-11 ORC 数据文件写入（2026-12-19，已按 Spec §23 实现）
+
+**Decision**: 已实现——写入器不再写死 `FileFormat.PARQUET`，改为每张表在加载或建表时解析一次格式并存入 `TableHandle`；新增依赖 `org.apache.iceberg:iceberg-orc:1.12.0`。规则与代码落点见 Spec §23，任务见 `tasks.md` Phase 12。
+
+**已核实（对照标签 `apache-iceberg-1.12.0` 与本机 Maven 仓库）**:
+
+- 连接器现状：两个写入器共 7 处写死 `FileFormat.PARQUET`，并显式盖掉了 Iceberg 按表属性决定格式的逻辑；已有的 ORC 表因此被写入 Parquet 文件（Spec F10）。
+- Iceberg 1.12.0 把数据文件、按主键删除文件、位置删除文件三种写入器统一交给 `FormatModelRegistry` 按格式分发，`iceberg-orc` 对三者都做了注册，也注册了读取器；deletion vector 是 Puffin 文件，与数据文件格式无关（Spec F11）。
+- 表属性：`write.format.default`、`write.delete.format.default`；ORC 写入属性及默认压缩 `zlib`；ORC 1.9.9 的压缩编码取值为 `NONE`、`ZLIB`、`SNAPPY`、`LZO`、`LZ4`、`ZSTD`（Spec F12、F13）。
+- ORC 写入器覆盖 Iceberg 全部类型，含纳秒时间戳（Spec F14）。
+- 构件可得性：`iceberg-orc:1.12.0` 的 POM 与 `orc-core:1.9.9` 无 Hive 版的 jar 在公司 Nexus 上均返回 200，`orc-shims:1.9.9`、`hive-storage-api` 同样可得；Nexus 上带 classifier 的 POM 用 HEAD 探测返回 404，不影响 Maven 解析（jar 与主 POM都在）。
+- `orc-core:1.9.9` 自身把 `hadoop-common`、`hadoop-hdfs` 声明为 provided，因此不会带入与连接器现有版本不同的 Hadoop。
+
+**验证结果（2026-12-19）**:
+
+- 类路径：没有引入任何新构件。`iceberg-data` 原本就以运行期依赖带入 `iceberg-orc`、`orc-core:1.9.9`（无 Hive 版）、`orc-shims`、`threeten-extra`，shaded jar 里早已有 ORC 类；显式声明只是提升为编译期依赖（Spec F15）。
+- 压缩对删除文件生效：成立。`OrcCompressionTest` 用 ORC 读取器读出文件内的压缩标记，`zstd`、`snappy`、`zlib`、`lz4`、`none` 对数据文件、按主键删除、位置删除全部一致。不能用文件大小来判断：只含主键的删除文件经 ORC 游程编码后，`zstd` 与 `none` 只差约 5%。
+- 对象存储上的 ORC 验证通过。`RustfsSmokeIT` 在 RustFS 上验证 V2 全量写入后，同一提交内两次更新同一主键，检查等值删除文件、位置删除文件以及读回结果。Parquet 使用相同断言。
+- 包体积：shaded jar 从 834,408,590 字节变为 834,587,022 字节，增加 178,432 字节（约 0.02%）；引擎加载耗时的变化未测。
+- 1582 年前的时间戳：成立。`1000-01-01`、`1582-10-04`、`1582-10-14 23:59:59.999999` 等值在 ORC 列上原样读回，不需要拒绝逻辑（Spec R-10 关闭）。
+
+**Spec R-12 已修复**。Hadoop 全局文件系统缓存不区分同名桶的端点和凭据。S3A 配置禁用该缓存，RustFS 按格式分别启动容器，连续使用同名桶，无需手工驱逐旧客户端。
+
+**尚未验证**: `spec.json` 的两个新选项在真实引擎界面可选可保存；引擎加载连接器的耗时变化；引擎类路径下是否另有 ORC 版本；Spec A11、A12 的引擎内验收。
+
+**替代方案与否决理由**:
+
+- *沿用现状，只让新建表支持 ORC、已有表仍写 Parquet*：否决。已有 ORC 表里继续混入 Parquet 文件，与"和 Parquet 一样"的目标相悖，且是静默行为。
+- *不新增 `fileFormat` 配置，完全跟随表属性*：否决。已有表的默认格式不受支持时用户没有出路；显式配置也为"配置与表不一致"提供了可预检的入口。
+- *删除文件格式单独开放配置*：否决。没有明确需求，且两种格式混用会让问题排查变复杂。

@@ -9,7 +9,6 @@ import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -77,9 +76,11 @@ final class OffsetCallbackDispatcher {
 
     void handleHeartbeat(HeartbeatEvent hb) {
         Map<String, Object> info = hb.getInfo();
-        String stage =
-                WriteAdmissionValidator.normalizeSyncStage(
-                        info == null ? null : info.get(TapCallbackOffset.KEY_SYNC_STAGE));
+        if (info == null || info.get(TapCallbackOffset.KEY_SYNC_STAGE) == null
+                || info.get(TapCallbackOffset.KEY_STREAM_OFFSET) == null) {
+            return;
+        }
+        String stage = WriteAdmissionValidator.normalizeSyncStage(info.get(TapCallbackOffset.KEY_SYNC_STAGE));
         if ("INITIAL_SYNC".equals(stage)) {
             return;
         }
@@ -89,10 +90,6 @@ final class OffsetCallbackDispatcher {
                     "CDC Heartbeat requires bound flushOffsetCallback");
         }
         Object streamOffset = info.get(TapCallbackOffset.KEY_STREAM_OFFSET);
-        if (streamOffset == null) {
-            throw new IcebergConnectorException(
-                    IcebergErrorCode.ICEBERG_OFFSET_MISSING, "CDC Heartbeat requires streamOffset");
-        }
         Object sourceTime = info.get(TapCallbackOffset.KEY_SOURCE_TIME);
         if (!(sourceTime instanceof Long)) {
             throw new IcebergConnectorException(
@@ -123,45 +120,37 @@ final class OffsetCallbackDispatcher {
         }
         synchronized (callbackLock) {
             for (MicroBatchCoordinator.CallbackReservation reservation : reservations) {
-                try {
-                    if (flushOffsetCallback == null) {
-                        throw new IcebergConnectorException(
-                                IcebergErrorCode.ICEBERG_OFFSET_MISSING,
-                                "flushOffsetCallback is not bound");
-                    }
-                    flushOffsetCallback.accept(reservation.getPayload());
-                } catch (IcebergConnectorException e) {
-                    stickyFailureRecorder.accept(e);
-                    throw e;
-                } catch (Exception e) {
-                    IcebergConnectorException wrapped =
-                            new IcebergConnectorException(
-                                    IcebergErrorCode.ICEBERG_OFFSET_CALLBACK_FAILED,
-                                    "Failed to flush offset callback for lane '"
-                                            + reservation.getSourceLane()
-                                            + "': "
-                                            + e.getMessage(),
-                                    e,
-                                    redactor);
-                    stickyFailureRecorder.accept(wrapped);
-                    throw wrapped;
+                while (reservation != null) {
+                    invoke(reservation);
+                    reservation = coordinator.callbackSucceeded(reservation);
                 }
             }
         }
     }
 
-    static List<MicroBatchCoordinator.CallbackReservation> merge(
-            List<MicroBatchCoordinator.CallbackReservation> a,
-            List<MicroBatchCoordinator.CallbackReservation> b) {
-        if (a == null || a.isEmpty()) {
-            return b == null ? Collections.emptyList() : b;
+    private void invoke(MicroBatchCoordinator.CallbackReservation reservation) {
+        try {
+            if (flushOffsetCallback == null) {
+                throw new IcebergConnectorException(
+                        IcebergErrorCode.ICEBERG_OFFSET_MISSING,
+                        "flushOffsetCallback is not bound");
+            }
+            flushOffsetCallback.accept(reservation.getPayload());
+        } catch (IcebergConnectorException e) {
+            stickyFailureRecorder.accept(e);
+            throw e;
+        } catch (Exception e) {
+            IcebergConnectorException wrapped =
+                    new IcebergConnectorException(
+                            IcebergErrorCode.ICEBERG_OFFSET_CALLBACK_FAILED,
+                            "Failed to flush offset callback for lane '"
+                                    + reservation.getSourceLane()
+                                    + "': "
+                                    + e.getMessage(),
+                            e,
+                            redactor);
+            stickyFailureRecorder.accept(wrapped);
+            throw wrapped;
         }
-        if (b == null || b.isEmpty()) {
-            return a;
-        }
-        List<MicroBatchCoordinator.CallbackReservation> merged = new ArrayList<>(a.size() + b.size());
-        merged.addAll(a);
-        merged.addAll(b);
-        return merged;
     }
 }

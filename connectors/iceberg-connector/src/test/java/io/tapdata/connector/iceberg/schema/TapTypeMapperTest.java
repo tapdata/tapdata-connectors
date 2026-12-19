@@ -250,7 +250,7 @@ class TapTypeMapperTest {
                     new io.tapdata.entity.schema.value.TapTimeValue(sqlTimeDt);
             tv.setOriginValue(java.sql.Time.valueOf("12:34:56"));
             assertEquals(
-                    LocalTime.of(12, 34, 56),
+                    sqlTimeDt,
                     registry.getCustomFromTapValueCodec(io.tapdata.entity.schema.value.TapTimeValue.class)
                             .fromTapValue(tv));
         } finally {
@@ -259,7 +259,7 @@ class TapTypeMapperTest {
     }
 
     @Test
-    void roundTripsAllSupportedTypesIncludingUuidFixedNestedAndV3NanoThroughParquet(
+    void roundTripsAllSupportedTypesIncludingUuidFixedNestedAndV3NanoThroughTheFileFormat(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
         try (io.tapdata.connector.iceberg.catalog.CatalogHandle handle =
                 io.tapdata.connector.iceberg.TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {

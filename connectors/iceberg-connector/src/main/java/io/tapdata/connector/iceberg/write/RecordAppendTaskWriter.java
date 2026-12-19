@@ -1,5 +1,6 @@
 package io.tapdata.connector.iceberg.write;
 
+import io.tapdata.connector.iceberg.config.DataFileFormat;
 import io.tapdata.connector.iceberg.config.IcebergWriteOptions;
 import io.tapdata.connector.iceberg.table.TableHandle;
 import org.apache.iceberg.FileFormat;
@@ -43,7 +44,9 @@ public final class RecordAppendTaskWriter implements TaskWriter<Record> {
         Objects.requireNonNull(commitUser, "commitUser");
         Objects.requireNonNull(options, "options");
 
-        Table table = tableHandle.table();
+        Table table = WriterTable.forHandle(tableHandle);
+        DataFileFormat format = tableHandle.format();
+        FileFormat icebergFormat = format.toIceberg();
         PartitionSpec spec = table.spec();
         Schema schema = table.schema();
         FileIO io = table.io();
@@ -54,14 +57,14 @@ public final class RecordAppendTaskWriter implements TaskWriter<Record> {
                         TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT);
 
         Map<String, String> writerProps = new LinkedHashMap<>();
-        writerProps.put(
-                TableProperties.PARQUET_COMPRESSION, options.getParquetCompressionCodec());
+        writerProps.put(format.compressionProperty(), options.compressionCodecFor(format));
 
         // GenericFileWriterFactory.builderFor(table) is package-private in Iceberg 1.12.0;
-        // use the public Builder(Table) constructor directly.
+        // use the public Builder(Table) constructor directly. The format is passed explicitly so
+        // that a configured fileFormat wins over the table's write.format.default.
         FileWriterFactory<Record> fileWriterFactory =
                 new GenericFileWriterFactory.Builder(table)
-                        .dataFileFormat(FileFormat.PARQUET)
+                        .dataFileFormat(icebergFormat)
                         .dataSchema(schema)
                         .writerProperties(writerProps)
                         .build();
@@ -69,14 +72,14 @@ public final class RecordAppendTaskWriter implements TaskWriter<Record> {
         // Omit operationId so OutputFileFactory assigns a fresh UUID per writer and retries never overwrite files.
         OutputFileFactory outputFileFactory =
                 OutputFileFactory.builderFor(table, 0, commitSeq)
-                        .format(FileFormat.PARQUET)
+                        .format(icebergFormat)
                         .build();
 
         if (spec.isUnpartitioned()) {
             this.delegate =
                     new UnpartitionedWriter<>(
                             spec,
-                            FileFormat.PARQUET,
+                            icebergFormat,
                             fileWriterFactory,
                             outputFileFactory,
                             io,
@@ -86,7 +89,7 @@ public final class RecordAppendTaskWriter implements TaskWriter<Record> {
                     new PartitionedRecordAppendWriter(
                             spec,
                             schema,
-                            FileFormat.PARQUET,
+                            icebergFormat,
                             fileWriterFactory,
                             outputFileFactory,
                             io,

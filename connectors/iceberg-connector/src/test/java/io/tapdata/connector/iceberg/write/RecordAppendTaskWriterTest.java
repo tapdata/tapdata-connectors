@@ -107,7 +107,7 @@ class RecordAppendTaskWriterTest {
             Path dataDir = Path.of(java.net.URI.create(t1.location())).resolve("data");
             long parquetBeforeAbort;
             try (var stream = java.nio.file.Files.walk(dataDir)) {
-                parquetBeforeAbort = stream.filter(p -> p.toString().endsWith(".parquet")).count();
+                parquetBeforeAbort = stream.filter(p -> p.toString().endsWith(TestFixtures.DATA_FILE_EXTENSION)).count();
             }
 
             RecordAppendTaskWriter w3 =
@@ -120,7 +120,7 @@ class RecordAppendTaskWriterTest {
             assertEquals(5, TestFixtures.readAllRows(t1).size());
             long parquetAfterAbort;
             try (var stream = java.nio.file.Files.walk(dataDir)) {
-                parquetAfterAbort = stream.filter(p -> p.toString().endsWith(".parquet")).count();
+                parquetAfterAbort = stream.filter(p -> p.toString().endsWith(TestFixtures.DATA_FILE_EXTENSION)).count();
             }
             assertEquals(parquetBeforeAbort, parquetAfterAbort, "abort() must delete aborted Parquet files");
 

@@ -82,15 +82,18 @@ public class HadoopCatalogProvider implements CatalogProvider {
                 warehouseUri.getAuthority() == null
                         ? warehouse
                         : new Path(warehouseUri.getScheme() + "://" + warehouseUri.getAuthority() + "/");
-        FileSystem fs = storageRoot.getFileSystem(buildHadoopConfiguration(config));
-        fs.getFileStatus(storageRoot);
+        try (FileSystem fs = FileSystem.newInstance(storageRoot.toUri(), buildHadoopConfiguration(config))) {
+            fs.getFileStatus(storageRoot);
+        }
     }
 
     public static Configuration buildHadoopConfiguration(CatalogConfig config) {
         Configuration conf = new Configuration();
         String warehouse = config.getWarehouse();
         String lower = warehouse == null ? "" : warehouse.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("s3a://") || lower.startsWith("s3://") || lower.startsWith("s3n://")) {
+        if (lower.startsWith("s3a://")) {
+            // Hadoop's shared cache key ignores endpoint and credentials.
+            conf.setBoolean("fs.s3a.impl.disable.cache", true);
             conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
             conf.setBoolean("fs.s3a.path.style.access", config.isPathStyleAccess());
             if (config.getAccessKey() != null && !config.getAccessKey().isEmpty()) {

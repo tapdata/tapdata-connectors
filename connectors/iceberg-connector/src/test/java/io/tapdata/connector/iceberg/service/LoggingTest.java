@@ -251,7 +251,10 @@ class LoggingTest {
                                                     && l.matches(".*records=[1-9]\\d*.*")
                                                     && l.matches(".*bytes=[1-9]\\d*.*")
                                                     && l.contains("durationMs=")
-                                                    && l.contains("trigger=" + trigger)),
+                                                    && l.contains("trigger=" + trigger)
+                                                    && l.contains(
+                                                            "fileFormat="
+                                                                    + TestFixtures.TEST_FILE_FORMAT)),
                     "Missing iceberg_commit with trigger=" + trigger + " in logs: " + capturingLog.lines);
         }
 

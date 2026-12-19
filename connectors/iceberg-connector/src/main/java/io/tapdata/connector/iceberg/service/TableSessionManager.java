@@ -107,23 +107,17 @@ final class TableSessionManager {
     }
 
     OpenTableWriter getOrCreateWriterLocked(
-            TableHandle tableHandle, SyncStage stage, Set<Integer> primaryKeyFieldIds) {
+            TableHandle tableHandle,
+            SyncStage stage,
+            Set<Integer> primaryKeyFieldIds,
+            List<MicroBatchCoordinator.CallbackReservation> readyCallbacks) throws Exception {
         String key = tableHandle.id().toString();
         OpenTableWriter existing = openWriters.get(key);
         if (existing != null) {
             if (existing.stage == stage) {
-                existing.tableHandle = tableHandle;
                 return existing;
             }
-            try {
-                commitLocked(key, CommitTrigger.FINAL);
-            } catch (Exception e) {
-                throw new IcebergConnectorException(
-                        IcebergErrorCode.ICEBERG_COMMIT_FAILED,
-                        "Failed committing prior stage before switching to " + stage,
-                        e,
-                        config.getSecretRedactor());
-            }
+            readyCallbacks.addAll(commitLocked(key, CommitTrigger.FINAL));
         }
         long nextSeq = stateStore.nextSeq(tableHandle.id());
         OpenTableWriter created = new OpenTableWriter();
@@ -159,11 +153,8 @@ final class TableSessionManager {
                     config.getSecretRedactor());
         }
         if (writeResult.dataFiles().length == 0 && writeResult.deleteFiles().length == 0) {
-            if (ctx.stage == SyncStage.CDC) {
-                return microBatchCoordinator.markCommitted(
-                        microBatchCoordinator.captureCommitTarget(tableKey));
-            }
-            return Collections.emptyList();
+            return microBatchCoordinator.markCommitted(
+                    microBatchCoordinator.captureCommitTarget(tableKey));
         }
 
         MicroBatchCoordinator.CommitTarget target = microBatchCoordinator.captureCommitTarget(tableKey);
@@ -186,9 +177,7 @@ final class TableSessionManager {
             }
         }
 
-        List<MicroBatchCoordinator.CallbackReservation> ready =
-                microBatchCoordinator.markCommitted(target);
-        return ctx.stage == SyncStage.CDC ? ready : Collections.emptyList();
+        return microBatchCoordinator.markCommitted(target);
     }
 
     void flushAllOpenTables(CommitTrigger trigger, OffsetCallbackDispatcher callbacks)

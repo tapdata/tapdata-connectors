@@ -8,9 +8,13 @@
 
 **Input**: User description: "开发一个新的 Iceberg 连接器，基于 Iceberg 最新版本，先做一个 Spec，支持格式版本 V1、V2、V3 的写入。运行在 Tapdata 引擎里，依赖 iceberg-core 写数据文件和生成元数据，自己只实现提交编排；按 Tapdata 引擎的规范实现。要接 CDC 并按主键 upsert；V1 表把 UPDATE/DELETE 全部转成追加写入，一条事件写一条，并生成带操作类型标记的列；Exactly-Once 跟随 Tapdata 引擎；Catalog 先做 Hadoop（含 S3 等对象存储）和 Hive，设计上兼容其他 Catalog。Iceberg 用 Latest (1.12.0)。"
 
+**增补记录**: 2026-12-19 增补 ORC 数据文件写入（US8、FR-027–FR-031、SC-009、附录 §23），任务见 `tasks.md` Phase 12。原 F-4（后续版本）中的 ORC 部分由此覆盖。
+
 ## 概述
 
 为 Tapdata 新增一个 Iceberg **目标端**连接器。使用 Tapdata 做数据同步、需要把数据落到 Iceberg 湖上的用户，可以在一个同步任务里把源库的存量数据和后续的变更持续写入 Iceberg 表。目标表无论是最老的格式版本 1，还是 2、3，都能写；写入过程不丢数据、不产生重复数据；目标表放在普通文件系统、HDFS 或 S3 这类对象存储上，由 Hive Metastore 或纯目录方式管理，都可以。
+
+数据文件格式支持 Parquet 和 ORC 两种：连接器新建的表默认用 Parquet，可以在连接配置里指定 ORC；写入已有的 ORC 表时按表的设置写 ORC。两种格式下的写入规则、可靠性承诺完全相同。
 
 本文分两部分：前半部分（第 1 节起）说明用户需要什么、怎么验收；后半部分是"设计契约"附录，记录已核实的事实、抽象接口和源码引用，供实现阶段直接使用。
 
@@ -133,6 +137,23 @@
 2. **Given** 最终提交迟迟不结束，**When** 超过设定的等待上限，**Then** 停止以失败返回并说明原因
 3. **Given** 任务运行中，**When** 某次提交失败，**Then** 日志里有一条记录包含表名、提交序号、错误码和原因
 
+### User Story 8 - 写入 ORC 格式的表 (Priority: P2)
+
+用户的湖上已经有一些用 ORC 格式建的 Iceberg 表，或者团队规定新表一律用 ORC。用户希望这个连接器往 ORC 表里写数据时，和往 Parquet 表里写一样可靠：初始同步、后续变更的按主键更新、故障重启后不丢不重，都不因为文件格式不同而打折扣。
+
+**Why this priority**: 它不改变写入的正确性规则，只是让同一套规则多支持一种文件格式；默认场景 Parquet 已经覆盖，ORC 面向有既定格式要求的团队。
+
+**Independent Test**: 用连接配置指定 ORC，分别对版本 1、2、3 新建表做初始同步和混合变更，读回结果与同一份数据写进 Parquet 表完全一致；再对一张事先设为 ORC 的已有表做同样的验证。
+
+**Acceptance Scenarios**:
+
+1. **Given** 连接配置指定 ORC，**When** 连接器新建表并写入，**Then** 数据文件是 `.orc`，表属性记录默认格式为 ORC，另一种查询引擎能读出同样的数据
+2. **Given** 已有表的默认格式是 ORC 且连接配置未指定格式，**When** 写入，**Then** 数据文件和删除文件都是 ORC，表的属性没有被修改
+3. **Given** 版本 2 的 ORC 表，**When** 同一主键被多次更新、删除，**Then** 读回每个主键恰好 0 行或 1 行，结果与 Parquet 表一致
+4. **Given** 版本 3 的 ORC 表，**When** 同一次提交内同一主键出现多条，**Then** 产生 deletion vector，读回只保留最后一条
+5. **Given** 连接配置的格式写成了不支持的值，或者已有表的默认格式不受支持且连接配置未指定格式，**When** 解析节点配置或为写入加载该表，**Then** 预检失败并给出带错误码的提示，没有写入任何数据
+6. **Given** 连接配置显式指定 Parquet，而已有表的默认格式是 ORC，**When** 首次为写入加载该表，**Then** 按配置写 Parquet、输出一条告警，表属性不变
+
 ### Edge Cases
 
 - **更新事件缺少更新后的镜像，或删除事件缺少必需的镜像**：该批整体失败，不写入任何数据，任务提示"镜像缺失"（版本 1 的删除需要完整删除前镜像以追加整行；版本 2、3 的删除只需删除前镜像中包含全部主键列）。
@@ -142,12 +163,15 @@
 - **版本 1 表的标记列名或排序辅助列名与源表某个字段同名（或两列互相同名）**：任务启动即失败并提示用户修改列名。
 - **目标表格式版本高于 3**：拒绝写入并提示不支持。
 - **一批数据里同时有初始同步事件和增量事件**：该批失败，不写入。
-- **增量数据事件缺少源通道标识（`nodeIds`）或未绑定位点回调，或增量心跳控制事件缺少位点**：该批/该事件失败，不写入。
+- **增量数据事件缺少源通道标识（`nodeIds`）或携带位点但未绑定回调**：该批/该事件失败，不写入。
 - **数值超出目标列的取值范围，或时间超出当日 24 小时范围（如 MySQL 负时长/跨天 `TIME`）**：该条事件失败并指出字段，绝不静默写成空值；连接器新建表的时间戳统一为微秒精度（纳秒部分截断，写入连接器文档），已有版本 3 表若列类型已是纳秒时间戳则按纳秒写入。
 - **某张表在一段时间内没有新数据**：不为它产生空快照。
-- **任务收到心跳等不产生数据的控制事件**：不产生 Iceberg 提交；仅当该源通道（`sourceLane`）在此之前接收的所有表未提交数据都已提交成功后才确认该位点（若当前无任何未提交数据则立即确认），绝不越过未提交数据提前推进位点。
+- **任务收到心跳等不产生数据的控制事件**：不产生 Iceberg 提交；仅当该源通道（`sourceLane`）在此之前接收的所有表未提交数据都已提交成功后才确认该位点（若没有未提交数据和在途回调则立即确认），绝不越过未提交数据提前推进位点。
 - **运行环境的 Java 版本低于 17**：连接测试与任务启动阶段都给出明确提示，不允许启动任务。
 - **目标表初始同步之前已经有数据，且与源表主键冲突**：初始同步只追加，不覆盖已有行（已知限制，写入连接器文档）。
+- **连接配置指定的文件格式与已有表的默认格式不一致**：按连接配置写，不修改表属性，首次为写入加载该表时输出一条告警（表里会同时存在两种格式的数据文件，Iceberg 及各查询引擎都允许）；用户去掉配置即可改为跟随表。
+- **已有表的默认格式不受支持（如 Avro），且连接配置未指定格式**：首次为写入加载该表时失败并提示用户显式指定格式，不自动退回 Parquet（否则会在用户的 Avro 表里悄悄混入 Parquet 文件）。
+- **表属性里另外设置了删除文件的格式**：不生效，删除文件始终与数据文件同格式；仅非空且冲突时告警一次。
 
 ## Requirements *(mandatory)*
 
@@ -188,13 +212,22 @@
 
 **约束与提示**
 
-- **FR-025**: 下列情况连接器 MUST 在连接测试或任务启动/建表预检时（而不是写入数据之后）失败并给出带错误码的提示：目录类型不支持、数值或枚举配置非法、找不到主键或主键类型不合法（如浮点型/复杂类型）、版本 2/3 分区表的分区字段来源列不在主键内、版本 1 标记列或排序辅助列与源字段同名、目标表格式版本高于 3、连接器状态损坏、运行环境 Java 版本低于 17
+- **FR-025**: 下列情况连接器 MUST 在连接测试或任务启动/建表预检时（而不是写入数据之后）失败并给出带错误码的提示：目录类型不支持、数值或枚举配置非法、找不到主键或主键类型不合法（如浮点型/复杂类型）、版本 2/3 分区表的分区字段来源列不在主键内、版本 1 标记列或排序辅助列与源字段同名、目标表格式版本高于 3、目标表的文件格式不受支持（FR-030）、连接器状态损坏、运行环境 Java 版本低于 17
 - **FR-026**: 连接器 MUST 输出结构化日志，至少包含每次提交（表、格式版本、提交序号、文件数、记录数、耗时、触发原因）、每次提交失败（表、序号、错误码、脱敏后的原因）和每次启动恢复（表、起始序号、清理的文件数）；日志与异常消息 MUST NOT 泄露对象存储密钥等凭据
+
+**数据文件格式**
+
+- **FR-027**: 连接器 MUST 支持以 Parquet 或 ORC 两种数据文件格式写入；FR-001–FR-026 的全部要求对两种格式同等适用，包括版本 1 的追加写与标记列、版本 2/3 的初始同步纯追加、版本 2/3 的按主键更新、先提交后确认位点、故障恢复
+- **FR-028**: 每张表实际使用的文件格式 MUST 在任务首次为写入加载该表或建表时一次确定，规则依次为：连接配置显式指定的格式 → 已有表自己登记的默认格式 → Parquet；任务运行期间 MUST NOT 改变。删除文件（按主键删除、版本 2 的同提交去重）MUST 与数据文件同格式；版本 3 的同提交去重使用 deletion vector，它与文件格式无关
+- **FR-029**: 连接器 MUST NOT 修改已有表的默认格式；连接配置与已有表的默认格式不一致时按配置写并输出一条告警（FR-026）。连接器新建表时 MUST 把最终生效的格式登记到表属性，使其他查询引擎后续写入时沿用同一格式
+- **FR-030**: 连接配置的格式取值不是 Parquet 或 ORC，或者未显式指定而已有表的默认格式不是 Parquet 或 ORC 时，连接器 MUST 在解析节点配置或为写入加载对应表时以 `ICEBERG_CONFIG_INVALID` 失败，MUST NOT 写入任何数据
+- **FR-031**: 两种格式的压缩编码 MUST 可以分别配置，取值在连接测试或任务启动阶段校验；未配置时使用连接器的默认值（两种格式均为 `zstd`），只在写入时生效，MUST NOT 修改表属性
 
 ### Key Entities
 
 - **同步任务**：用户创建的一条同步配置。一个任务有一个稳定的任务标识，重启后不变
-- **目标表**：Iceberg 里的一张表，由库名和表名确定。关键属性：格式版本、结构、主键、分区方式、表属性
+- **目标表**：Iceberg 里的一张表，由库名和表名确定。关键属性：格式版本、结构、主键、分区方式、表属性、数据文件格式
+- **数据文件格式**：表的数据文件和删除文件采用的物理格式，Parquet 或 ORC。注意它与"格式版本"是两回事：格式版本（1/2/3）决定表支持哪些能力，数据文件格式只决定文件在存储上怎么编码
 - **提交序号**：每张目标表各自递增的整数，每次成功的提交对应一个
 - **微批**：若干条事件累积成的一次提交单元。由条数上限、时间间隔或任务停止触发
 - **位点**：源端事件在同步进度中的位置，由引擎提供；连接器在数据提交成功后把它交还给引擎
@@ -215,11 +248,13 @@
 - **SC-006**: 从任务停止指令发出到返回，95% 的情况下不超过设定的等待上限（默认 180 秒），返回时已接收数据全部可见
 - **SC-007**: 每一次提交、提交失败、启动恢复都能在日志中按表名和提交序号检索到对应记录，覆盖率 100%
 - **SC-008**: 所有 FR-025 列出的配置错误都在任务启动阶段被拦截，没有一个是在写入数据之后才暴露
+- **SC-009**: 同一组数据分别写入 Parquet 表和 ORC 表（各覆盖版本 1、2、3），读回结果完全一致；SC-001–SC-005 在 ORC 表上原样成立
 
 ## Assumptions
 
 - Iceberg 采用 1.12.0 版本；其运行要求 Java 17，因此引擎需要运行在 JDK 17 及以上。仓库里已有三个连接器模块采用 Java 17，做法一致
-- 首发只支持 Parquet 一种数据文件格式，不做 ORC、Avro
+- 数据文件格式支持 Parquet（默认）和 ORC 两种；Avro 数据文件、删除文件采用与数据文件不同的格式，均不在范围内
+- 文件格式的选择规则里有三处是替用户取定的默认（见 O-5、O-6、O-7），用户可推翻
 - 新建表的默认格式版本取 2（可配置为 1 或 3）；取 2 的理由是下游查询引擎对版本 3 的支持还不普遍
 - 微批默认参数取 5000 条或 10 秒，以先到者为准；待真实吞吐压测后调整
 - 引擎提供的位点确认只有一个入口，没有单独的"检查点"通知，因此提交时机由连接器的微批策略决定
@@ -234,7 +269,10 @@
 | O-1 | 版本 1 表是否额外加排序辅助列 | 默认开启 | 见 FR-006 |
 | O-2 | 版本 1 重放过滤前提验证与降级决策 | 已验证不普遍成立；V1 增量降级为"至少一次"（精确相等与纯整数标量位点过滤，不透明位点告警放行），V2/V3 保持 Exactly-Once | 已关闭（用户确认，见 FR-016 & research.md R-6） |
 | O-3 | 新建表的默认格式版本 | 2 | 已按假设处理 |
-| O-4 | 微批默认参数 | 5000 条 / 10 秒 | 已按假设处理，待压测
+| O-4 | 微批默认参数 | 5000 条 / 10 秒 | 已按假设处理，待压测 |
+| O-5 | 未显式配置格式时，是否跟随已有表的默认格式 | 跟随。注意这是一处行为变化：此前连接器一律写 Parquet，已有的 ORC 表里会被写入 Parquet 文件；此后写 ORC | 待用户确认，当前按"跟随"编写（FR-028、US8 场景 2） |
+| O-6 | 已有表的默认格式不受支持（如 Avro）且未显式配置时怎么办 | 预检失败，要求显式配置；不自动退回 Parquet | 待用户确认（FR-030） |
+| O-7 | ORC 的默认压缩编码 | `zstd`，与 Parquet 的现有做法一致（未配置时用连接器默认值并覆盖表属性）。备选：沿用 Iceberg 对 ORC 的默认值 `zlib` | 待用户确认（FR-031、§14、§23） |
 
 ## 范围之外
 
@@ -268,6 +306,12 @@
 | F7 | Flink committer 提交带 delete 文件的批次时，**每个 checkpoint 单独一次 `RowDelta`**，不合并多个 checkpoint；原因是一个批次的 equality delete 必须能作用于前一批次的数据 | 同上 `commitDeltaTxn` |
 | F8 | Iceberg 属性默认值：`write.format.default=parquet`、`write.target-file-size-bytes=512MB`、`write.upsert.enabled=false`、`write.distribution-mode=none`、`write.object-storage.enabled=false`、`write.metadata.delete-after-commit.enabled=false` | Iceberg 1.12.0 `TableProperties.java` |
 | F9 | Paimon 连接器的现成做法：微批（按条数/时间间隔触发）→ 写文件 → 提交 → 成功后才按序调用位点回调；控制事件与 CDC 数据不在同一个批次混提 | `PaimonService`、`PaimonMicroBatchCoordinator` |
+| F10 | 连接器当前把文件格式写死为 `FileFormat.PARQUET`（两个写入器共 7 处），并且用显式参数盖掉了 Iceberg 自己"读表属性决定格式"的逻辑；已有 ORC 表因此被写入 Parquet 文件 | `RecordAppendTaskWriter.java` 第 64–89 行、`RecordDeltaTaskWriter.java` 第 82–99 行；`GenericFileWriterFactory.Builder(Table)` 第 84–90 行 |
+| F11 | Iceberg 1.12.0 的数据文件、按主键删除文件、位置删除文件三种写入器都经 `FormatModelRegistry` 按格式分发；ORC 模块（`iceberg-orc`）对三者都做了注册，并注册了读取器。V3 的 deletion vector 是 Puffin 文件，内部复用位置删除写入器 | `RegistryBasedFileWriterFactory.java` 第 55–123 行；`orc/.../ORCFormatModel.java` 第 44–64 行；`BaseTaskWriter.java` 第 247–250 行 |
+| F12 | 表的默认数据文件格式记在表属性 `write.format.default`（默认 `parquet`），删除文件格式记在 `write.delete.format.default`（缺省跟随数据文件格式）；两者都是 Iceberg 1.12.0 仍支持的属性名 | `TableProperties.java` 第 124–126 行；`GenericFileWriterFactory.Builder(Table)` 第 84–90 行；`OutputFileFactory.java` 第 141 行 |
+| F13 | ORC 写入可用的属性：`write.orc.compression-codec`（Iceberg 默认 `zlib`）、`write.orc.compression-strategy`、`write.orc.stripe-size-bytes`、`write.orc.block-size-bytes`、`write.orc.vectorized.batch-size`、`write.orc.bloom.filter.columns`、`write.orc.bloom.filter.fpp`；删除文件可用 `write.delete.orc.*` 单独设置，未设置时继承数据文件的设置。编码名直接对应 ORC 的 `CompressionKind`，ORC 1.9.9 的取值为 `NONE`、`ZLIB`、`SNAPPY`、`LZO`、`LZ4`、`ZSTD` | `TableProperties.java` 第 221–247 行；`orc/.../ORC.java` 第 298–310、355–362、377–383 行；`orc-core-1.9.9-nohive.jar` 的 `CompressionKind` |
+| F15 | 连接器类路径上原本就有 ORC：`iceberg-data` 以运行期依赖带入 `iceberg-orc`、`orc-core:1.9.9`（无 Hive 版）、`orc-shims`、`threeten-extra`，shaded jar 里已有 ORC 类。显式声明 `iceberg-orc` 只是把它提升为编译期依赖，不引入任何新构件 | `mvn dependency:tree` 前后对比，新增行只有 `iceberg-orc` 一条 |
+| F14 | Iceberg 1.12.0 锁定的 ORC 版本是 1.9.9，ORC 写入器覆盖 Iceberg 的全部类型，包括纳秒时间戳、`UUID`、定长二进制、任意精度 `decimal`。`iceberg-orc:1.12.0` 及其传递依赖（`orc-core:1.9.9` 无 Hive 版、`orc-shims`、`hive-storage-api`、`aircompressor`、`threeten-extra`）都能从公司 Nexus 取到 | `gradle/libs.versions.toml`；`orc/.../GenericOrcWriter.java` 第 94–130 行；Nexus 探测（`iceberg-orc` POM、`orc-core-1.9.9-nohive.jar` 均返回 200） |
 
 #### 2.1 与最初设想的两处差异
 
@@ -518,6 +562,7 @@ public final class WriteStrategyFactory {
 `RecordDeltaTaskWriter` 的结构移植自 Flink 的 `BaseDeltaTaskWriter` + `UnpartitionedDeltaWriter` / `PartitionedDeltaWriter`，行类型换成 `org.apache.iceberg.data.Record`：
 
 - 继承 `BaseTaskWriter<Record>`，构造时按格式版本传 `useDv = (formatVersion >= 3)`（Iceberg 1.12.0 `MergingSnapshotProducer` 禁止 V3 表写入 V2 格式的 Parquet 位置删除文件，因此 V3 表的同提交内去重位置删除通过 `dvFileWriter()` 写 Puffin DV，跨提交 upsert 仍统一写 equality delete；`close()` 时须调用 `super.close()` 以刷出 DV 文件）。
+- 文件格式（Parquet 或 ORC）由 `TableHandle` 给出，不再写死；数据文件、按主键删除文件、位置删除文件三处必须传同一个值，文件名后缀也随之变化。格式的决定规则见 §23。
 - 持有两个 `InternalRecordWrapper`：`rowWrapper = new InternalRecordWrapper(schema.asStruct())` 与 `keyWrapper = new InternalRecordWrapper(deleteSchema.asStruct())`。
 - 内部定义 `RecordDeltaWriter extends BaseEqualityDeltaWriter`：`asStructLike(Record data)` 返回 `rowWrapper.wrap(data)`，`asStructLikeKey(Record key)` 返回 `keyWrapper.wrap(key)`。
 - 无分区表：单个 `RecordDeltaWriter`，分区参数传 `null`。
@@ -756,7 +801,7 @@ spec.json 声明 configOptions.capabilities 必须包含 { "id": "flush_offset_c
 
 1. 一个批次只能属于同一张物理表（否则 `ICEBERG_BATCH_INVALID`）。
 2. 一个批次不能同时含初始同步事件和 CDC 事件，且 `syncStage` 必须为 `INITIAL_SYNC` 或 `CDC`（以 `TapRecordEvent` info 里的 `INFO_KEY_SYNC_STAGE` 判定，否则 `ICEBERG_BATCH_INVALID`）。
-3. CDC 事件 `info` 必须携带非空 `nodeIds`（`nodeIds[0]` 为 `sourceLane`）；若携带 `streamOffset`，则 `sourceTime` 必须为 `Long` 且 `flushOffsetCallback` 已绑定；CDC 阶段心跳控制事件必须同时携带 `nodeIds`、`streamOffset`、`Long sourceTime` 且已绑定回调；任一缺失抛 `ICEBERG_OFFSET_MISSING`。
+3. CDC 事件 `info` 必须携带非空 `nodeIds`（`nodeIds[0]` 为 `sourceLane`）；若携带 `streamOffset`，则 `sourceTime` 必须为 `Long` 且 `flushOffsetCallback` 已绑定；心跳缺少 `info`、`syncStage` 或 `streamOffset`，以及处于全量阶段时直接忽略。带位点的 CDC 心跳缺少 `nodeIds`、`Long sourceTime` 或回调绑定时抛 `ICEBERG_OFFSET_MISSING`。
 4. 镜像完整：`TapUpdateRecordEvent` 必须有 after 镜像；V1 的 `TapDeleteRecordEvent` 必须有完整 before 镜像；V2/V3 的 `TapDeleteRecordEvent` 的 before 镜像必须包含全部主键列；缺失抛 `ICEBERG_IMAGE_MISSING`。
 5. 主键：取目标表 `identifier-field-ids`；没有则取连接配置里该表的主键字段列表；都没有抛 `ICEBERG_PRIMARY_KEY_MISSING`，若主键列为浮点型或复合嵌套类型抛 `ICEBERG_PRIMARY_KEY_INVALID`。初始同步阶段同样校验主键（用于建表登记 `identifier-field-ids` 及在启动期提前拦截缺主键，见 FR-025）。
 6. 写入 schema 与目标表 schema 兼容（`TypeUtil.validateWriteSchema`，不兼容抛 `ICEBERG_BATCH_INVALID`）。
@@ -778,9 +823,11 @@ spec.json 声明 configOptions.capabilities 必须包含 { "id": "flush_offset_c
 
 > 目标表格式版本为 4 或更高时，连接器拒绝写入：`ICEBERG_FORMAT_VERSION_UNSUPPORTED`。Iceberg 1.12.0 的 `TableMetadata` 已经为格式版本 4 预留了常量，本 Spec 只承诺 1、2、3。
 
+> 本节的语义与数据文件格式无关：Parquet 表和 ORC 表都按上表执行。文件格式的选择规则见 §23。
+
 #### 7.1 V2/V3 的删除方式：跨提交 equality delete，V3 同提交去重使用 deletion vector
 
-流式写入下，跨提交删除必须走 **equality delete**（位置删除或 deletion vector 需要知道历史数据文件的行号，会退化为重写文件）。同一提交内的同主键去重则由 `iceberg-core` 的 `BaseEqualityDeltaWriter` 自动写出：V2 表产出 Parquet 位置删除文件，V3 表按 Iceberg 1.12.0 格式规范自动产出 Puffin Deletion Vector（`useDv = formatVersion >= 3`）。因此本 Spec 规定：
+流式写入下，跨提交删除必须走 **equality delete**（位置删除或 deletion vector 需要知道历史数据文件的行号，会退化为重写文件）。同一提交内的同主键去重则由 `iceberg-core` 的 `BaseEqualityDeltaWriter` 自动写出：V2 表产出与数据文件同格式的位置删除文件（Parquet 或 ORC），V3 表按 Iceberg 1.12.0 格式规范自动产出 Puffin Deletion Vector（`useDv = formatVersion >= 3`）。因此本 Spec 规定：
 
 - 第一版 V2 与 V3 跨提交**统一使用 equality delete**（merge-on-read），V3 同提交内同主键去重使用 Puffin DV；表的 `write.delete.mode` 等行级操作属性与本连接器无关，连接器不读取也不修改它们。
 - 对 V3 表，格式版本带来的收益是：同提交去重产出 Puffin DV、新列可带默认值、时间戳可保留纳秒精度、未来可启用 row lineage。连接器对这些能力的取舍见 §7.4。
@@ -855,7 +902,7 @@ SELECT * FROM (
 | `commitIntervalMs` | 10000 | 单表有未提交数据且距上次提交达到该时长即提交（由后台调度线程触发） |
 | `commitTimeoutMs` | 60000 | 单次 `commit()` 的等待上限，超时按结果未知处理 |
 
-- 不产生数据的控制事件（心跳等）不触发 Iceberg 提交，但必须经过 `MicroBatchCoordinator.registerControl(sourceLane, offset)`：仅当该 `sourceLane` 当前没有任何未提交表数据时立即回调；否则排入该 `sourceLane` 的有序队列，待前置所有相关表提交成功后才回调，绝不越过未提交数据提前推进位点。
+- 不产生数据的控制事件（心跳等）不触发 Iceberg 提交，但必须经过 `MicroBatchCoordinator.registerControl(sourceLane, offset)`：仅当该 `sourceLane` 当前没有任何未提交表数据和排队、在途回调时立即回调；否则排入该 `sourceLane` 的有序队列，待前置所有相关表提交成功后才回调，绝不越过未提交数据提前推进位点。
 - 没有数据的表不产生空快照。
 - 触发提交的线程（`writeRecord` 调用线程或调度线程）通过每表一把锁串行化；同一次提交只由一个线程执行。
 
@@ -872,7 +919,7 @@ SELECT * FROM (
    - `tapdata.source-offset` = 本微批最后一条带位点事件的字符串形式（只用于排障，不用于恢复判定）
 5. `operation.commit()`（受 `commitTimeoutMs` 限时控制）。乐观并发重试在 Iceberg 内部完成，连接器不重试。抛出的异常按 §4.7 映射为 `FAILED` 或 `OUTCOME_UNKNOWN`。
 6. 按提交结果收尾：
-   - `COMMITTED`：`CommitStateStore` 记录 T 的"下一个 seq = seq + 1"并清除 `pending`；清除写缓冲；调用 `MicroBatchCoordinator.markCommitted(commitTarget)` 获取各 `sourceLane` 已就绪的回调列表；**释放表锁与协调器锁后**，串行逐个回调（V1 表在回调前写该 `sourceLane` 的已提交位点）。
+   - `COMMITTED`：`CommitStateStore` 记录 T 的"下一个 seq = seq + 1"并清除 `pending`；清除写缓冲；调用 `MicroBatchCoordinator.markCommitted(commitTarget)` 获取各 `sourceLane` 已就绪的回调列表；**释放表锁与协调器锁后**，串行逐个回调。每个通道一次只认领队首，回调成功后由 `callbackSucceeded` 移除队首并接续下一条就绪位点（V1 表在回调前写该 `sourceLane` 的已提交位点）。
    - `FAILED`：即时通过 `table.io().deleteFile(path)` 删除 `pending` 中登记的文件，删除成功后清除 `pending`（若删除失败则保留 `pending` 留给下次启动 R3 清理），不推进位点，记录粘性失败并抛 `ICEBERG_COMMIT_FAILED`。
    - `OUTCOME_UNKNOWN`：**不删除文件、保留 `pending`、不推进位点**，记录粘性失败并抛 `ICEBERG_COMMIT_OUTCOME_UNKNOWN`，交由重启后的 R2+R3 判定该批是否已生效。
 
@@ -932,7 +979,7 @@ CatalogProvider
 
 | 配置 | 必填 | 说明 |
 | --- | --- | --- |
-| `warehouse` | 是 | 仓库根路径。`file:`、`hdfs:`、`s3a:`、`s3n:`、`oss:`、`cosn:` 等 URI scheme |
+| `warehouse` | 是 | 仓库仅支持 `file://`、`hdfs://`、`s3a://`。对象存储使用 `s3a://` |
 | 文件系统实现 | 否 | 按 scheme 自动加载；S3 用 `hadoop-aws` 的 `s3a`，与 Paimon 连接器现有做法一致 |
 | 对象存储凭据 | 视情况 | access key / secret / endpoint / region，支持从引擎的文件存储配置引用 |
 
@@ -1043,16 +1090,24 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 | `commitIntervalMs` | `10000` | 提交时间间隔（正整数） |
 | `commitTimeoutMs` | `60000` | 单次提交等待上限（正整数） |
 | `stopTimeoutSeconds` | `180` | 停止时的总预算（正整数） |
-| `tableProperties` | 空 | 追加到新建表的表属性（JSON 对象） |
-| `parquetCompressionCodec` | `zstd` | 写入时临时覆盖 `write.parquet.compression-codec`，不改表属性 |
+| `tableProperties` | 空 | 追加到新建表的表属性（JSON 对象或键值数组）；其中的 `write.format.default` 可用来指定新表用 ORC，但优先级低于 `fileFormat` |
+| `fileFormat` | 空 | 数据文件格式，`parquet` 或 `orc`；空表示跟随已有表的默认格式，新表则取 `tableProperties` 里的 `write.format.default`（没有就取 Parquet）。其他值报 `ICEBERG_CONFIG_INVALID` |
+| `parquetCompressionCodec` | `zstd` | 写入时临时覆盖 `write.parquet.compression-codec` 和 `write.delete.parquet.compression-codec`，不改表属性 |
+| `orcCompressionCodec` | `zstd` | 写入时临时覆盖 `write.orc.compression-codec` 和 `write.delete.orc.compression-codec`，不改表属性；取值 `zstd`、`snappy`、`zlib`、`lz4`、`none`，其他值报 `ICEBERG_CONFIG_INVALID`。只对 ORC 表生效 |
+
+ORC 的条带大小、块大小、批大小、布隆过滤器等调优项不单独开配置，通过 `tableProperties` 传 Iceberg 原生属性（`write.orc.stripe-size-bytes` 等，见 F13）。
 
 **表级（按物理表覆盖）**
+
+目标节点声明 `"x-tableConfigScope": ["target"]`。以下五项在节点属性中标记 `"x-perTable": true`，按表读取 `tableNodeConfig`。
 
 | 键 | 说明 |
 | --- | --- |
 | `primaryKeys` | 该表的主键字段列表；不填则用表的 `identifier-field-ids` |
 | `partitionSpec` | 分区字段与变换列表 |
 | `location` | 覆盖该表的位置 |
+| `defaultFormatVersion` | 该表新建时使用的版本，兼容旧键 `formatVersion` |
+| `tableProperties` | 追加到新建表的属性，同名键覆盖节点配置 |
 
 所有必填项、枚举项与数值配置在连接测试或任务启动时校验：数值项必须为正整数（拒绝 0、负数、溢出及超上限），非法配置统一抛 `ICEBERG_CONFIG_INVALID`（目录类型不支持抛 `ICEBERG_CATALOG_TYPE_UNSUPPORTED`）。
 
@@ -1061,7 +1116,7 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 | 错误码 | 含义 |
 | --- | --- |
 | `ICEBERG_CATALOG_TYPE_UNSUPPORTED` | 未知 Catalog 类型 |
-| `ICEBERG_CONFIG_INVALID` | 必填配置缺失、数值非正整数/超上限或枚举取值非法 |
+| `ICEBERG_CONFIG_INVALID` | 必填配置缺失、数值非正整数/超上限或枚举取值非法；`fileFormat` 取值非法，或未指定格式而已有表的默认格式不受支持 |
 | `ICEBERG_CATALOG_UNAVAILABLE` | 无法连接 Catalog 或文件系统 |
 | `ICEBERG_JAVA_VERSION_UNSUPPORTED` | 运行环境 Java 版本低于 17 |
 | `ICEBERG_TABLE_NOT_FOUND` | 目标表不存在且不允许自动建表 |
@@ -1072,7 +1127,7 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 | `ICEBERG_OPERATION_FIELD_CONFLICT` | V1 标记列或排序辅助列与源字段同名，或两列互相同名 |
 | `ICEBERG_DDL_UNSUPPORTED` | 收到不支持的 DDL 事件 |
 | `ICEBERG_BATCH_INVALID` | 批次跨表、混杂同步阶段或写入 schema 与表不兼容 |
-| `ICEBERG_OFFSET_MISSING` | CDC 事件缺 `nodeIds`、未绑定位点回调或 CDC 心跳缺位点/时间戳 |
+| `ICEBERG_OFFSET_MISSING` | CDC 事件缺 `nodeIds`、未绑定位点回调或 携带位点的 CDC 心跳缺通道或时间戳 |
 | `ICEBERG_IMAGE_MISSING` | 更新/删除事件缺少必需的镜像 |
 | `ICEBERG_VALUE_OUT_OF_RANGE` | 数值溢出目标类型、Decimal 精度超 38 位或 TIME 超出当日 24 小时范围 |
 | `ICEBERG_WRITE_FAILED` | 写数据文件或删除文件失败 |
@@ -1087,10 +1142,13 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 
 | 事件 | 字段 |
 | --- | --- |
-| `iceberg_commit` | table、formatVersion、seq、dataFiles、deleteFiles、records、bytes、durationMs、trigger（`size`/`time`/`final`/`ddl`） |
+| `iceberg_commit` | table、formatVersion、seq、dataFiles、deleteFiles、records、bytes、durationMs、trigger（`size`/`time`/`final`/`ddl`）、fileFormat（`parquet`/`orc`） |
 | `iceberg_commit_failure` | table、seq、errorCode、message（脱敏） |
 | `iceberg_recover` | table、startSeq、removedFiles |
 | `iceberg_write_rejected` | table、errorCode、batchSize |
+| `iceberg_file_format_mismatch` | table、configuredFormat、tableFormat；连接配置与已有表的默认格式不一致时输出一次（告警） |
+| `iceberg_delete_format_ignored` | table、deleteFormat；表属性设置了删除文件格式、被连接器忽略时输出一次（告警） |
+| `iceberg_file_format_overridden` | table、propertyFormat、fileFormat；新建表时显式配置的 `fileFormat` 盖过了 `tableProperties` 里的 `write.format.default` |
 
 ### 17. 验收与测试
 
@@ -1108,12 +1166,17 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 | A8 | 用 Spark / Trino 读取三个版本的表 | 读到的数据与 A2/A3 的期望一致 |
 | A9 | 任务运行中执行 stop | 最终提交完成，无位点丢失 |
 | A10 | 不支持的 DDL、缺主键、非法主键类型、分区列不在主键内 | 任务按指定错误码失败，且没有写入半批数据 |
+| A11 | A1–A3、A5、A9 在 ORC 表上重做一遍（连接配置指定 ORC 新建表） | 结果与 Parquet 表逐项一致；数据文件和删除文件后缀均为 `.orc`，版本 3 产生 Puffin deletion vector |
+| A12 | 已有的 ORC 表（事先设好默认格式）、已有表的默认格式不受支持、配置与表格式不一致 | 未指定格式时跟随表写 ORC；不受支持时预检以 `ICEBERG_CONFIG_INVALID` 失败且无写入；不一致时按配置写并有一条告警 |
+| A13 | ORC 表上的全类型往返（含纳秒时间戳、1582 年之前的时间戳、负时长以外的边界时间、`decimal(38)`、`UUID`、定长与变长二进制、嵌套结构） | 读回值与写入值逐一相等，与 Parquet 表结果一致 |
+| A14 | S3 对象存储（RustFS / MinIO）上的 ORC 表全流程 | 与本地文件系统、HDFS 结果一致 |
 
 #### 17.2 测试分层
 
 - **单元测试**：类型映射矩阵；两种写入策略的分派（含 `InternalRecordWrapper` 日期/时间分区与同提交内同主键去重的读回验证）；多表共享 `sourceLane` 位点保留顺序与心跳栅栏；微批决策；`CommitPlanner` 的操作选择与异常映射；提交状态读写与 `pending` 清理；日志脱敏。全部用内存 Catalog（`iceberg-core` 自带 `InMemoryCatalog`）+ 本地临时目录，不依赖集群。
-- **集成测试**：MinIO + Hadoop Catalog；本地 Hive Metastore；覆盖 A4、A5、A6、A7。
-- **端到端验收**：在引擎里跑真实同步任务，覆盖 A1–A10。
+- **文件格式矩阵**：凡是以"写入后读回"为验证手段的单元测试，都要在 Parquet、ORC 两种格式下各跑一遍，不另写一套 ORC 专用测试。做法是让测试夹具建表时统一采用系统属性 `tapdata.iceberg.test.fileFormat` 指定的格式，并在 `pom.xml` 里给 surefire 增加第二个执行 `orc-test`（报告写到 `target/surefire-orc-reports`），因此 `mvn test` 与 CI 每次都会把整套单元测试用两种格式各跑一遍。专属于格式的用例只有四组：格式的决定规则与告警、压缩编码校验、ORC 压缩是否作用于各类文件、A13 的边界值往返。
+- **集成测试**：MinIO + Hadoop Catalog；本地 Hive Metastore；RustFS 对象存储冒烟测试。覆盖 A4、A5、A6、A7、A14。
+- **端到端验收**：在引擎里跑真实同步任务，覆盖 A1–A14。
 
 ### 18. 风险
 
@@ -1126,6 +1189,11 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 | R-5 | Hive Metastore 锁竞争导致提交延迟 | 可关锁；提交超时后按结果未知处理 |
 | R-6 | 引擎只能部署在 JDK 17+ | 连接测试与启动阶段检查 JVM 版本，低于 17 报 `ICEBERG_JAVA_VERSION_UNSUPPORTED` |
 | R-7 | `HadoopCatalog` 依赖文件系统原子 rename，在 S3/OSS/COS 上不支持多写者并发 | 明确限定对象存储上的 `HadoopCatalog` 为单写者并写入文档；多写者场景使用 `HiveCatalog`（或后续 REST/JDBC/Glue Catalog） |
+| R-8 | 引入 ORC 后类路径上多出 `orc-core`、`orc-shims`、`hive-storage-api`、`threeten-extra` 等包，可能与引擎或其他连接器自带的版本冲突 | 实现的第一步先做依赖树与引擎类加载验证（同 R-3 的做法）；`hive-metastore` 带入的旧版 `orc-core` 继续排除；验证通过后再改写入器 |
+| R-9 | ORC 写入器每个打开的文件持有条带缓冲（默认 64MB），分区很多时同时打开的写入器多，内存占用高于 Parquet | 依赖 Iceberg 的滚动与 fanout 写入行为不变；压测时分区分桶数取高值观察内存，必要时在文档里建议调小 `write.orc.stripe-size-bytes` |
+| R-10 | ORC 的时间戳涉及历法：1582 年 10 月 15 日之前的时刻在不同历法下表示不同 | 列入 A13 做往返验证；验证不通过则在类型映射处对 ORC 表拒绝这类值并明确报错，绝不静默写错 |
+| R-11 | 由 Hive 等引擎早先写出的 ORC 文件里没有 Iceberg 的字段 ID 信息，读回时需要名称映射 | 只影响读回与校验（测试、排障），不影响连接器写入；在文档中说明这类表读回需要配置 `schema.name-mapping.default` |
+| R-12 | Hadoop 按"协议 + 存储桶名"缓存文件系统客户端，不比较配置差异；同一个 JVM 里两个任务用相同桶名连不同对象存储时，第二个任务会复用第一个的地址和凭据。实现 ORC 时在 RustFS 冒烟测试中实际触发 | **已修复**。设置 `fs.s3a.impl.disable.cache=true`。RustFS 同名桶、不同端点连续两轮通过，无手动缓存驱逐 |
 
 ### 19. 待确认事项
 
@@ -1138,7 +1206,7 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 | F-1 | 连接器 DDL 事件驱动的 schema 演进（加列、加宽类型、改名）与分区演进 |
 | F-2 | 表维护：小文件合并、快照过期、孤儿清理、equality delete 转 deletion vector（V3） |
 | F-3 | Glue、REST、Nessie、JDBC Catalog |
-| F-4 | ORC / Avro 数据文件 |
+| F-4 | Avro 数据文件（ORC 已由 US8 覆盖）；删除文件采用与数据文件不同的格式 |
 | F-5 | 分区来源列不在主键内时的 upsert（跨分区删除补偿） |
 | F-6 | branch / tag 写入、row lineage |
 | F-7 | V2/V3 提交前按主键预聚合，降低高频更新场景的写放大 |
@@ -1160,8 +1228,9 @@ Tap 类型 → Iceberg 类型。未列出的 Tap 类型默认映射为 `string`�
 | T9 | 停止流程与超时 | `onStop` | A9 |
 | T10 | 可观测性、凭据脱敏、错误码、文档（`resources/docs`） | 交付文档 | 日志字段齐全且无凭据泄露 |
 | T11 | 端到端验收 | 验收报告 | A1–A10 |
+| T12 | ORC 数据文件写入：依赖与类加载验证 → 文件格式的决定规则 → 两个写入器改为按表取格式 → ORC 压缩配置 → 测试矩阵参数化 → 文档 | ORC 表的全套写入能力 | A11–A14；R-8 的验证结论先于其余任务 |
 
-T5 与 T7 都依赖 T4 和 T6 的接口，可并行开发；T2 与 T8 是同一接口的两个实现，可并行。
+T5 与 T7 都依赖 T4 和 T6 的接口，可并行开发；T2 与 T8 是同一接口的两个实现，可并行。T12 在 T1–T11 之后进行，细粒度任务见 `tasks.md` Phase 12。
 
 ### 22. 源码引用索引
 
@@ -1266,3 +1335,104 @@ T5 与 T7 都依赖 T4 和 T6 的接口，可并行开发；T2 与 T8 是同一�
 | Flink Writes | `https://iceberg.apache.org/docs/latest/flink-writes/` | upsert 只支持 V2；分区字段来源列必须在 equality 字段中；流式作业依赖快照摘要记录已提交 checkpoint |
 | Reliability | `https://iceberg.apache.org/docs/latest/reliability/` | 快照、原子提交、乐观并发与重试校验 |
 | Evolution | `https://iceberg.apache.org/docs/latest/evolution/` | schema 更新是纯元数据操作、列以 ID 追踪 |
+
+### 23. ORC 数据文件写入
+
+> 2026-12-19 增补。对应正文 US8、FR-027–FR-031、O-5–O-7，任务见 `tasks.md` Phase 12。
+
+#### 23.1 设计要点
+
+表格式在首次为写入加载或建表时由 `TableResolver` 缓存，两个写入器通过 `TableHandle` 取值；写入、提交、位点确认、故障恢复的逻辑都不需要改。原因是 F11：Iceberg 已经把"按格式写出数据文件、按主键删除文件、位置删除文件"统一成了一层，连接器只要把格式传对。
+
+#### 23.2 文件格式的决定规则
+
+| 场景 | 结果 | 附加动作 |
+| --- | --- | --- |
+| 连接配置指定了 `fileFormat` | 用配置的值 | 与已有表的默认格式不同时告警 `iceberg_file_format_mismatch`；不改表属性 |
+| 未指定，表已存在 | 取表属性 `write.format.default`，空白按 Parquet 处理 | 比较时去除首尾空白并忽略大小写 |
+| 未指定，表已存在，但表的默认格式不是 Parquet 或 ORC | 预检失败 `ICEBERG_CONFIG_INVALID` | 提示用户显式设置 `fileFormat` |
+| 未指定，由连接器新建表 | 取 `tableProperties` 里的 `write.format.default`，没有则 Parquet | 表属性按用户给的写入 |
+| 指定了 `fileFormat`，同时新建表 | 用配置的值 | 表属性里的 `write.format.default` 以配置为准写入（用户给的这一项被覆盖），启动日志注明 |
+| `fileFormat` 不是 `parquet`/`orc`，或未指定时新表属性 `write.format.default` 非空且不是 `parquet`/`orc` | 预检失败 `ICEBERG_CONFIG_INVALID` | — |
+| 表属性里设置了 `write.delete.format.default` | 忽略 | 删除文件始终与数据文件同格式，仅非空且冲突时告警 |
+
+三点说明：
+
+1. **解析时机**：首次为写入执行 `TableResolver.load` / `create` 时按表缓存决定，刷新和重新打开写入器均复用，删表后释放。发现元数据用 `loadForDiscovery`，不校验写入格式或版本，不触发写入告警。
+2. **新建表要登记格式**（FR-029）：Spark、Flink 等引擎按表属性决定写出什么格式。连接器建表时如果不登记，它们随后往这张表里写的就是另一种格式。
+3. **仍然显式传格式给 Iceberg**：`GenericFileWriterFactory.Builder(Table)` 会自己读表属性决定格式（F12），连接器继续用 `dataFileFormat(...)` 和 `deleteFileFormat(...)` 显式覆盖，`WriterTable` 在两类工厂构造前先规范化默认值，无法解析的值用锁定格式替代，其他表属性原样保留。
+
+#### 23.3 代码落点
+
+路径约定同 `tasks.md`（`M/` 为 `connectors/iceberg-connector/src/main/java/io/tapdata/connector/iceberg/`）。
+
+| 位置 | 改动 |
+| --- | --- |
+| `connectors/iceberg-connector/pom.xml` | 新增 `org.apache.iceberg:iceberg-orc:1.12.0`；`hive-metastore` 对旧版 `orc-core` 的排除保持不变 |
+| `M/config/DataFileFormat.java`（新） | 枚举 `PARQUET`、`ORC`。集中承载：按 §23.2 解析、校验与错误消息、转成 Iceberg 的 `FileFormat`、对应的压缩属性名。放在 `config` 包而不是 `write` 包：`table` 与 `write` 都已依赖 `config`，放过去不会造成包之间互相依赖 |
+| `M/table/TableHandle.java` | 增加 `DataFileFormat format` 字段 |
+| `M/table/TableResolver.java` | `load` 与 `create` 在返回前解析格式；`create` 把最终格式登记为表属性 `write.format.default` |
+| `M/write/RecordAppendTaskWriter.java`、`M/write/RecordDeltaTaskWriter.java` | 把写死的 `FileFormat.PARQUET`（共 7 处，见 F10）换成 `tableHandle.format()`；增量写入同时覆盖当前格式的数据和删除压缩属性 |
+| `M/config/IcebergWriteOptions.java`、`M/config/IcebergConfig.java` | 新增 `fileFormat`（可为空）与 `orcCompressionCodec`；ORC 编码白名单 `zstd`、`snappy`、`zlib`、`lz4`、`none`（`lzo` 需要额外的本机库，不开放） |
+| `connectors/iceberg-connector/src/main/resources/spec.json` 及其 i18n 键 | 节点级新增 `fileFormat`（下拉：跟随表 / parquet / orc）与 `orcCompressionCodec` |
+| `M/commit/CommitCoordinator.java`（第 188 行附近输出 `iceberg_commit`） | 事件增加 `fileFormat` 字段；新增告警事件 `iceberg_file_format_mismatch` |
+| `connectors/iceberg-connector/README.md`、`src/main/resources/docs/iceberg_{zh_CN,en_US}.md` | "不支持非 Parquet 文件格式"改为支持 Parquet 与 ORC；说明格式决定规则、O-5 的行为变化、R-9、R-11 |
+
+测试侧：`TestFixtures` 建表时统一使用系统属性 `tapdata.iceberg.test.fileFormat` 指定的格式，单元测试套件由 surefire 的第二个执行（`orc-test`）再用 ORC 整体跑一遍（见 §17.2）；专属用例为 `DataFileFormatTest`、`TableResolverFileFormatTest`（决定规则与告警）、`IcebergWriteOptionsTest`（压缩编码校验）、`OrcCompressionTest`（五种编码对数据文件、按主键删除、位置删除都生效）、`FileTypeEdgeValueRoundTripTest`（1582 年前后时间戳、微秒精度、`decimal(38)` 往返，两种格式各跑一遍）；`RustfsSmokeIT` 在 Parquet 和 ORC 上都验证 V2 全量、跨提交等值删除、同批位置删除和最终读回。
+
+#### 23.4 各写入路径在 ORC 下的产物
+
+| 阶段 | 版本 1 | 版本 2 | 版本 3 |
+| --- | --- | --- | --- |
+| 初始同步 | 数据文件 `.orc` | 数据文件 `.orc` | 数据文件 `.orc` |
+| 增量：插入、更新 | 数据文件 `.orc`（带标记列） | 数据文件 `.orc` + 按主键删除文件 `.orc` | 同版本 2 |
+| 增量：删除 | 数据文件 `.orc`（带标记列） | 按主键删除文件 `.orc` | 同版本 2 |
+| 同一提交内同主键去重 | 不去重（设计如此） | 位置删除文件 `.orc` | Puffin deletion vector（与格式无关） |
+| 清表、删表、启动恢复清理 | 与文件格式无关 | 同左 | 同左 |
+
+#### 23.5 类型支持
+
+`TapTypeMapper` 能产出的 Iceberg 类型，ORC 写入器全部支持（F14），类型映射本身不需要改。几处需要专门验证的：
+
+- **微秒时间戳**：ORC 的时间戳列内部可保留到纳秒，微秒值应能原样往返。
+- **纳秒时间戳**（已存在的版本 3 表）：`GenericOrcWriter` 有 `TIMESTAMP_NANO` 分支。
+- **时间**：ORC 没有单独的时间类型，Iceberg 以长整型的微秒值存储。
+- **浮点特殊值**（NaN、无穷大）：两种格式的统计信息处理方式不同，往返值必须一致。
+- **1582 年 10 月 15 日之前的时间戳**：见 R-10。
+
+以上都归入 A13。
+
+#### 23.6 与 Parquet 相比需要知道的差异
+
+- **默认压缩不同**：Iceberg 自身对 Parquet 的默认是 `zstd`，对 ORC 是 `zlib`。本连接器统一用 `zstd` 作为未配置时的默认（O-7，待确认）。
+- **内存**：ORC 写入器每个打开的文件持有一块条带缓冲（默认 64MB），分区很多时内存占用高于 Parquet（R-9）。
+- **文件大小估算方式不同**：滚动的目标文件大小（`write.target-file-size-bytes`）对两种格式同样生效，但同一批数据产出的文件数可能略有不同。
+- **布隆过滤器**：ORC 原生支持（`write.orc.bloom.filter.columns`），通过 `tableProperties` 配置；本连接器不单独开选项。
+- **读回混合格式的表**：`iceberg-data` 的通用读取按文件格式分发，Parquet 与 ORC 两个模块都在类路径上时，一张表里两种格式的文件可以一起读。
+
+#### 23.7 实现前必须先验证的事项
+
+按顺序，前一项不过则后面的方案要调整：
+
+1. **类路径冲突（R-8）**：加上依赖后跑依赖树，在引擎类路径下确认 `orc-core`、`orc-shims`、`hive-storage-api`、`threeten-extra` 没有被其他版本遮蔽，现有 Parquet 测试全绿。
+2. **压缩属性对删除文件也生效**：增量写入同时设置两类编码。目标表预设删除文件使用 Snappy 时，五种 ORC 编码的文件元数据均符合配置。
+3. **ORC 位置删除在对象存储上可写可读**：RustFS 上的 V2 表分别使用 Parquet 和 ORC，跨提交覆盖并在同批内更新同一主键，检查两类删除文件和读回结果。
+4. **1582 年前的时间戳（R-10）**：不通过则按风险条目的应对处理。
+5. **包体积与启动时间**：`orc-core` 无 Hive 版约 3.3MB，加上其余传递依赖后的 shaded jar 增量，以及对引擎加载连接器耗时的影响。
+
+#### 23.8 源码引用
+
+均取自标签 `apache-iceberg-1.12.0`。
+
+| 路径 | 行号 | 内容 | 本节对应 |
+| --- | --- | --- | --- |
+| `data/src/main/java/org/apache/iceberg/data/RegistryBasedFileWriterFactory.java` | 55–123 | `newDataWriter`、`newEqualityDeleteWriter`、`newPositionDeleteWriter` 都按格式向 `FormatModelRegistry` 要构造器 | F11、§23.1 |
+| `data/src/main/java/org/apache/iceberg/data/GenericFileWriterFactory.java` | 84–90 | 构造时读 `write.format.default` 与 `write.delete.format.default` | F12、§23.2 说明 3 |
+| `core/src/main/java/org/apache/iceberg/TableProperties.java` | 124–126、221–247 | 默认格式属性名；ORC 写入属性及默认值 | F12、F13 |
+| `core/src/main/java/org/apache/iceberg/io/OutputFileFactory.java` | 141 | 不显式指定格式时读表属性决定文件后缀 | §23.4 |
+| `core/src/main/java/org/apache/iceberg/io/BaseTaskWriter.java` | 247–250 | 位置删除写入器由 `writerFactory.newPositionDeleteWriter(...)` 按格式创建；deletion vector 复用它 | F11、§23.4 |
+| `orc/src/main/java/org/apache/iceberg/orc/ORCFormatModel.java` | 44–64 | ORC 对位置删除、按行写入、批量读取三种形态的注册 | F11 |
+| `orc/src/main/java/org/apache/iceberg/orc/ORC.java` | 298–310、355–362、377–383 | 压缩编码与策略的读取；删除文件未单独设置时继承数据文件的设置；编码名非法时报错 | F13、FR-031 |
+| `orc/src/main/java/org/apache/iceberg/data/orc/GenericOrcWriter.java` | 94–130 | 各 Iceberg 类型的写入分支 | F14、§23.5 |
+| 本仓库 `connectors/iceberg-connector/.../write/RecordAppendTaskWriter.java` | 64–89 | 写死 `FileFormat.PARQUET` 的 4 处 | F10、§23.3 |
+| 本仓库 `connectors/iceberg-connector/.../write/RecordDeltaTaskWriter.java` | 82–99 | 写死 `FileFormat.PARQUET` 的 3 处 | F10、§23.3 |

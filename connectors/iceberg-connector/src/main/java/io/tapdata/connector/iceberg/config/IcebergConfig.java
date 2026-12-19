@@ -24,8 +24,8 @@ public final class IcebergConfig {
     public static final String DEFAULT_NAMESPACE = "default";
 
     private static final Set<String> SUPPORTED_CATALOG_TYPES = Set.of(CATALOG_HADOOP, CATALOG_HIVE);
-    private static final Set<String> OBJECT_STORE_SCHEMES = Set.of("s3", "s3a", "s3n");
-    private static final Set<String> SUPPORTED_SCHEMES = Set.of("file", "hdfs", "s3", "s3a", "s3n");
+    private static final Set<String> OBJECT_STORE_SCHEMES = Set.of("s3a");
+    private static final Set<String> SUPPORTED_SCHEMES = Set.of("file", "hdfs", "s3a");
 
     private final String catalogType;
     private final String warehouse;
@@ -38,6 +38,7 @@ public final class IcebergConfig {
     private final String region;
     private final boolean pathStyleAccess;
     private final IcebergWriteOptions writeOptions;
+    private final TableSettings tableDefaults;
     private final Map<String, TableSettings> tableSettingsMap;
     private final SecretRedactor secretRedactor;
 
@@ -53,6 +54,7 @@ public final class IcebergConfig {
             String region,
             boolean pathStyleAccess,
             IcebergWriteOptions writeOptions,
+            TableSettings tableDefaults,
             Map<String, TableSettings> tableSettingsMap) {
         this.catalogType = catalogType;
         this.warehouse = warehouse;
@@ -65,6 +67,7 @@ public final class IcebergConfig {
         this.region = region;
         this.pathStyleAccess = pathStyleAccess;
         this.writeOptions = writeOptions;
+        this.tableDefaults = tableDefaults;
         this.tableSettingsMap = Collections.unmodifiableMap(tableSettingsMap);
         this.secretRedactor = new SecretRedactor(Arrays.asList(accessKey, secretKey));
     }
@@ -111,6 +114,11 @@ public final class IcebergConfig {
                     "warehouse must be a URI with a scheme (file://, hdfs://, s3a://), got: " + warehouse);
         }
         String scheme = warehouse.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
+        if ("s3".equals(scheme) || "s3n".equals(scheme)) {
+            throw new IcebergConnectorException(
+                    IcebergErrorCode.ICEBERG_CONFIG_INVALID,
+                    "Unsupported warehouse scheme " + scheme + "://, use s3a:// instead");
+        }
         if (!SUPPORTED_SCHEMES.contains(scheme)) {
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_CONFIG_INVALID,
@@ -186,6 +194,13 @@ public final class IcebergConfig {
                         mergedNode,
                         "parquetCompressionCodec",
                         IcebergWriteOptions.DEFAULT_PARQUET_CODEC);
+        String orcCodec =
+                getString(
+                        mergedNode,
+                        "orcCompressionCodec",
+                        IcebergWriteOptions.DEFAULT_ORC_CODEC);
+        DataFileFormat fileFormat =
+                DataFileFormat.parseConfigured(getString(mergedNode, "fileFormat", null));
         Map<String, String> tableProps = parseStringMap(mergedNode.get("tableProperties"));
 
         IcebergWriteOptions writeOptions =
@@ -198,9 +213,17 @@ public final class IcebergConfig {
                         commitTimeoutMs,
                         stopTimeoutSeconds,
                         tableProps,
-                        parquetCodec);
+                        parquetCodec,
+                        fileFormat,
+                        orcCodec);
 
-        Map<String, TableSettings> perTable = parseTableSettings(tableNodeConfig, writeOptions);
+        TableSettings defaults = new TableSettings(
+                parseStringList(mergedNode.get("primaryKeys")),
+                parsePartitionSpecs(mergedNode.get("partitionSpec")),
+                getString(mergedNode, "location", null),
+                defaultFormatVersion,
+                tableProps);
+        Map<String, TableSettings> perTable = parseTableSettings(tableNodeConfig, defaults);
 
         return new IcebergConfig(
                 catalogType,
@@ -214,12 +237,13 @@ public final class IcebergConfig {
                 region == null ? null : region.trim(),
                 pathStyleAccess,
                 writeOptions,
+                defaults,
                 perTable);
     }
 
     @SuppressWarnings("unchecked")
     private static Map<String, TableSettings> parseTableSettings(
-            Map<String, ?> tableNodeConfig, IcebergWriteOptions options) {
+            Map<String, ?> tableNodeConfig, TableSettings defaults) {
         Map<String, TableSettings> result = new LinkedHashMap<>();
         if (tableNodeConfig == null || tableNodeConfig.isEmpty()) {
             return result;
@@ -229,15 +253,18 @@ public final class IcebergConfig {
                 continue;
             }
             Map<String, Object> raw = (Map<String, Object>) entry.getValue();
-            List<String> pks = parseStringList(raw.get("primaryKeys"));
-            List<TableSettings.PartitionFieldSpec> partitions = parsePartitionSpecs(raw.get("partitionSpec"));
-            String location = getString(raw, "location", null);
-            int formatVersion =
-                    parsePositiveInt(
-                            raw.get("formatVersion"),
-                            options.getDefaultFormatVersion(),
-                            "formatVersion");
-            Map<String, String> props = new LinkedHashMap<>(options.getTableProperties());
+            List<String> pks = raw.containsKey("primaryKeys")
+                    ? parseStringList(raw.get("primaryKeys")) : defaults.getPrimaryKeys();
+            List<TableSettings.PartitionFieldSpec> partitions = raw.containsKey("partitionSpec")
+                    ? parsePartitionSpecs(raw.get("partitionSpec")) : defaults.getPartitionSpecs();
+            String location = getString(raw, "location", defaults.getLocation());
+            // Legacy table maps use formatVersion. The Web editor copies defaultFormatVersion.
+            Object version = raw.get("formatVersion");
+            if (version == null || version.toString().isBlank()) {
+                version = raw.get("defaultFormatVersion");
+            }
+            int formatVersion = parsePositiveInt(version, defaults.getFormatVersion(), "formatVersion");
+            Map<String, String> props = new LinkedHashMap<>(defaults.getTableProperties());
             props.putAll(parseStringMap(raw.get("tableProperties")));
             result.put(
                     entry.getKey(),
@@ -248,7 +275,7 @@ public final class IcebergConfig {
 
     @SuppressWarnings("unchecked")
     private static List<TableSettings.PartitionFieldSpec> parsePartitionSpecs(Object raw) {
-        if (raw == null) {
+        if (raw == null || (raw instanceof String && raw.toString().isBlank())) {
             return Collections.emptyList();
         }
         if (!(raw instanceof List)) {
@@ -268,7 +295,7 @@ public final class IcebergConfig {
     }
 
     private static List<String> parseStringList(Object raw) {
-        if (raw == null) {
+        if (raw == null || (raw instanceof String && raw.toString().isBlank())) {
             return Collections.emptyList();
         }
         if (!(raw instanceof List)) {
@@ -285,7 +312,7 @@ public final class IcebergConfig {
     }
 
     private static Map<String, String> parseStringMap(Object raw) {
-        if (raw == null) {
+        if (raw == null || (raw instanceof String && raw.toString().isBlank())) {
             return Collections.emptyMap();
         }
         Map<String, String> out = new LinkedHashMap<>();
@@ -427,7 +454,7 @@ public final class IcebergConfig {
 
     public TableSettings tableSettingsFor(String tableName) {
         TableSettings specific = tableSettingsMap.get(tableName);
-        return specific != null ? specific : TableSettings.defaults(writeOptions);
+        return specific != null ? specific : tableDefaults;
     }
 
     public SecretRedactor getSecretRedactor() {

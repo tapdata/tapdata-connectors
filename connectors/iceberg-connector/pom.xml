@@ -77,6 +77,11 @@
         </dependency>
         <dependency>
             <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-orc</artifactId>
+            <version>${iceberg.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-hive-metastore</artifactId>
             <version>${iceberg.version}</version>
         </dependency>
@@ -255,7 +260,25 @@
                     <excludes>
                         <exclude>**/*IT.java</exclude>
                     </excludes>
+                    <systemPropertyVariables>
+                        <tapdata.iceberg.test.fileFormat>parquet</tapdata.iceberg.test.fileFormat>
+                    </systemPropertyVariables>
                 </configuration>
+                <executions>
+                    <!-- The same unit tests once more with every fixture table in ORC. -->
+                    <execution>
+                        <id>orc-test</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <reportsDirectory>${project.build.directory}/surefire-orc-reports</reportsDirectory>
+                            <systemPropertyVariables>
+                                <tapdata.iceberg.test.fileFormat>orc</tapdata.iceberg.test.fileFormat>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
 
             <plugin>

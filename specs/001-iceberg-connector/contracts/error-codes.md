@@ -18,7 +18,7 @@
 | `ICEBERG_OPERATION_FIELD_CONFLICT` | 版本 1 标记列或排序辅助列与源字段同名，或两列互相同名 | 启动、建表 |
 | `ICEBERG_DDL_UNSUPPORTED` | 收到不支持的 DDL 事件 | 运行中 |
 | `ICEBERG_BATCH_INVALID` | 批次跨表、混杂同步阶段或写入 schema 与表不兼容 | 运行中 |
-| `ICEBERG_OFFSET_MISSING` | 增量事件缺 `nodeIds`、未绑定位点回调或增量心跳缺位点/时间戳 | 运行中 |
+| `ICEBERG_OFFSET_MISSING` | 增量事件缺 `nodeIds`、未绑定位点回调或带位点的增量心跳缺通道或时间戳 | 运行中 |
 | `ICEBERG_IMAGE_MISSING` | 更新或删除事件缺少必需的镜像 | 运行中 |
 | `ICEBERG_VALUE_OUT_OF_RANGE` | 数值溢出目标类型、Decimal 精度超 38 位或 TIME 超出当日 24 小时范围 | 运行中 |
 | `ICEBERG_WRITE_FAILED` | 写数据文件或删除文件失败 | 运行中 |
@@ -42,8 +42,11 @@
 
 | 事件 | 字段 |
 | --- | --- |
-| `iceberg_commit` | `table`、`formatVersion`、`seq`、`dataFiles`、`deleteFiles`、`records`、`bytes`、`durationMs`、`trigger`（`size` / `time` / `final` / `ddl`） |
+| `iceberg_commit` | `table`、`formatVersion`、`seq`、`dataFiles`、`deleteFiles`、`records`、`bytes`、`durationMs`、`trigger`（`size` / `time` / `final` / `ddl`）、`fileFormat`（`parquet` / `orc`，2026-12-19 增补） |
 | `iceberg_commit_failure` | `table`、`seq`、`errorCode`、`message`（脱敏） |
 | `iceberg_recover` | `table`、`startSeq`、`removedFiles` |
 | `iceberg_write_rejected` | `table`、`errorCode`、`batchSize` |
+| `iceberg_file_format_mismatch` | `table`、`configuredFormat`、`tableFormat`；连接配置的格式与已有表的默认格式不一致，按配置写（2026-12-19 增补，告警） |
+| `iceberg_delete_format_ignored` | `table`、`deleteFormat`、`fileFormat`。新建或首次为写入加载表时遇到非空且冲突的删除格式，删除文件跟随数据文件格式（2026-12-19 增补，告警） |
+| `iceberg_file_format_overridden` | `table`、`propertyFormat`、`fileFormat`；新建表时显式配置的 `fileFormat` 盖过了 `tableProperties` 里的 `write.format.default`（2026-12-19 增补，告警） |
 | `iceberg_replay_filter_bypassed` | `sourceLane`、`reason`（`non_comparable_offset`，V1 遇到不透明源位点时按 FR-016 降级为 At-Least-Once 告警放行） |

@@ -99,9 +99,11 @@
       }
     },
     "node": {
+      "x-tableConfigScope": ["target"],
       "type": "object",
       "properties": {
         "defaultFormatVersion": {
+          "x-perTable": true,
           "type": "integer",
           "title": "${defaultFormatVersion}",
           "x-decorator": "FormItem",
@@ -163,12 +165,27 @@
           "x-index": 60
         },
         "tableProperties": {
+          "x-perTable": true,
           "type": "array",
           "title": "${tableProperties}",
           "x-decorator": "FormItem",
           "x-component": "KeyValueEditor",
           "default": [],
           "x-index": 70
+        },
+        "fileFormat": {
+          "type": "string",
+          "title": "${fileFormat}",
+          "description": "${fileFormatDescription}",
+          "x-decorator": "FormItem",
+          "x-component": "Select",
+          "enum": [
+            { "label": "${fileFormatFollowTable}", "value": "" },
+            { "label": "parquet", "value": "parquet" },
+            { "label": "orc", "value": "orc" }
+          ],
+          "default": "",
+          "x-index": 75
         },
         "parquetCompressionCodec": {
           "type": "string",
@@ -184,28 +201,57 @@
           ],
           "default": "zstd",
           "x-index": 80
-        }
-      }
-    },
-    "table": {
-      "type": "object",
-      "properties": {
+        },
+        "orcCompressionCodec": {
+          "type": "string",
+          "title": "${orcCompressionCodec}",
+          "x-decorator": "FormItem",
+          "x-component": "Select",
+          "enum": [
+            { "label": "zstd", "value": "zstd" },
+            { "label": "snappy", "value": "snappy" },
+            { "label": "zlib", "value": "zlib" },
+            { "label": "lz4", "value": "lz4" },
+            { "label": "none", "value": "none" }
+          ],
+          "default": "zstd",
+          "x-index": 85
+        },
         "primaryKeys": {
           "type": "array",
           "title": "${primaryKeys}",
+          "x-perTable": true,
+          "x-decorator": "FormItem",
+          "x-component": "FieldSelect",
+          "x-component-props": { "multiple": true, "filterable": true, "allowCreate": true },
+          "x-reactions": [
+            "{{useAsyncDataSourceByConfig({service: loadNodeTableFields, withoutField: true}, $values.id, $settings.syncType===\"migrate\"?$self.path.pop().segments.slice(-1)[0]:$values.tableName)}}"
+          ],
           "items": { "type": "string" },
-          "x-index": 10
+          "x-index": 90
         },
         "partitionSpec": {
           "type": "array",
           "title": "${partitionSpec}",
+          "x-perTable": true,
+          "x-decorator": "FormItem",
+          "x-component": "KeyValueEditor",
+          "x-component-props": {
+            "keyField": "column",
+            "valueField": "transform",
+            "keyPlaceholder": "${partitionColumn}",
+            "valuePlaceholder": "identity, days, bucket(16)"
+          },
           "items": { "type": "object" },
-          "x-index": 20
+          "x-index": 95
         },
         "location": {
           "type": "string",
           "title": "${location}",
-          "x-index": 30
+          "x-perTable": true,
+          "x-decorator": "FormItem",
+          "x-component": "Input",
+          "x-index": 100
         }
       }
     }
@@ -232,8 +278,13 @@
       "commitTimeoutMs": "Commit Timeout (ms)",
       "stopTimeoutSeconds": "Stop Timeout (s)",
       "tableProperties": "Table Properties",
+      "fileFormat": "Data File Format",
+      "fileFormatFollowTable": "Follow the table",
+      "fileFormatDescription": "parquet or orc. Leave empty to follow each existing table's write.format.default; tables the connector creates then use write.format.default from Table Properties, or parquet.",
       "parquetCompressionCodec": "Parquet Compression Codec",
+      "orcCompressionCodec": "ORC Compression Codec",
       "primaryKeys": "Primary Keys",
+      "partitionColumn": "Column",
       "partitionSpec": "Partition Spec",
       "location": "Table Location"
     },
@@ -257,8 +308,13 @@
       "commitTimeoutMs": "单次提交超时（毫秒）",
       "stopTimeoutSeconds": "停止总超时（秒）",
       "tableProperties": "新建表属性",
+      "fileFormat": "数据文件格式",
+      "fileFormatFollowTable": "跟随表",
+      "fileFormatDescription": "可选 parquet 或 orc。留空则跟随已有表的 write.format.default；连接器新建的表取“新建表属性”里的 write.format.default，没有则用 parquet。",
       "parquetCompressionCodec": "Parquet 压缩编码",
+      "orcCompressionCodec": "ORC 压缩编码",
       "primaryKeys": "主键字段",
+      "partitionColumn": "列名",
       "partitionSpec": "分区配置",
       "location": "表路径"
     }

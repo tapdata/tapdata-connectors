@@ -320,7 +320,7 @@ class TableManagementTest {
         Path dataDir = Path.of(java.net.URI.create(tbl.location())).resolve("data");
         assertTrue(Files.exists(dataDir));
         long parquetBefore =
-                Files.walk(dataDir).filter(p -> p.toString().endsWith(".parquet")).count();
+                Files.walk(dataDir).filter(p -> p.toString().endsWith(TestFixtures.DATA_FILE_EXTENSION)).count();
         assertTrue(parquetBefore > 0);
 
         TapDropTableEvent dropEvent = new TapDropTableEvent();
@@ -330,7 +330,7 @@ class TableManagementTest {
         assertFalse(catalog.catalog().tableExists(id));
         long parquetAfter =
                 Files.exists(dataDir)
-                        ? Files.walk(dataDir).filter(p -> p.toString().endsWith(".parquet")).count()
+                        ? Files.walk(dataDir).filter(p -> p.toString().endsWith(TestFixtures.DATA_FILE_EXTENSION)).count()
                         : 0;
         assertEquals(0, parquetAfter, "dropTable(purge=true) must remove data files");
         assertEquals(1L, stateStore.nextSeq(id), "dropTable must clear table state");

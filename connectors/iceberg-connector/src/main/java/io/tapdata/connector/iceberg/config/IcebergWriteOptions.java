@@ -23,9 +23,12 @@ public final class IcebergWriteOptions {
     public static final int DEFAULT_COMMIT_TIMEOUT_MS = 60000;
     public static final int DEFAULT_STOP_TIMEOUT_SECONDS = 180;
     public static final String DEFAULT_PARQUET_CODEC = "zstd";
+    public static final String DEFAULT_ORC_CODEC = "zstd";
 
-    private static final Set<String> VALID_CODECS =
+    private static final Set<String> VALID_PARQUET_CODECS =
             Set.of("zstd", "snappy", "gzip", "lz4", "uncompressed");
+    private static final Set<String> VALID_ORC_CODECS =
+            Set.of("zstd", "snappy", "zlib", "lz4", "none");
 
     private final int defaultFormatVersion;
     private final String v1OperationField;
@@ -36,6 +39,8 @@ public final class IcebergWriteOptions {
     private final int stopTimeoutSeconds;
     private final Map<String, String> tableProperties;
     private final String parquetCompressionCodec;
+    private final DataFileFormat fileFormat;
+    private final String orcCompressionCodec;
 
     public IcebergWriteOptions(
             int defaultFormatVersion,
@@ -46,7 +51,9 @@ public final class IcebergWriteOptions {
             int commitTimeoutMs,
             int stopTimeoutSeconds,
             Map<String, String> tableProperties,
-            String parquetCompressionCodec) {
+            String parquetCompressionCodec,
+            DataFileFormat fileFormat,
+            String orcCompressionCodec) {
         if (defaultFormatVersion < 1 || defaultFormatVersion > 3) {
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_CONFIG_INVALID,
@@ -93,12 +100,20 @@ public final class IcebergWriteOptions {
                 parquetCompressionCodec == null || parquetCompressionCodec.trim().isEmpty()
                         ? DEFAULT_PARQUET_CODEC
                         : parquetCompressionCodec.trim().toLowerCase(Locale.ROOT);
-        if (!VALID_CODECS.contains(normalizedCodec)) {
+        if (!VALID_PARQUET_CODECS.contains(normalizedCodec)) {
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_CONFIG_INVALID,
                     "Unsupported parquetCompressionCodec: " + parquetCompressionCodec);
         }
-
+        String normalizedOrcCodec =
+                orcCompressionCodec == null || orcCompressionCodec.trim().isEmpty()
+                        ? DEFAULT_ORC_CODEC
+                        : orcCompressionCodec.trim().toLowerCase(Locale.ROOT);
+        if (!VALID_ORC_CODECS.contains(normalizedOrcCodec)) {
+            throw new IcebergConnectorException(
+                    IcebergErrorCode.ICEBERG_CONFIG_INVALID,
+                    "Unsupported orcCompressionCodec: " + orcCompressionCodec);
+        }
         this.defaultFormatVersion = defaultFormatVersion;
         this.v1OperationField = normalizedOpField;
         this.v1OperationOrderField = normalizedOrderField;
@@ -111,6 +126,8 @@ public final class IcebergWriteOptions {
                         ? Collections.emptyMap()
                         : Collections.unmodifiableMap(new LinkedHashMap<>(tableProperties));
         this.parquetCompressionCodec = normalizedCodec;
+        this.fileFormat = fileFormat;
+        this.orcCompressionCodec = normalizedOrcCodec;
     }
 
     public static IcebergWriteOptions defaults() {
@@ -123,7 +140,22 @@ public final class IcebergWriteOptions {
                 DEFAULT_COMMIT_TIMEOUT_MS,
                 DEFAULT_STOP_TIMEOUT_SECONDS,
                 Collections.emptyMap(),
-                DEFAULT_PARQUET_CODEC);
+                DEFAULT_PARQUET_CODEC,
+                null,
+                DEFAULT_ORC_CODEC);
+    }
+
+    public DataFileFormat getFileFormat() {
+        return fileFormat;
+    }
+
+    public String getOrcCompressionCodec() {
+        return orcCompressionCodec;
+    }
+
+    /** The configured compression codec to write files of {@code format} with. */
+    public String compressionCodecFor(DataFileFormat format) {
+        return format == DataFileFormat.ORC ? orcCompressionCodec : parquetCompressionCodec;
     }
 
     public int getDefaultFormatVersion() {

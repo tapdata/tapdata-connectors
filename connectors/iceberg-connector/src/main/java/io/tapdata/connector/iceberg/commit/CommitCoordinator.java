@@ -185,7 +185,7 @@ public class CommitCoordinator {
             return;
         }
         log.info(
-                "event=iceberg_commit table={} formatVersion={} seq={} dataFiles={} deleteFiles={} records={} bytes={} durationMs={} trigger={}",
+                "event=iceberg_commit table={} formatVersion={} seq={} dataFiles={} deleteFiles={} records={} bytes={} durationMs={} trigger={} fileFormat={}",
                 tableHandle.id(),
                 tableHandle.formatVersion(),
                 unit.getSeq(),
@@ -194,7 +194,8 @@ public class CommitCoordinator {
                 unit.getRecordCount(),
                 unit.totalFileBytes(),
                 durationMs,
-                unit.getTrigger().logValue());
+                unit.getTrigger().logValue(),
+                tableHandle.format().tablePropertyValue());
     }
 
     private void logCommitFailure(

@@ -78,7 +78,11 @@ class CdcUpsertTest {
                 assertEquals("o1", ((TapCallbackOffset) flushedOffsets.get(0)).get(TapCallbackOffset.KEY_STREAM_OFFSET));
                 assertEquals("o2", ((TapCallbackOffset) flushedOffsets.get(1)).get(TapCallbackOffset.KEY_STREAM_OFFSET));
 
-                // Verify physical delete file formats: V2 uses PARQUET pos-delete, V3 uses PUFFIN DV
+                // Verify physical delete file formats: V2 uses a pos-delete in the table's file
+                // format, V3 uses PUFFIN DV; equality deletes follow the table's file format.
+                org.apache.iceberg.FileFormat expectedFormat =
+                        org.apache.iceberg.FileFormat.valueOf(
+                                TestFixtures.TEST_FILE_FORMAT.toUpperCase(java.util.Locale.ROOT));
                 table.refresh();
                 java.util.List<org.apache.iceberg.DeleteFile> snap1Deletes = new ArrayList<>();
                 table.currentSnapshot().addedDeleteFiles(table.io()).forEach(snap1Deletes::add);
@@ -87,16 +91,16 @@ class CdcUpsertTest {
                                 .anyMatch(
                                         d ->
                                                 d.content() == org.apache.iceberg.FileContent.EQUALITY_DELETES
-                                                        && d.format() == org.apache.iceberg.FileFormat.PARQUET),
-                        "V" + version + " must emit PARQUET equality delete file");
+                                                        && d.format() == expectedFormat),
+                        "V" + version + " must emit equality delete file in " + expectedFormat);
                 if (version == 2) {
                     assertTrue(
                             snap1Deletes.stream()
                                     .anyMatch(
                                             d ->
                                                     d.content() == org.apache.iceberg.FileContent.POSITION_DELETES
-                                                            && d.format() == org.apache.iceberg.FileFormat.PARQUET),
-                            "V2 same-commit dedup must emit PARQUET position delete file");
+                                                            && d.format() == expectedFormat),
+                            "V2 same-commit dedup must emit position delete file in " + expectedFormat);
                 } else {
                     assertTrue(
                             snap1Deletes.stream()

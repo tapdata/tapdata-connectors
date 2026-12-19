@@ -41,6 +41,8 @@ class MicroBatchCoordinatorTest {
         assertNotNull(immediateHb);
         assertEquals("0", immediateHb.getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
 
+        assertNull(coord.callbackSucceeded(immediateHb));
+
         // Table A gets offset 100 on lane-1
         coord.acceptCdc("db.table_a", 1, Set.of("lane-1"), 10L);
         coord.reserveCdcOffset("lane-1", off100);
@@ -60,9 +62,13 @@ class MicroBatchCoordinatorTest {
         // Table A commits SECOND -> all three (100, 101, 102) release in strict arrival order!
         MicroBatchCoordinator.CommitTarget targetA = coord.captureCommitTarget("db.table_a");
         List<MicroBatchCoordinator.CallbackReservation> afterA = coord.markCommitted(targetA);
-        assertEquals(3, afterA.size());
-        assertEquals("100", afterA.get(0).getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
-        assertEquals("101", afterA.get(1).getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
-        assertEquals("102", afterA.get(2).getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
+        assertEquals(1, afterA.size());
+        MicroBatchCoordinator.CallbackReservation next = afterA.get(0);
+        for (String offset : List.of("100", "101", "102")) {
+            assertEquals(offset, next.getPayload().get(TapCallbackOffset.KEY_STREAM_OFFSET));
+            assertTrue(coord.drainReadyReservations().isEmpty());
+            next = coord.callbackSucceeded(next);
+        }
+        assertNull(next);
     }
 }

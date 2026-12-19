@@ -32,7 +32,7 @@
 
 1. 同一张物理表（否则 `ICEBERG_BATCH_INVALID`）。
 2. 不混有初始同步事件与增量事件，且 `syncStage` 必须为 `INITIAL_SYNC` 或 `CDC`（否则 `ICEBERG_BATCH_INVALID`）。
-3. 增量事件（`CDC`）：每条事件 `info` 必须携带非空 `nodeIds`（取 `nodeIds[0]` 作为 `sourceLane`）；若事件携带 `streamOffset`，则 `sourceTime` 必须为 `Long` 且 `flushOffsetCallback` 已绑定（否则 `ICEBERG_OFFSET_MISSING`）。心跳控制事件（`HeartbeatEvent`，`CDC` 阶段）必须同时携带 `nodeIds`、`streamOffset`、`Long sourceTime` 且已绑定 `flushOffsetCallback`（否则 `ICEBERG_OFFSET_MISSING`）；`INITIAL_SYNC` 阶段的心跳直接忽略。
+3. 增量事件（`CDC`）：每条事件 `info` 必须携带非空 `nodeIds`（取 `nodeIds[0]` 作为 `sourceLane`）；若事件携带 `streamOffset`，则 `sourceTime` 必须为 `Long` 且 `flushOffsetCallback` 已绑定（否则 `ICEBERG_OFFSET_MISSING`）。有位点的 CDC 心跳必须同时携带 `nodeIds`、`streamOffset`、`Long sourceTime` 且已绑定 `flushOffsetCallback`（否则 `ICEBERG_OFFSET_MISSING`）；缺少 `info`、`syncStage` 或 `streamOffset` 的心跳以及全量心跳直接忽略。
 4. 镜像完整：更新事件必须有 after 镜像；版本 1 删除事件必须有完整 before 镜像；版本 2、3 删除事件 before 镜像必须包含全部主键列（否则 `ICEBERG_IMAGE_MISSING`）。
 5. 能确定合法主键：非空（`ICEBERG_PRIMARY_KEY_MISSING`），且主键列均为非浮点基本类型（`ICEBERG_PRIMARY_KEY_INVALID`）。
 6. 写入 schema 与表 schema 兼容（`TypeUtil.validateWriteSchema`，不兼容抛 `ICEBERG_BATCH_INVALID`）。
@@ -41,7 +41,7 @@
 
 - 按源通道（`sourceLane`）维护有序回调队列与表提交栅栏：一个位点（含心跳控制事件位点）只有在**该 `sourceLane` 在此之前进入的所有表**对应批次都提交成功后才能确认。
 - 确认按事件到达顺序串行逐个调用 `flushOffsetCallback`，不并发、不乱序；回调在释放表锁与协调器锁之后执行。
-- 心跳控制事件不产生 Iceberg 提交：若该 `sourceLane` 当前没有任何未提交的表数据，可立即确认；若存在未提交数据，则排入该 `sourceLane` 的等待队列，待前置表全部提交后再按序确认。
+- 心跳控制事件不产生 Iceberg 提交：若该 `sourceLane` 当前没有未提交数据和在途或排队的回调，可立即确认；若存在未提交数据，则排入该 `sourceLane` 的等待队列，待前置表全部提交后再按序确认。每个通道的队首回调成功后才释放下一条。
 - 版本 1 中被重放过滤丢弃的事件，其位点仍然进入该 `sourceLane` 的确认队列。
 
 ## 独立测试入口

@@ -1,12 +1,14 @@
 package io.tapdata.connector.iceberg.table;
 
 import io.tapdata.connector.iceberg.catalog.CatalogHandle;
+import io.tapdata.connector.iceberg.config.DataFileFormat;
 import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.config.IcebergWriteOptions;
 import io.tapdata.connector.iceberg.config.TableSettings;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import io.tapdata.connector.iceberg.schema.TapSchemaMapper;
+import io.tapdata.entity.logger.Log;
 import io.tapdata.entity.schema.TapTable;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -26,18 +28,23 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Resolves, creates, drops, and validates format versions for Iceberg target tables.
+ * Resolves, creates, drops, and validates format versions and file formats for Iceberg target tables.
  */
 public class TableResolver {
 
     private final CatalogHandle catalogHandle;
     private final IcebergConfig config;
+    private final Log log;
+    private final Map<TableIdentifier, DataFileFormat> sessionFormats = new ConcurrentHashMap<>();
 
-    public TableResolver(CatalogHandle catalogHandle, IcebergConfig config) {
+    public TableResolver(CatalogHandle catalogHandle, IcebergConfig config, Log log) {
         this.catalogHandle = Objects.requireNonNull(catalogHandle, "catalogHandle");
         this.config = Objects.requireNonNull(config, "config");
+        this.log = log;
     }
 
     public TableIdentifier identifierOf(String tableName) {
@@ -59,10 +66,22 @@ public class TableResolver {
     }
 
     public TableHandle load(TableIdentifier id) {
+        Table table = loadForDiscovery(id);
+        validateFormatVersion(table);
+        // A commit refreshes the cached Table in place. Pin only the physical format.
+        DataFileFormat format = sessionFormats.computeIfAbsent(id, key -> {
+            DataFileFormat resolved =
+                    DataFileFormat.resolveExisting(table, config.getWriteOptions().getFileFormat());
+            warnOnFormatDisagreement(key, table, resolved);
+            return resolved;
+        });
+        return new TableHandle(id, table, format);
+    }
+
+    /** Discovery runs without write options and must also expose read-only formats. */
+    public Table loadForDiscovery(TableIdentifier id) {
         try {
-            Table table = catalogHandle.catalog().loadTable(id);
-            validateFormatVersion(table);
-            return new TableHandle(id, table);
+            return catalogHandle.catalog().loadTable(id);
         } catch (NoSuchTableException e) {
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_TABLE_NOT_FOUND,
@@ -92,6 +111,12 @@ public class TableResolver {
         }
         props.putAll(settings.getTableProperties());
 
+        DataFileFormat format = DataFileFormat.resolveForCreate(options.getFileFormat(), props);
+        String overriddenPropertyFormat =
+                DataFileFormat.overriddenPropertyFormat(options.getFileFormat(), props);
+        // Other engines pick the format from this property, so a created table must record it.
+        props.put(TableProperties.DEFAULT_FILE_FORMAT, format.tablePropertyValue());
+
         Catalog.TableBuilder builder =
                 catalogHandle
                         .catalog()
@@ -105,14 +130,61 @@ public class TableResolver {
         try {
             Table created = builder.create();
             validateFormatVersion(created);
-            return new TableHandle(id, created);
+            if (log != null && overriddenPropertyFormat != null) {
+                log.warn(
+                        "event=iceberg_file_format_overridden table={} propertyFormat={} fileFormat={} "
+                                + "message={}",
+                        id,
+                        overriddenPropertyFormat,
+                        format.tablePropertyValue(),
+                        "fileFormat takes precedence over write.format.default in tableProperties");
+            }
+            sessionFormats.put(id, format);
+            warnOnDeleteFormat(id, created, format);
+            return new TableHandle(id, created, format);
         } catch (AlreadyExistsException e) {
             return load(id);
         }
     }
 
     public boolean drop(TableIdentifier id, boolean purge) {
-        return catalogHandle.catalog().dropTable(id, purge);
+        boolean dropped = catalogHandle.catalog().dropTable(id, purge);
+        sessionFormats.remove(id);
+        return dropped;
+    }
+
+    private void warnOnFormatDisagreement(
+            TableIdentifier id, Table table, DataFileFormat effectiveFormat) {
+        if (log == null) {
+            return;
+        }
+        DataFileFormat configured = config.getWriteOptions().getFileFormat();
+        String raw = table.properties().get(TableProperties.DEFAULT_FILE_FORMAT);
+        String declared = raw == null || raw.isBlank() ? "parquet" : raw.trim().toLowerCase(Locale.ROOT);
+        if (configured != null && !configured.tablePropertyValue().equals(declared)) {
+            log.warn(
+                    "event=iceberg_file_format_mismatch table={} configuredFormat={} tableFormat={} "
+                            + "message={}",
+                    id,
+                    configured.tablePropertyValue(),
+                    declared,
+                    "writing with the configured fileFormat; the table property is left unchanged");
+        }
+        warnOnDeleteFormat(id, table, effectiveFormat);
+    }
+
+    private void warnOnDeleteFormat(TableIdentifier id, Table table, DataFileFormat effectiveFormat) {
+        String deleteFormat = table.properties().get(TableProperties.DELETE_DEFAULT_FILE_FORMAT);
+        if (log != null && deleteFormat != null && !deleteFormat.isBlank()
+                && !effectiveFormat.tablePropertyValue()
+                        .equals(deleteFormat.trim().toLowerCase(Locale.ROOT))) {
+            log.warn(
+                    "event=iceberg_delete_format_ignored table={} deleteFormat={} fileFormat={} message={}",
+                    id,
+                    deleteFormat,
+                    effectiveFormat.tablePropertyValue(),
+                    "delete files are always written in the data file format");
+        }
     }
 
     public List<TableIdentifier> listTables(Namespace namespace) {
