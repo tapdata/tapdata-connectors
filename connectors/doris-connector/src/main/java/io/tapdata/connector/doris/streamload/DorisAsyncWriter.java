@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -35,6 +36,7 @@ import static io.tapdata.base.ConnectorBase.writeListResult;
  * A checkpoint belongs to a complete group of table loads, never to a single table.
  */
 public final class DorisAsyncWriter implements AutoCloseable {
+    private static final int VERSION_RETRIES = 5;
     private final DorisBatchOptions batch;
     private final TapConnectorContext context;
     private final Consumer<Object> callback;
@@ -241,16 +243,14 @@ public final class DorisAsyncWriter implements AutoCloseable {
     }
 
     // Each successful prefix is sent once. Never retry timeouts or ambiguous responses here.
-    private void uploadPart(Window window, DorisBatch part) throws Exception {
-        DorisBatch original = part;
+    private void uploadPart(Window window, DorisBatch original) throws Exception {
         int from = 0;
         while (from < original.rows()) {
             check();
             long max = requestLimit.get();
             DorisBatch request = max == Long.MAX_VALUE ? original : original.jsonPart(from, max, serializer);
-            window.loads.incrementAndGet();
             try {
-                uploader.put(part.table, part.columns, request);
+                sendWithRetry(window, original, request);
                 from += request.rows();
             } catch (DorisRequestLimit rejected) {
                 if (!(serializer instanceof JsonSerializer) || request.rows() == 1 || rejected.sent != request.size()
@@ -258,6 +258,25 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 long effective = requestLimit.accumulateAndGet(rejected.limit, Math::min);
                 TapLogger.info("DorisAsyncWriter", "Splitting rejected JSON request of {} bytes at {} bytes",
                         rejected.sent, effective);
+            }
+        }
+    }
+
+    // Keep the exact slice on its table worker. Only an explicit version rejection can be replayed.
+    private void sendWithRetry(Window window, DorisBatch part, DorisBatch request) throws Exception {
+        for (int attempt = 0; ; attempt++) {
+            check();
+            window.loads.incrementAndGet();
+            try {
+                uploader.put(part.table, part.columns, request);
+                return;
+            } catch (DorisVersionLimit rejected) {
+                if (attempt >= VERSION_RETRIES) throw rejected;
+                long base = 1000L << attempt;
+                long delay = base + ThreadLocalRandom.current().nextLong(base / 4);
+                TapLogger.warn("DorisAsyncWriter", "Table {} E-235 retry {}/{} in {} ms: {}",
+                        part.table.getId(), attempt + 1, VERSION_RETRIES, delay, rejected.getMessage());
+                TimeUnit.MILLISECONDS.sleep(delay);
             }
         }
     }

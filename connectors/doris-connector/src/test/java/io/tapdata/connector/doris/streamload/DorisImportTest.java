@@ -27,4 +27,23 @@ class DorisImportTest {
             assertThrows(StreamLoadException.class, () -> DorisStreamLoader.validateImport(response, 2));
         }
     }
+
+    @Test
+    void onlyRetryExplicitVersionRejectionWithZeroLoadedRows() throws Exception {
+        CloseableHttpResponse response = mock(CloseableHttpResponse.class);
+        when(response.getStatusLine()).thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, 200, "OK"));
+        String reason = "[E-235]version count: 7, exceed limit: 6, tablet: 42";
+        String body = "{\"Status\":\"Fail\",\"TxnId\":42,\"NumberLoadedRows\":0,\"Message\":\"" + reason + "\"}";
+        when(response.getEntity()).thenReturn(new StringEntity(body));
+        assertEquals(reason, assertThrows(DorisVersionLimit.class,
+                () -> DorisStreamLoader.validateImport(response, 1)).getMessage());
+        for (String other : Arrays.asList(body.replace("Fail", "Publish Timeout"),
+                body.replace("Fail", "Label Already Exists"), body.replace("Rows\":0", "Rows\":1"),
+                body.replace("NumberLoadedRows", "missing"), body.replace("[E-235]", "[E-2350]"))) {
+            when(response.getEntity()).thenReturn(new StringEntity(other));
+            Exception error = assertThrows(Exception.class, () -> DorisStreamLoader.validateImport(response, 1));
+            assertFalse(error instanceof DorisVersionLimit);
+            assertTrue(error.getMessage().contains("tablet: 42"));
+        }
+    }
 }

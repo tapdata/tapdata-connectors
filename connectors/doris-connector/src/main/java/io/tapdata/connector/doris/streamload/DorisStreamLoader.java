@@ -240,11 +240,16 @@ public class DorisStreamLoader {
         if (body == null || !body.isObject()) throw new StreamLoadException("Missing Stream Load result");
         RespContent result = OBJECT_MAPPER.treeToValue(body, RespContent.class);
         if (!"Success".equals(result.getStatus())) {
+            String reason = result.getMessage();
+            if ("Fail".equals(result.getStatus()) && matches(body, "NumberLoadedRows", 0)
+                    && reason != null && reason.contains("[E-235]") && reason.contains("version count")) {
+                throw new DorisVersionLimit(reason);
+            }
             if ("Fail".equals(result.getStatus()) && matches(body, "TxnId", -1)
                     && matches(body, "NumberTotalRows", 0) && matches(body, "NumberLoadedRows", 0)) {
                 DorisRequestLimit.check(result.getMessage());
             }
-            throw new StreamLoadException("Stream load not confirmed: " + result.getStatus());
+            throw new StreamLoadException("Stream load not confirmed: " + result.getStatus() + " " + result.getMessage());
         }
         if (!matches(body, "NumberTotalRows", rows) || !matches(body, "NumberLoadedRows", rows)
                 || !matches(body, "NumberFilteredRows", 0) || !matches(body, "NumberUnselectedRows", 0)) {

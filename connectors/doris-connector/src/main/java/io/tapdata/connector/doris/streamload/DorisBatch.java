@@ -89,7 +89,12 @@ final class DorisBatch {
         if (ids == null) return;
         Object value = null;
         if (event instanceof TapInsertRecordEvent) value = ((TapInsertRecordEvent) event).getAfter().get(key);
-        if (event instanceof TapUpdateRecordEvent) value = ((TapUpdateRecordEvent) event).getAfter().get(key);
+        if (event instanceof TapUpdateRecordEvent) {
+            TapUpdateRecordEvent update = (TapUpdateRecordEvent) event;
+            value = update.getAfter().get(key);
+            if (update.getBefore() != null && update.getBefore().containsKey(key)
+                    && !java.util.Objects.equals(value, update.getBefore().get(key))) value = null;
+        }
         // Avoid conversions, padding and truncation that could make distinct values alias.
         if (!(value instanceof String) || !SAFE_KEY.matcher((String) value).matches() || !ids.add((String) value)) {
             ids = null;
