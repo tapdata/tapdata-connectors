@@ -241,11 +241,18 @@ public class DorisConnectorIT extends ConnectorIT {
         }
 
         Target(DataMap connection, String address, Consumer<Object> callback, String cacheMode) throws Throwable {
+            this(connection, address, callback, cacheMode, 0);
+        }
+
+        Target(DataMap connection, String address, Consumer<Object> callback, String cacheMode, int minuteLimit) throws Throwable {
             DataMap config = DataMap.create();
             config.putAll(connection);
             config.put("dorisHttp", address);
             session = newContext(config, callback);
             prepareContext(session);
+            session.getNodeContext().getNodeConfig().put("flushTimeoutSeconds", 3);
+            session.getNodeContext().getNodeConfig().put("flushSizeMB", 1);
+            session.getNodeContext().getNodeConfig().put("minuteLimitMB", minuteLimit);
             if (cacheMode != null) session.getNodeContext().getNodeConfig().put("asyncCacheMode", cacheMode);
             session.getConnector().init(session.getNodeContext());
         }
@@ -295,6 +302,69 @@ public class DorisConnectorIT extends ConnectorIT {
         event.addInfo("sourceTime", position);
         event.addInfo("streamOffset", position);
         event.addInfo("nodeIds", Collections.singletonList("source"));
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_share_minute_limit_across_tables_and_resume_in_next_minute() throws Throwable {
+        TapTable a = seeded("limit_a");
+        TapTable b = seeded("limit_b");
+        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+        String payload = String.join("", Collections.nCopies(524288, "x"));
+        try (StreamLoadGate gate = gate(null);
+             Target target = new Target(context.getConfig(), gate.address(), offsets::add, "disk", 1)) {
+            TapRecordEvent first = update(1, "c1", payload);
+            TapRecordEvent second = update(1, "c1", payload);
+            tag(first, 1);
+            tag(second, 2);
+            long startMinute = System.currentTimeMillis() / 60000;
+            target.write(a, Collections.singletonList(first));
+            target.write(b, Collections.singletonList(second));
+            assertTrue(System.currentTimeMillis() / 60000 > startMinute);
+            assertTrue(offsets.isEmpty());
+            target.control(2);
+            assertOffset(offsets, 2);
+            assertEquals(1, gate.requests(a.getId()));
+            assertEquals(1, gate.requests(b.getId()));
+            assertFirstKey(a, payload, "b");
+            assertFirstKey(b, payload, "b");
+        }
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_flush_only_hot_table_and_wait_for_cold_table_before_confirming() throws Throwable {
+        TapTable hot = seeded("hot");
+        TapTable cold = seeded("cold");
+        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+        String payload = String.join("", Collections.nCopies(524288, "x"));
+        try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), cold.getId());
+             Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
+            TapRecordEvent first = update(1, "c1", "cold");
+            tag(first, 1);
+            target.write(cold, Collections.singletonList(first));
+            for (int id = 1; id <= 2; id++) {
+                TapRecordEvent row = update(id, "c1", payload);
+                tag(row, id + 1L);
+                target.write(hot, Collections.singletonList(row));
+            }
+            target.control(3);
+            try {
+                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (gate.requests(hot.getId()) == 0 && System.nanoTime() < limit) Thread.sleep(10);
+                assertEquals(1, gate.requests(hot.getId()));
+                assertEquals(0, gate.requests(cold.getId()));
+                assertTrue(gate.awaitBlocked());
+                assertTrue(offsets.isEmpty());
+            } finally {
+                gate.release();
+            }
+            assertOffset(offsets, 3);
+            assertEquals(2, gate.requests(hot.getId()));
+            assertEquals(1, gate.requests(cold.getId()));
+            assertFirstKey(cold, "cold", "b");
+            assertFirstKey(hot, payload, "b");
+        }
     }
 
     @Test
