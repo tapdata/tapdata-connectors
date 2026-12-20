@@ -30,6 +30,7 @@ final class DorisBatch {
 
     final TapTable table;
     final Set<String> columns;
+    final DorisWindowFile.Part disk;
     private final List<byte[]> rows = new ArrayList<>();
     private final byte[] start;
     private final byte[] separator;
@@ -39,7 +40,8 @@ final class DorisBatch {
     private Set<String> ids;
     private int longest;
 
-    DorisBatch(TapTable table, Set<String> columns, MessageSerializer serializer, boolean unique) {
+    DorisBatch(TapTable table, Set<String> columns, MessageSerializer serializer, boolean unique, DorisWindowFile.Part disk) {
+        this.disk = disk;
         this.table = table;
         this.columns = new HashSet<>(columns);
         start = serializer.batchStart();
@@ -56,8 +58,23 @@ final class DorisBatch {
         return size;
     }
 
+    DorisBatch jsonPart(int from, long limit, MessageSerializer serializer) {
+        if (from == 0 && size <= limit) return this;
+        DorisBatch part = new DorisBatch(table, columns, serializer, false, disk == null ? null : disk.emptyPart(serializer));
+        for (int i = from; i < rows(); i++) {
+            int bytes = disk == null ? rows.get(i).length : disk.row(i).size;
+            long next = part.size + (i == from ? 0 : separator.length) + bytes;
+            if (next > limit) break;
+            if (disk == null) part.rows.add(rows.get(i));
+            else part.disk.addSlice(disk.row(i));
+            part.size = next;
+        }
+        if (part.rows() == 0) throw new IllegalArgumentException("One JSON row exceeds Doris request limit of " + limit + " bytes");
+        return part;
+    }
+
     int rows() {
-        return rows.size();
+        return disk == null ? rows.size() : disk.rows();
     }
 
     boolean fits(int bytes, long limit) {
@@ -65,13 +82,19 @@ final class DorisBatch {
     }
 
     void add(TapRecordEvent event, byte[] row) {
-        if (!rows.isEmpty()) size += separator.length;
+        if (rows() > 0) size += separator.length;
         size += row.length;
-        rows.add(row);
+        if (disk == null) rows.add(row);
+        else disk.add(row);
         if (ids == null) return;
         Object value = null;
         if (event instanceof TapInsertRecordEvent) value = ((TapInsertRecordEvent) event).getAfter().get(key);
-        if (event instanceof TapUpdateRecordEvent) value = ((TapUpdateRecordEvent) event).getAfter().get(key);
+        if (event instanceof TapUpdateRecordEvent) {
+            TapUpdateRecordEvent update = (TapUpdateRecordEvent) event;
+            value = update.getAfter().get(key);
+            if (update.getBefore() != null && update.getBefore().containsKey(key)
+                    && !java.util.Objects.equals(value, update.getBefore().get(key))) value = null;
+        }
         // Avoid conversions, padding and truncation that could make distinct values alias.
         if (!(value instanceof String) || !SAFE_KEY.matcher((String) value).matches() || !ids.add((String) value)) {
             ids = null;
@@ -160,7 +183,8 @@ final class DorisBatch {
     private boolean append(DorisBatch next, long limit) {
         long combined = size + separator.length + next.size - start.length - end.length;
         if (combined > limit) return false;
-        rows.addAll(next.rows);
+        if (disk == null) rows.addAll(next.rows);
+        else disk.append(next.disk);
         size = combined;
         return true;
     }
