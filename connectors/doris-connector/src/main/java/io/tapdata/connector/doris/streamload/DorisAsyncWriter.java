@@ -11,6 +11,7 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,7 +23,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,6 +37,7 @@ import static io.tapdata.base.ConnectorBase.writeListResult;
  */
 public final class DorisAsyncWriter implements AutoCloseable {
     private static final int VERSION_RETRIES = 5;
+    private static final SecureRandom RETRY_JITTER = new SecureRandom();
     private final DorisBatchOptions batch;
     private final TapConnectorContext context;
     private final Consumer<Object> callback;
@@ -272,8 +273,8 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 return;
             } catch (DorisVersionLimit rejected) {
                 if (attempt >= VERSION_RETRIES) throw rejected;
-                long base = 1000L << attempt;
-                long delay = base + ThreadLocalRandom.current().nextLong(base / 4);
+                int base = 1000 << attempt;
+                int delay = base + RETRY_JITTER.nextInt(base / 4);
                 TapLogger.warn("DorisAsyncWriter", "Table {} E-235 retry {}/{} in {} ms: {}",
                         part.table.getId(), attempt + 1, VERSION_RETRIES, delay, rejected.getMessage());
                 TimeUnit.MILLISECONDS.sleep(delay);
