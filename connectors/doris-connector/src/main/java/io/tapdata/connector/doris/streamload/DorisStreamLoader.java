@@ -177,7 +177,9 @@ public class DorisStreamLoader {
             // add the DORIS_DELETE_SIGN at the end of the column
             columns.add(Constants.DORIS_DELETE_SIGN);
             HttpPutBuilder putBuilder = new HttpPutBuilder();
-            ReplayableStreamLoadEntity entity = new ReplayableStreamLoadEntity(recordStream, diagnostics);
+            org.apache.http.HttpEntity entity = recordStream.disk == null
+                    ? new ReplayableStreamLoadEntity(recordStream, diagnostics)
+                    : recordStream.disk.request(diagnostics);
             putBuilder.setUrl(loadUrl)
                     // 前端表单传出来的值和tdd json加载的值可能有差别，如前端传的pwd可能是null，tdd的是空字符串
                     .baseAuth(dorisConfig.getUser(), dorisConfig.getPassword())
@@ -240,6 +242,15 @@ public class DorisStreamLoader {
         if (body == null || !body.isObject()) throw new StreamLoadException("Missing Stream Load result");
         RespContent result = OBJECT_MAPPER.treeToValue(body, RespContent.class);
         if (!"Success".equals(result.getStatus())) {
+            String reason = result.getMessage();
+            if ("Fail".equals(result.getStatus()) && matches(body, "NumberLoadedRows", 0)
+                    && reason != null && reason.contains("[E-235]") && reason.contains("version count")) {
+                throw new DorisVersionLimit(reason);
+            }
+            if ("Fail".equals(result.getStatus()) && matches(body, "TxnId", -1)
+                    && matches(body, "NumberTotalRows", 0) && matches(body, "NumberLoadedRows", 0)) {
+                DorisRequestLimit.check(result.getMessage());
+            }
             String message = String.valueOf(result.getMessage()).toLowerCase(Locale.ROOT);
             if ("Publish Timeout".equals(result.getStatus()) || result.getStatus() == null
                     || message.contains("too many filtered rows") || message.contains("access denied")) {
@@ -369,7 +380,8 @@ public class DorisStreamLoader {
             this.tapTable = table;
             this.dataColumns.set(columns);
             this.recordStream = batch;
-            upload(table);
+            checkRunning();
+            put(table);
         } finally {
             recordStream = original;
             dataColumns.set(null);
