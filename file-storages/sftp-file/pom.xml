@@ -16,6 +16,8 @@
 
     <properties>
         <java.version>8</java.version>
+        <skipITs>true</skipITs>
+        <it.argLine/>
     </properties>
     <!--<dependencyManagement>-->
     <dependencies>
@@ -44,6 +46,12 @@
             <groupId>com.jcraft</groupId>
             <artifactId>jsch</artifactId>
             <version>0.1.55</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.sshd</groupId>
+            <artifactId>sshd-sftp</artifactId>
+            <version>2.12.1</version>
+            <scope>test</scope>
         </dependency>
     </dependencies>
     <build>
@@ -74,6 +82,61 @@
                     </execution>
                 </executions>
             </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>build-helper-maven-plugin</artifactId>
+                <version>3.2.0</version>
+                <executions>
+                    <execution>
+                        <id>add-integration-test-source</id>
+                        <phase>generate-test-sources</phase>
+                        <goals>
+                            <goal>add-test-source</goal>
+                            <goal>add-test-resource</goal>
+                        </goals>
+                        <configuration>
+                            <sources>
+                                <source>src/it/java</source>
+                            </sources>
+                            <resources>
+                                <resource>
+                                    <directory>src/it/resources</directory>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.6</version>
+                <configuration>
+                    <skipITs>${skipITs}</skipITs>
+                    <failIfNoTests>true</failIfNoTests>
+                    <useModulePath>false</useModulePath>
+                    <argLine>${it.argLine}</argLine>
+                    <reportsDirectory>${project.build.directory}/failsafe-reports</reportsDirectory>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>integration-test</id>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>pdk-cglib-access</id>
+            <activation><jdk>[9,)</jdk></activation>
+            <properties>
+                <it.argLine>--add-opens=java.base/java.lang=ALL-UNNAMED</it.argLine>
+            </properties>
+        </profile>
+    </profiles>
 </project>
