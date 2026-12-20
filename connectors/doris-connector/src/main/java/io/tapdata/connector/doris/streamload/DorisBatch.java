@@ -9,6 +9,7 @@ import io.tapdata.entity.schema.TapTable;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -52,11 +53,11 @@ final class DorisBatch {
     DorisBatch(long limit, MessageSerializer serializer, DorisWindowFile.Part disk,
                TapTable table, Set<String> columns, boolean unique) {
         this.table = table;
-        this.columns = columns == null ? null : new HashSet<>(columns);
+        this.columns = columns == null ? Collections.emptySet() : new HashSet<>(columns);
         Collection<String> keys = table == null ? null : table.primaryKeys(true);
         key = keys != null && keys.size() == 1 ? keys.iterator().next() : null;
         if (unique && serializer instanceof JsonSerializer && key != null
-                && columns.contains(key) && table.getNameFieldMap().containsKey(key)) ids = new HashSet<>();
+                && this.columns.contains(key) && table.getNameFieldMap().containsKey(key)) ids = new HashSet<>();
         this.disk = disk;
         this.limit = limit;
         startLength = serializer.batchStart().length;
