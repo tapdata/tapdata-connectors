@@ -12,7 +12,6 @@ import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -37,10 +37,12 @@ import static io.tapdata.base.ConnectorBase.writeListResult;
  * A checkpoint belongs to a complete group of table loads, never to a single table.
  */
 public final class DorisAsyncWriter implements AutoCloseable {
+    private static final int VERSION_RETRIES = 5;
     private final DorisBatchOptions batch;
     private final TapConnectorContext context;
     private final Consumer<Object> callback;
     private final DorisConfig config;
+    private final DorisJdbcContext jdbc;
     private final MessageSerializer serializer;
     private final ThreadLocal<DorisStreamLoader> uploader;
     private final ConcurrentLinkedQueue<DorisStreamLoader> loaders = new ConcurrentLinkedQueue<>();
@@ -57,7 +59,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
     private volatile Throwable failure;
 
     private final class Window {
-        final Map<String, List<Part>> tables = new LinkedHashMap<>();
+        final Map<String, List<DorisBatch>> tables = new LinkedHashMap<>();
         final Map<String, TapCallbackOffset> positions = new LinkedHashMap<>();
         DorisWindowFile file;
         long bytes;
@@ -73,47 +75,38 @@ public final class DorisAsyncWriter implements AutoCloseable {
             return file.new Part(serializer);
         }
 
-        void add(TapTable table, Set<String> columns, boolean aggregate, byte[] data) {
-            List<Part> partsForTable = tables.computeIfAbsent(table.getId(), key -> new ArrayList<>());
-            Part part = partsForTable.isEmpty() ? null : partsForTable.get(partsForTable.size() - 1);
+        void add(TapTable table, TapRecordEvent event, boolean aggregate, byte[] data) {
+            Set<String> columns = DorisStreamLoader.getDataColumns(event);
+            List<DorisBatch> partsForTable = tables.computeIfAbsent(table.getId(), key -> new ArrayList<>());
+            DorisBatch part = partsForTable.isEmpty() ? null : partsForTable.get(partsForTable.size() - 1);
             if (part != null) {
                 // Count all matching predicates. One boundary can have more than one cause.
                 boolean tableChanged = part.table != table;
                 boolean columnsChanged = !aggregate && !part.columns.equals(columns);
-                boolean full = !part.batch.canWrite(data.length);
+                boolean full = !part.canWrite(data.length);
                 if (tableChanged) tableChanges++;
                 if (columnsChanged) columnChanges++;
                 if (full) capacitySplits++;
                 if (tableChanged || columnsChanged || full) part = null;
             }
             if (part == null) {
-                part = new Part(table, columns, diskPart());
+                part = new DorisBatch(tableLimit, serializer, diskPart(), table, columns,
+                        DorisTableType.Unique.name().equals(config.getUniqueKeyType(table.getId())));
+                part.write(serializer.batchStart());
                 partsForTable.add(part);
-                bytes += part.batch.getContentLength();
+                bytes += part.getContentLength();
             }
-            long before = part.batch.getContentLength();
-            part.batch.addRow(data);
-            bytes += part.batch.getContentLength() - before;
+            long before = part.getContentLength();
+            part.add(event, data);
+            bytes += part.getContentLength() - before;
             rows++;
-        }
-    }
-
-    private final class Part {
-        final TapTable table;
-        final Set<String> columns;
-        final DorisBatch batch;
-
-        Part(TapTable table, Set<String> columns, DorisWindowFile.Part disk) {
-            batch = new DorisBatch(tableLimit, serializer, disk);
-            this.table = table;
-            this.columns = new HashSet<>(columns);
-            batch.write(serializer.batchStart());
         }
     }
 
     public DorisAsyncWriter(TapConnectorContext context, DorisJdbcContext jdbc) {
         batch = new DorisBatchOptions(context.getNodeConfig());
         this.context = context;
+        this.jdbc = jdbc;
         callback = context.getFlushOffsetCallback();
         config = (DorisConfig) jdbc.getConfig();
         serializer = config.getWriteFormatEnum() == DorisConfig.WriteFormat.json ? new JsonSerializer() : new CsvSerializer();
@@ -162,7 +155,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 check();
                 byte[] data = serializer.serialize(table, event, aggregate);
                 if (pending.bytes + data.length > batch.maxBytes && pending.rows > 0) seal("bytes");
-                pending.add(table, DorisStreamLoader.getDataColumns(event), aggregate, data);
+                pending.add(table, event, aggregate, data);
                 metrics.increase(event);
                 if (pending.rows >= batch.maxRows) seal("rows");
                 else if (pending.bytes >= batch.maxBytes) seal("bytes");
@@ -226,7 +219,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
         pending = new Window();
         long started = System.nanoTime();
         List<CompletableFuture<Void>> tasks = new ArrayList<>();
-        for (List<Part> parts : window.tables.values()) {
+        for (List<DorisBatch> parts : window.tables.values()) {
             tasks.add(CompletableFuture.runAsync(() -> upload(window, parts), uploads));
         }
         inFlight = CompletableFuture.allOf(tasks.toArray(new CompletableFuture<?>[0]))
@@ -252,10 +245,11 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 });
     }
 
-    private void upload(Window window, List<Part> parts) {
+    private void upload(Window window, List<DorisBatch> parts) {
         try {
             context.configContext();
-            for (Part part : parts) {
+            check();
+            for (DorisBatch part : DorisBatch.compact(parts, jdbc)) {
                 uploadPart(window, part);
             }
         } catch (Throwable error) {
@@ -265,16 +259,14 @@ public final class DorisAsyncWriter implements AutoCloseable {
     }
 
     // Each successful prefix is sent once. Never retry timeouts or ambiguous responses here.
-    private void uploadPart(Window window, Part part) throws Exception {
-        DorisBatch original = part.batch;
+    private void uploadPart(Window window, DorisBatch original) throws Exception {
         int from = 0;
         while (from < original.rows()) {
             check();
             long max = requestLimit.get();
             DorisBatch request = max == Long.MAX_VALUE ? original : original.jsonPart(from, max, serializer);
-            window.loads.incrementAndGet();
             try {
-                uploader.get().uploadBatch(part.table, part.columns, request);
+                sendWithRetry(window, original, request);
                 from += request.rows();
             } catch (DorisRequestLimit rejected) {
                 if (!(serializer instanceof JsonSerializer) || request.rows() == 1 || rejected.sent != request.getContentLength()
@@ -282,6 +274,26 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 long effective = requestLimit.accumulateAndGet(rejected.limit, Math::min);
                 TapLogger.info("DorisAsyncWriter", "Splitting rejected JSON request of {} bytes at {} bytes",
                         rejected.sent, effective);
+            }
+        }
+    }
+
+    // Keep the exact slice on its table worker. Only an explicit version rejection can be replayed.
+    private void sendWithRetry(Window window, DorisBatch part, DorisBatch request) throws Exception {
+        request.finish();
+        for (int attempt = 0; ; attempt++) {
+            check();
+            window.loads.incrementAndGet();
+            try {
+                uploader.get().uploadBatch(part.table, part.columns, request);
+                return;
+            } catch (DorisVersionLimit rejected) {
+                if (attempt >= VERSION_RETRIES) throw rejected;
+                long base = 1000L << attempt;
+                long delay = base + ThreadLocalRandom.current().nextLong(base / 4);
+                TapLogger.warn("DorisAsyncWriter", "Table {} E-235 retry {}/{} in {} ms: {}",
+                        part.table.getId(), attempt + 1, VERSION_RETRIES, delay, rejected.getMessage());
+                TimeUnit.MILLISECONDS.sleep(delay);
             }
         }
     }
