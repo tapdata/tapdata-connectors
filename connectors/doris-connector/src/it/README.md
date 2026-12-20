@@ -26,6 +26,23 @@ mvn -pl connectors/doris-connector -am verify -DskipITs=false -Djacoco.skip=true
 
 单独验证串行异步合批时，将最后一个参数换成 `-Dit.test=DorisConnectorIT#should_batch_490_serial_calls_and_confirm_only_after_the_last_table`。使用上面的一次性容器时，测试完成后执行 `docker stop tap-doris-it`。
 
+## E-235 实库回归
+
+普通 IT 会验证内存和磁盘下的 VARCHAR 单主键合批及冲突顺序。真实 E-235 用例仅在显式开启时运行，要求上述独立单 BE 容器、直连本机 BE、空闲测试库及手动 Compaction 权限。请单独运行，避免低版本上限影响其他用例。以下命令仅用于新建的专用容器。
+
+```bash
+export CONNECTOR_IT_HOST=127.0.0.1 CONNECTOR_IT_DATABASE=tap_doris_it
+export CONNECTOR_IT_PORT=19030 CONNECTOR_IT_DORISHTTP=127.0.0.1:18040
+export CONNECTOR_IT_USER=root CONNECTOR_IT_PASSWORD=''
+curl -fsS -X POST 'http://127.0.0.1:18040/api/update_config?max_tablet_version_num=6'
+DORIS_IT_E235=true mvn -pl connectors/doris-connector -am verify -DskipITs=false -Djacoco.skip=true \
+  -Dtest=DorisImportTest,DorisAsyncWriterTest -Dsurefire.failIfNoSpecifiedTests=false \
+  -DfailIfNoTests=false '-Dit.test=DorisConnectorIT#should_*version_limit*'
+docker stop tap-doris-it
+```
+
+用例只对自己的单 Tablet 表关闭自动合并。首个分片成功后，第二个分片因版本超限被拒绝。恢复用例检查两次退避和请求体，触发该 Tablet 的累计合并，再核对同键写入顺序、并行表请求次数和唯一断点。另两例保持拒绝，分别检查重试耗尽时保留原始错误、停止后取消重试，均不得回调断点。
+
 ## 覆盖范围
 
 | 场景 | 核验内容 |
