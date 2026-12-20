@@ -14,75 +14,53 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DorisBatchOptionsTest {
     @Test
-    void missingModeUsesDiskAndKeepsOriginalThresholds() {
-        for (DataMap node : Arrays.asList(null, new DataMap(), new DataMap()
-                .kv("writeByteBufferCapacity", 10240).kv("asyncBatchRows", null).kv("asyncBatchSizeMiB", ""))) {
+    void defaultsAndLegacyTaskUseIndependentTableThresholds() {
+        for (DataMap node : Arrays.asList(null, new DataMap(), new DataMap().kv("flushSizeMB", ""))) {
             DorisBatchOptions options = new DorisBatchOptions(node);
             assertTrue(options.disk);
-            assertEquals(10000, options.maxRows);
-            assertEquals(64L << 20, options.maxBytes);
-            assertEquals(5000, options.flushIntervalMs);
-            assertEquals(12, options.uploadConcurrency);
+            assertEquals(100L << 20, options.flushSizeBytes);
+            assertEquals(30, options.flushTimeoutSeconds);
+            assertEquals(0, options.minuteLimitBytes);
         }
+        DataMap old = new DataMap().kv("asyncBatchSizeMiB", 1024).kv("asyncFlushIntervalMs", 10000);
+        assertEquals(1L << 30, new DorisBatchOptions(old).flushSizeBytes);
+        assertEquals(10, new DorisBatchOptions(old).flushTimeoutSeconds);
+        DorisBatchOptions explicit = new DorisBatchOptions(old.kv("flushSizeMB", " 8 ").kv("flushTimeoutSeconds", 2)
+                .kv("minuteLimitMB", 10000));
+        assertEquals(8L << 20, explicit.flushSizeBytes);
+        assertEquals(2, explicit.flushTimeoutSeconds);
+        assertEquals(10000L << 20, explicit.minuteLimitBytes);
     }
 
     @Test
-    void acceptsIntegralNumbersAndNumericStringsWithoutChangingOtherDefaults() {
-        DorisBatchOptions options = new DorisBatchOptions(new DataMap()
-                .kv("asyncBatchRows", " 125 ").kv("asyncBatchSizeMiB", 8L).kv("asyncFlushIntervalMs", 2000.0));
-        assertEquals(125, options.maxRows);
-        assertEquals(8L << 20, options.maxBytes);
-        assertEquals(2000, options.flushIntervalMs);
-        assertEquals(12, options.uploadConcurrency);
-    }
-
-    @Test
-    void nodeThresholdsAreIndependentOfThePerTableBuffer() {
-        DataMap node = new DataMap().kv("writeByteBufferCapacity", 1024)
-                .kv("asyncBatchRows", 50000).kv("asyncBatchSizeMiB", 100)
-                .kv("asyncFlushIntervalMs", 60000).kv("asyncUploadConcurrency", 128);
-        DorisBatchOptions options = new DorisBatchOptions(node);
-        assertEquals(50000, options.maxRows);
-        assertEquals(100L << 20, options.maxBytes);
-        assertEquals(60000, options.flushIntervalMs);
-        assertEquals(128, options.uploadConcurrency);
-        assertEquals(1024, node.get("writeByteBufferCapacity"));
-    }
-
-    @Test
-    void batchCapacityAcceptsLegacyAndLargerValuesInMiB() {
-        for (int mib : new int[]{100, 101, 128, 256, 2048}) {
-            DorisBatchOptions options = new DorisBatchOptions(Collections.singletonMap("asyncBatchSizeMiB", mib));
-            assertEquals(mib * 1024L * 1024L, options.maxBytes);
-        }
-    }
-
-    @Test
-    void nodeFormAndRuntimeEnforceTheSameBounds() throws IOException {
+    void nodeUsesStarRocksFieldNamesAndDefaults() throws IOException {
         try (InputStream stream = getClass().getResourceAsStream("/spec_doris.json")) {
-            assertNotNull(stream);
             JsonNode spec = new ObjectMapper().readTree(stream);
-            checkField(spec, "asyncBatchRows", 10000, 1, 50000);
-            checkField(spec, "asyncBatchSizeMiB", 64, 1, 2048);
-            checkField(spec, "asyncFlushIntervalMs", 5000, 1000, 60000);
-            checkField(spec, "asyncUploadConcurrency", 12, 1, 128);
+            checkField(spec, "flushSizeMB", 100, 1, 2048);
+            checkField(spec, "flushTimeoutSeconds", 30, 1, 3600);
+            checkField(spec, "minuteLimitMB", 0, 0, 10000);
+            JsonNode fields = spec.at("/configOptions/node/properties");
+            assertEquals(10240, fields.at("/writeByteBufferCapacity/default").asInt());
+            for (String old : Arrays.asList("asyncBatchSizeMiB", "asyncFlushIntervalMs", "asyncBatchRows", "asyncUploadConcurrency")) {
+                assertFalse(fields.has(old));
+            }
         }
     }
 
     @Test
     void diskAllowsTwoGiBWithoutByteCountOverflow() {
         DataMap disk = new DataMap().kv("asyncCacheMode", "disk");
-        assertEquals(64L << 20, new DorisBatchOptions(disk).maxBytes);
-        assertEquals(1L << 30, new DorisBatchOptions(disk.kv("asyncBatchSizeMiB", 1024)).maxBytes);
-        assertEquals(2L << 30, new DorisBatchOptions(disk.kv("asyncBatchSizeMiB", 2048)).maxBytes);
-        assertThrows(IllegalArgumentException.class, () -> new DorisBatchOptions(disk.kv("asyncBatchSizeMiB", 2049)));
-        DataMap memory = new DataMap().kv("asyncCacheMode", "memory").kv("asyncBatchSizeMiB", 129);
+        assertEquals(100L << 20, new DorisBatchOptions(disk).flushSizeBytes);
+        assertEquals(1L << 30, new DorisBatchOptions(disk.kv("flushSizeMB", 1024)).flushSizeBytes);
+        assertEquals(2L << 30, new DorisBatchOptions(disk.kv("flushSizeMB", 2048)).flushSizeBytes);
+        assertThrows(IllegalArgumentException.class, () -> new DorisBatchOptions(disk.kv("flushSizeMB", 2049)));
+        DataMap memory = new DataMap().kv("asyncCacheMode", "memory").kv("flushSizeMB", 129);
         assertThrows(IllegalArgumentException.class, () -> new DorisBatchOptions(memory));
         assertThrows(IllegalArgumentException.class, () -> new DorisBatchOptions(Collections.singletonMap("asyncCacheMode", "unknown")));
         assertTrue(new DorisBatchOptions(Collections.singletonMap("asyncCacheMode", " ")).disk);
-        DorisBatchOptions explicit = new DorisBatchOptions(memory.kv("asyncBatchSizeMiB", 128));
+        DorisBatchOptions explicit = new DorisBatchOptions(memory.kv("flushSizeMB", 128));
         assertFalse(explicit.disk);
-        assertEquals(128L << 20, explicit.maxBytes);
+        assertEquals(128L << 20, explicit.flushSizeBytes);
     }
 
     private void checkField(JsonNode spec, String key, int fallback, int min, int max) {
@@ -90,7 +68,7 @@ class DorisBatchOptionsTest {
         JsonNode field = fields.path(key);
         assertEquals(fallback, field.path("default").asInt());
         assertFalse(field.path("required").asBoolean());
-        boolean capacity = "asyncBatchSizeMiB".equals(key);
+        boolean capacity = "flushSizeMB".equals(key);
         if (capacity) {
             assertEquals("disk", fields.at("/asyncCacheMode/default").asText());
             assertEquals(".asyncCacheMode", field.at("/x-reactions/dependencies/1").asText());
@@ -107,8 +85,8 @@ class DorisBatchOptionsTest {
             JsonNode labels = spec.path("messages").path(locale);
             assertFalse(labels.path(key).asText().isEmpty());
             if (capacity) {
-                assertTrue(labels.path(key + "Tip").asText().contains("1–128 MiB"));
-                assertTrue(labels.path("asyncCacheModeTip").asText().contains("128 MiB"));
+                assertTrue(labels.path(key + "Tip").asText().contains("1–128 MB"));
+                assertTrue(labels.path("asyncCacheModeTip").asText().contains("128 MB"));
             }
             assertTrue(labels.path(key + "Tip").asText().contains(min + "–" + max));
         }
