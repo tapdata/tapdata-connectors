@@ -212,31 +212,35 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void rowLimitCombinesCallsAndCapsConcurrentTableUploads() throws Throwable {
-        config.setWriteByteBufferCapacity(10240);
-        configure(new DataMap().kv("asyncBatchRows", 100).kv("asyncUploadConcurrency", 2)
-                .kv("asyncFlushIntervalMs", 10000));
-        block = true;
-        for (int i = 0; i < 98; i++) submit(table, row(100 + i, null));
-        submit(table("payments"), row(2, null));
+    void hotTableDoesNotFlushColdTableOrPassItsOffset() throws Throwable {
+        configure(new DataMap().kv("flushSizeMB", 1));
+        submit(table("cold"), row(100, "cold"));
+        String payload = String.join("", Collections.nCopies(524288, "x"));
+        submit(table, row(1, payload));
         writer.control(position(2));
-        assertTrue(sizes.isEmpty());
-        submit(table("items"), row(3, null));
-        assertNotNull(arrivals.poll(5, TimeUnit.SECONDS));
-        assertNotNull(arrivals.poll(5, TimeUnit.SECONDS));
-        assertNull(arrivals.poll(500, TimeUnit.MILLISECONDS));
+        submit(table, row(2, payload));
+        String path = arrivals.poll(5, TimeUnit.SECONDS);
+        assertNotNull(path);
+        assertTrue(path.contains(table.getId()));
+        assertNull(arrivals.poll(300, TimeUnit.MILLISECONDS));
         assertTrue(confirmed.isEmpty());
-        release.countDown();
         writer.drain();
         assertEquals(3, sizes.size());
-        assertTrue(sizes.contains(98));
         assertEquals(2L, confirmed.poll());
+    }
+
+    @Test
+    void synchronousBufferDoesNotSplitAsyncPayloads() throws Throwable {
+        String payload = String.join("", Collections.nCopies(1500, "x"));
+        submit(table, row(1, payload), row(2, payload));
+        writer.drain();
+        assertEquals(Collections.singletonList(2), sizes);
     }
 
     @Test
     void byteLimitSplitsBeforeSecondHalfMiBRowEvenWithLargeTableBuffer() throws Throwable {
         config.setWriteByteBufferCapacity(10240);
-        configure(new DataMap().kv("asyncBatchSizeMiB", 1).kv("asyncFlushIntervalMs", 10000));
+        configure(new DataMap().kv("flushSizeMB", 1).kv("flushTimeoutSeconds", 10));
         char[] chars = new char[512 * 1024];
         Arrays.fill(chars, 'x');
         String payload = new String(chars);
@@ -249,13 +253,13 @@ class DorisAsyncWriterTest {
 
     @Test
     void configuredTimerFlushesSmallBatchWithoutExplicitDrain() throws Throwable {
-        configure(new DataMap().kv("asyncFlushIntervalMs", 1000));
+        configure(new DataMap().kv("flushTimeoutSeconds", 1));
         block = true;
         // Check the timer independently of HTTP startup and callback latency.
         synchronized (writer) {
             submit(table, row(1, null));
             writer.control(position(1));
-            ScheduledFuture<?> timer = (ScheduledFuture<?>) getField(writer, "deadline");
+            ScheduledFuture<?> timer = (ScheduledFuture<?>) getField(pendingWindow(), "deadline");
             assertNotNull(timer);
             assertTrue(timer.getDelay(TimeUnit.MILLISECONDS) <= 1000);
         }
@@ -355,7 +359,7 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void disallowsAliasingKeysAndMergingOversizedRequests() throws Throwable {
+    void disallowsAliasingKeysAndHonorsAsyncSize() throws Throwable {
         when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL);
         TapTable target = varcharTable();
         for (String key : Arrays.asList("padded ", String.join("", Collections.nCopies(37, "x")))) {
@@ -372,7 +376,7 @@ class DorisAsyncWriterTest {
         c.getAfter().put("note", large);
         submit(target, a, textRow("b", false), c);
         writer.drain();
-        assertEquals(Arrays.asList(1, 1, 1), sizes);
+        assertEquals(Arrays.asList(2, 1), sizes);
     }
 
     private static TapRecordEvent textRow(String id, boolean full) {
@@ -405,12 +409,13 @@ class DorisAsyncWriterTest {
         assertTrue(sizes.isEmpty());
         assertTrue(confirmed.isEmpty());
         writer.drain();
-        assertEquals(Arrays.asList(2, 1, 1, 1), sizes);
+        assertEquals(Arrays.asList(2, 2, 1), sizes);
         assertEquals(Collections.singletonList(5L), new ArrayList<>(confirmed));
     }
 
     @Test
     void timerAcceptsNextWindowButCannotConfirmPastBlockedUpload() throws Throwable {
+        configure(new DataMap().kv("flushTimeoutSeconds", 1));
         block = true;
         submit(table, row(1, null));
         writer.control(position(1));
@@ -426,7 +431,7 @@ class DorisAsyncWriterTest {
 
     @Test
     void diskReusesOrderingAndKeepsTheNextWindowSeparate() throws Throwable {
-        configure(new DataMap().kv("asyncCacheMode", "disk").kv("asyncFlushIntervalMs", 1000));
+        configure(new DataMap().kv("asyncCacheMode", "disk").kv("flushTimeoutSeconds", 1));
         block = true;
         submit(table, row(1, null));
         submit(table("other"), row(2, null));
@@ -443,15 +448,19 @@ class DorisAsyncWriterTest {
         assertEquals(2, Collections.max(sizes).intValue());
     }
 
+    private Object pendingWindow() {
+        return ((Map<?, ?>) getField(writer, "pending")).get(table.getId());
+    }
+
     private FileChannel pendingChannel() {
-        Object file = getField(getField(writer, "pending"), "file");
+        Object file = getField(pendingWindow(), "file");
         assertNotNull(file);
         return (FileChannel) getField(file, "channel");
     }
 
     @Test
     void diskFailureReleasesBothWindowsBeforeConnectorStop() throws Throwable {
-        configure(new DataMap().kv("asyncCacheMode", "disk").kv("asyncBatchRows", 2));
+        configure(new DataMap().kv("asyncCacheMode", "disk").kv("flushTimeoutSeconds", 1));
         block = true;
         reject = true;
         submit(table, row(1, null));

@@ -3,16 +3,12 @@ package io.tapdata.connector.doris.streamload;
 import java.math.BigDecimal;
 import java.util.Map;
 
-/** Immutable, node-wide thresholds. Read raw values before any numeric coercion. */
 final class DorisBatchOptions {
     final boolean disk;
-    final int maxRows;
-    final long maxBytes;
-    final int flushIntervalMs;
-    final int uploadConcurrency;
+    final long flushSizeBytes;
+    final int flushTimeoutSeconds;
+    final long minuteLimitBytes;
 
-    // The capacity threshold counts serialized bytes across all tables. Allow heap
-    // for both windows, upload copies and metadata. Per-table limits are separate.
     DorisBatchOptions(Map<String, ?> node) {
         Object value = node == null ? null : node.get("asyncCacheMode");
         String mode = value == null ? "" : value.toString().trim();
@@ -20,21 +16,29 @@ final class DorisBatchOptions {
         if (!disk && !"memory".equals(mode)) {
             throw new IllegalArgumentException("asyncCacheMode must be memory or disk");
         }
-        maxRows = integer(node, "asyncBatchRows", 10000, 1, 50000);
-        maxBytes = (long) integer(node, "asyncBatchSizeMiB", 64, 1, disk ? 2048 : 128) << 20;
-        flushIntervalMs = integer(node, "asyncFlushIntervalMs", 5000, 1000, 60000);
-        uploadConcurrency = integer(node, "asyncUploadConcurrency", 12, 1, 128);
+        // Existing tasks may still carry the previous size and millisecond fields.
+        int max = disk ? 2048 : 128;
+        flushSizeBytes = (long) (missing(node, "flushSizeMB")
+                ? integer(node, "asyncBatchSizeMiB", 100, 1, max)
+                : integer(node, "flushSizeMB", 100, 1, max)) << 20;
+        flushTimeoutSeconds = missing(node, "flushTimeoutSeconds")
+                ? (integer(node, "asyncFlushIntervalMs", 30000, 1000, 60000) + 999) / 1000
+                : integer(node, "flushTimeoutSeconds", 30, 1, 3600);
+        minuteLimitBytes = (long) integer(node, "minuteLimitMB", 0, 0, 10000) << 20;
+    }
+
+    private static boolean missing(Map<String, ?> node, String key) {
+        return node == null || node.get(key) == null || node.get(key).toString().trim().isEmpty();
     }
 
     private static int integer(Map<String, ?> node, String key, int fallback, int min, int max) {
-        Object raw = node == null ? null : node.get(key);
-        if (raw == null || (raw instanceof String && raw.toString().trim().isEmpty())) {
+        if (missing(node, key)) {
             return fallback;
         }
         String message = key + " must be an integer between " + min + " and " + max;
         int value;
         try {
-            value = new BigDecimal(raw.toString().trim()).intValueExact();
+            value = new BigDecimal(node.get(key).toString().trim()).intValueExact();
         } catch (NumberFormatException | ArithmeticException e) {
             throw new IllegalArgumentException(message, e);
         }

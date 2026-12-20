@@ -551,7 +551,7 @@
             {"label": "${asyncCacheDisk}", "value": "disk"}
           ],
           "x-reactions": {
-            "dependencies": ["$inputs", ".asyncBatchSizeMiB"],
+            "dependencies": ["$inputs", ".flushSizeMB"],
             "fulfill": {
               "state": {
                 "display": "{{$deps[0].length ? 'visible' : 'hidden'}}",
@@ -561,41 +561,12 @@
           },
           "apiServerKey": "node_asyncCacheMode"
         },
-        "asyncBatchRows": {
+        "flushSizeMB": {
           "required": false,
           "type": "int",
           "x-index": 10,
-          "title": "${asyncBatchRows}",
-          "default": 10000,
-          "minimum": 1,
-          "maximum": 50000,
-          "x-decorator": "FormItem",
-          "x-component": "InputNumber",
-          "x-component-props": {
-            "min": 1,
-            "max": 50000,
-            "step": 1,
-            "precision": 0
-          },
-          "x-decorator-props": {
-            "tooltip": "${asyncBatchRowsTip}"
-          },
-          "x-reactions": {
-            "dependencies": ["$inputs"],
-            "fulfill": {
-              "state": {
-                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
-              }
-            }
-          },
-          "apiServerKey": "node_asyncBatchRows"
-        },
-        "asyncBatchSizeMiB": {
-          "required": false,
-          "type": "int",
-          "x-index": 11,
-          "title": "${asyncBatchSizeMiB}",
-          "default": 64,
+          "title": "${flushSizeMB}",
+          "default": 100,
           "minimum": 1,
           "maximum": 2048,
           "x-decorator": "FormItem",
@@ -607,7 +578,7 @@
             "precision": 0
           },
           "x-decorator-props": {
-            "tooltip": "${asyncBatchSizeMiBTip}"
+            "tooltip": "${flushSizeMBTip}"
           },
           "x-reactions": {
             "dependencies": ["$inputs", ".asyncCacheMode"],
@@ -620,55 +591,26 @@
               }
             }
           },
-          "apiServerKey": "node_asyncBatchSizeMiB"
+          "apiServerKey": "node_flushSizeMB"
         },
-        "asyncFlushIntervalMs": {
+        "flushTimeoutSeconds": {
           "required": false,
           "type": "int",
-          "x-index": 12,
-          "title": "${asyncFlushIntervalMs}",
-          "default": 5000,
-          "minimum": 1000,
-          "maximum": 60000,
-          "x-decorator": "FormItem",
-          "x-component": "InputNumber",
-          "x-component-props": {
-            "min": 1000,
-            "max": 60000,
-            "step": 1,
-            "precision": 0
-          },
-          "x-decorator-props": {
-            "tooltip": "${asyncFlushIntervalMsTip}"
-          },
-          "x-reactions": {
-            "dependencies": ["$inputs"],
-            "fulfill": {
-              "state": {
-                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
-              }
-            }
-          },
-          "apiServerKey": "node_asyncFlushIntervalMs"
-        },
-        "asyncUploadConcurrency": {
-          "required": false,
-          "type": "int",
-          "x-index": 13,
-          "title": "${asyncUploadConcurrency}",
-          "default": 12,
+          "x-index": 11,
+          "title": "${flushTimeoutSeconds}",
+          "default": 30,
           "minimum": 1,
-          "maximum": 128,
+          "maximum": 3600,
           "x-decorator": "FormItem",
           "x-component": "InputNumber",
           "x-component-props": {
             "min": 1,
-            "max": 128,
+            "max": 3600,
             "step": 1,
             "precision": 0
           },
           "x-decorator-props": {
-            "tooltip": "${asyncUploadConcurrencyTip}"
+            "tooltip": "${flushTimeoutSecondsTip}"
           },
           "x-reactions": {
             "dependencies": ["$inputs"],
@@ -678,7 +620,36 @@
               }
             }
           },
-          "apiServerKey": "node_asyncUploadConcurrency"
+          "apiServerKey": "node_flushTimeoutSeconds"
+        },
+        "minuteLimitMB": {
+          "required": false,
+          "type": "int",
+          "x-index": 12,
+          "title": "${minuteLimitMB}",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 10000,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 0,
+            "max": 10000,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${minuteLimitMBTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_minuteLimitMB"
         }
       }
     }
@@ -708,15 +679,13 @@
       "asyncCacheMode": "Async cache mode",
       "asyncCacheMemory": "Memory",
       "asyncCacheDisk": "Local disk",
-      "asyncCacheModeTip": "Local disk (default) uses temporary files on the engine. Reduce the size to 128 MiB or less before switching to memory.",
-      "asyncBatchRows": "Async batch rows",
-      "asyncBatchRowsTip": "Rows across all tables. The first row, size or time threshold reached triggers an upload. A low row limit creates many small loads. Range 1–50000, default 10000.",
-      "asyncBatchSizeMiB": "Async batch size (MiB)",
-      "asyncBatchSizeMiBTip": "Total serialized data across tables. Memory 1–128 MiB, disk 1–2048 MiB, default 64. Allow space for two batches. Per-table and server request limits apply separately.",
-      "asyncFlushIntervalMs": "Async flush interval (ms)",
-      "asyncFlushIntervalMsTip": "Delay before requesting an upload. A previous upload may still be running. Short delays increase load frequency. Range 1000–60000 ms, default 5000.",
-      "asyncUploadConcurrency": "Stream Load concurrency",
-      "asyncUploadConcurrencyTip": "Maximum concurrent table uploads per target node. Writes to each table stay ordered. Account for other jobs sharing each BE and available engine threads. Range 1–128, default 12.",
+      "asyncCacheModeTip": "Local disk (default) uses temporary files on the engine. Reduce the size to 128 MB or less before switching to memory.",
+      "flushSizeMB": "Flush Size (MB)",
+      "flushSizeMBTip": "Per table. Disk 1–2048 MB, memory 1–128 MB. Default 100 MB. 1 MB = 1024 KB.",
+      "flushTimeoutSeconds": "Flush Timeout (Seconds)",
+      "flushTimeoutSecondsTip": "Flush each table after 1–3600 seconds. Default 30 seconds.",
+      "minuteLimitMB": "Per-Minute Write Limit (MB)",
+      "minuteLimitMBTip": "Shared across tables. 0–10000 MB per minute. Default 0 disables the limit.",
       "writeFormat": "Write format",
       "doc": "docs/readme_en_US.md",
       "duplicateKey": "duplicateKey",
@@ -758,15 +727,13 @@
       "asyncCacheMode": "异步缓存模式",
       "asyncCacheMemory": "内存",
       "asyncCacheDisk": "本地磁盘",
-      "asyncCacheModeTip": "默认使用本地磁盘，缓存文件存放在引擎临时目录。切回内存前请先将攒批容量调至 128 MiB 以内。",
-      "asyncBatchRows": "异步攒批行数",
-      "asyncBatchRowsTip": "按节点汇总所有表的行数，行数、容量或等待时间任一达到阈值即触发上传。行数过小会产生大量小批次。范围 1–50000，默认 10000。",
-      "asyncBatchSizeMiB": "异步攒批容量 (MiB)",
-      "asyncBatchSizeMiBTip": "按节点汇总所有表的序列化数据量。内存 1–128 MiB，本地磁盘 1–2048 MiB，默认 64。请为两批数据预留空间。单表缓冲与单请求限制独立生效。",
-      "asyncFlushIntervalMs": "异步攒批等待时间 (ms)",
-      "asyncFlushIntervalMsTip": "到期触发上传，上一批仍在上传时需等待。时间越短，提交越频繁。范围 1000–60000 ms，默认 5000。",
-      "asyncUploadConcurrency": "Stream Load 并发数",
-      "asyncUploadConcurrencyTip": "单个目标节点同时上传的表数上限，同表仍按序写入。请结合引擎线程余量及各 BE 上所有任务的总并发设置。范围 1–128，默认 12。",
+      "asyncCacheModeTip": "默认使用本地磁盘，缓存文件存放在引擎临时目录。切回内存前请先将刷新大小调至 128 MB 以内。",
+      "flushSizeMB": "刷新大小 (MB)",
+      "flushSizeMBTip": "每张表独立计算，默认 100 MB。本地磁盘 1–2048 MB，内存 1–128 MB。1 MB 按 1024 KB 计算。",
+      "flushTimeoutSeconds": "刷新超时 (秒)",
+      "flushTimeoutSecondsTip": "每张表从首条待写记录开始计时，范围 1–3600 秒，默认 30 秒。",
+      "minuteLimitMB": "每分钟写入限制 (MB)",
+      "minuteLimitMBTip": "所有表共享，范围 0–10000 MB，默认 0 表示不限速。达到限制后等待下一分钟。",
       "writeFormat": "写入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",
@@ -808,15 +775,13 @@
       "asyncCacheMode": "非同步快取模式",
       "asyncCacheMemory": "記憶體",
       "asyncCacheDisk": "本機磁碟",
-      "asyncCacheModeTip": "預設使用本機磁碟，快取檔案存放在引擎暫存目錄。切回記憶體前請先將批次容量調至 128 MiB 以內。",
-      "asyncBatchRows": "非同步批次行數",
-      "asyncBatchRowsTip": "按節點彙總所有資料表的行數，行數、容量或等待時間任一達到閾值即觸發上傳。行數過小會產生大量小批次。範圍 1–50000，預設 10000。",
-      "asyncBatchSizeMiB": "非同步批次容量 (MiB)",
-      "asyncBatchSizeMiBTip": "按節點彙總所有資料表的序列化資料量。記憶體 1–128 MiB，本機磁碟 1–2048 MiB，預設 64。請為兩批資料預留空間。單表緩衝與單次請求限制獨立生效。",
-      "asyncFlushIntervalMs": "非同步批次等待時間 (ms)",
-      "asyncFlushIntervalMsTip": "到期觸發上傳，上一批仍在上傳時需等待。時間越短，提交越頻繁。範圍 1000–60000 ms，預設 5000。",
-      "asyncUploadConcurrency": "Stream Load 並行數",
-      "asyncUploadConcurrencyTip": "單一目標節點同時上傳的資料表數上限，同表仍依序寫入。請依引擎可用執行緒及各 BE 上所有任務的總並行數設定。範圍 1–128，預設 12。",
+      "asyncCacheModeTip": "預設使用本機磁碟，快取檔案存放在引擎暫存目錄。切回記憶體前請先將刷新大小調至 128 MB 以內。",
+      "flushSizeMB": "刷新大小 (MB)",
+      "flushSizeMBTip": "每張表獨立計算，預設 100 MB。本機磁碟 1–2048 MB，記憶體 1–128 MB。1 MB 按 1024 KB 計算。",
+      "flushTimeoutSeconds": "刷新超時 (秒)",
+      "flushTimeoutSecondsTip": "每張表從首條待寫記錄開始計時，範圍 1–3600 秒，預設 30 秒。",
+      "minuteLimitMB": "每分鐘寫入限制 (MB)",
+      "minuteLimitMBTip": "所有表共用，範圍 0–10000 MB，預設 0 表示不限速。達到限制後等待下一分鐘。",
       "writeFormat": "寫入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",
