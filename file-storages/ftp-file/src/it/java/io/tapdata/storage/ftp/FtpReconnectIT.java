@@ -18,6 +18,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.net.SocketTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -41,11 +42,22 @@ class FtpReconnectIT {
     private static class Storage extends FtpFileStorage {
         FTPClient client;
         int connections;
+        boolean timeoutOnCompletion;
 
         @Override
         protected FTPClient createFtpClient() {
             connections++;
-            client = super.createFtpClient();
+            client = new FTPClient() {
+                @Override
+                public boolean completePendingCommand() throws IOException {
+                    if (timeoutOnCompletion) {
+                        timeoutOnCompletion = false;
+                        // Leave the server's final transfer reply unread on the control socket.
+                        throw new SocketTimeoutException("timeout waiting for final reply");
+                    }
+                    return super.completePendingCommand();
+                }
+            };
             return client;
         }
     }
@@ -168,6 +180,21 @@ class FtpReconnectIT {
         assertEquals(1, storage.connections);
 
         // The server can still send a final transfer reply on the old control socket.
+        assertTrue(storage.isFileExist("/known.bin"));
+        assertEquals(2, storage.connections);
+        assertTrue(storage.isFileExist("/known.bin"));
+        assertEquals(2, storage.connections);
+    }
+
+    @Test
+    void downloadCloseTimeoutDoesNotCorruptTheNextLookup() throws Exception {
+        Files.write(root.resolve("known.bin"), new byte[]{42});
+        InputStream input = storage.readFile("/known.bin");
+        assertEquals(42, input.read());
+        storage.timeoutOnCompletion = true;
+        assertThrows(SocketTimeoutException.class, input::close);
+        assertEquals(1, storage.connections);
+
         assertTrue(storage.isFileExist("/known.bin"));
         assertEquals(2, storage.connections);
         assertTrue(storage.isFileExist("/known.bin"));
