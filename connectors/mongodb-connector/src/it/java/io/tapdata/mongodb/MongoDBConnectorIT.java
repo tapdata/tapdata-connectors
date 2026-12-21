@@ -7,6 +7,7 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
@@ -20,6 +21,7 @@ import io.tapdata.it.performance.PerformanceAdapter;
 import io.tapdata.it.support.TestStateMap;
 import io.tapdata.it.tpcc.TpccAdapter;
 import io.tapdata.it.tpcc.TpccConnectorIT;
+import io.tapdata.mongodb.entity.MongoCdcOffset;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.cdc.CdcBeforeImage;
@@ -30,9 +32,15 @@ import io.tapdata.pdk.apis.entity.cdc.CdcEventEmission;
 import io.tapdata.pdk.apis.entity.cdc.CdcStartPosition;
 import io.tapdata.pdk.apis.entity.cdc.CdcStartPositionKind;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapdata.pdk.apis.functions.connector.source.TimestampToStreamOffsetFunction;
+import io.tapdata.pdk.core.api.impl.JsonParserImpl;
+import io.tapdata.pdk.core.api.impl.serialize.ObjectSerializableImplV2;
+import org.bson.BsonDocument;
 import org.bson.BsonRegularExpression;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.bson.RawBsonDocument;
+import org.bson.codecs.BsonDocumentCodec;
 import org.bson.types.Binary;
 import org.bson.types.Code;
 import org.bson.types.Decimal128;
@@ -44,6 +52,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -238,8 +247,18 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
         collection().insertOne(new Document("_id", "resume-seed").append("value", "seed"));
         TapTable table = discoverTable();
         registerTable(table);
-        Object savedOffset = currentOffset();
-        collection().insertOne(new Document("_id", "resume-1").append("value", "written-while-stopped"));
+        long runnerNow = System.currentTimeMillis();
+        Object savedOffset = functions().getTimestampToStreamOffsetFunction()
+                .timestampToStreamOffset(nodeContext(), runnerNow);
+        try (ClientSession session = directClient().startSession()) {
+            collection().insertOne(session, new Document("_id", "resume-1").append("value", "written-while-stopped"));
+            BsonTimestamp write = session.getOperationTime();
+            assertNotNull(write, "the replica set must report the insert operation time");
+            int start = (Integer) MongoCdcOffset.fromOffset(savedOffset).getCdcOffset();
+            System.out.printf("[IT] MongoDB boundary: runnerSec=%d startSec=%d writeSec=%d%n",
+                    runnerNow / 1000, start, write.getTime());
+            assertTrue(start <= write.getTime(), "saved timestamp must not skip the first write");
+        }
         Capture capture = startCapture(table, savedOffset);
         try {
             waitForIds(capture, "resume-1");
@@ -518,6 +537,57 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
                 .append("changeStreamPreAndPostImages", new Document("enabled", enabled)));
     }
 
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    void should_resume_from_persisted_business_and_heartbeat_tokens() throws Throwable {
+        String table = "Resume_" + UUID.randomUUID().toString().replace("-", "");
+        List<String> tables = Collections.singletonList(table);
+        try (MongoClient client = client()) {
+            MongoCollection<Document> source = client.getDatabase(context.getConfig().getString("database"))
+                    .getCollection(table);
+            source.insertOne(probeRow("seed", 0));
+            try {
+                Object business;
+                Object heartbeat;
+                try (ProbeCapture reader = new ProbeCapture(Collections.emptyMap(), tables, null)) {
+                    source.insertOne(probeRow("anchor", 1));
+                    waitForProbeEvents(reader.capture, "anchor", 1, TapInsertRecordEvent.class);
+                    business = reader.businessToken.get();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                    while (reader.heartbeatToken.get() == null && reader.capture.error.get() == null
+                            && System.nanoTime() < deadline) {
+                        Thread.sleep(50);
+                    }
+                    assertNull(reader.capture.error.get());
+                    heartbeat = reader.heartbeatToken.get();
+                    assertNotNull(business, "missing business event token");
+                    assertNotNull(heartbeat, "missing idle heartbeat token after anchor");
+                }
+                source.insertMany(Arrays.asList(probeRow("first", 2), probeRow("second", 3)));
+                ObjectSerializableImplV2 serializer = new ObjectSerializableImplV2();
+                ReflectionTestUtils.setField(serializer, "jsonParser", new JsonParserImpl());
+                assertEquals(BsonDocument.class, business.getClass());
+                assertEquals(BsonDocument.class, heartbeat.getClass());
+                // Recreate a pre-fix checkpoint with a real, server-issued token.
+                RawBsonDocument legacy = new RawBsonDocument((BsonDocument) business, new BsonDocumentCodec());
+                for (Object token : Arrays.asList(business, heartbeat, legacy)) {
+                    Object restored = serializer.toObject(serializer.fromObject(token));
+                    assertEquals(new LinkedHashMap<>((BsonDocument) token), restored);
+                    try (ProbeCapture reader = new ProbeCapture(Collections.emptyMap(), tables, restored)) {
+                        waitForProbeEvents(reader.capture, "second", 1, TapInsertRecordEvent.class);
+                        synchronized (reader.capture.events) {
+                            List<String> ids = reader.capture.events.stream().filter(TapInsertRecordEvent.class::isInstance)
+                                    .map(event -> stringId(eventRow(event))).collect(Collectors.toList());
+                            assertEquals(Arrays.asList("first", "second"), ids);
+                        }
+                    }
+                }
+            } finally {
+                source.drop();
+            }
+        }
+    }
+
     private static Document collectionInfo(MongoDatabase database, String table) {
         return database.listCollections().filter(eq("name", table)).first();
     }
@@ -551,6 +621,8 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
 
     private final class ProbeCapture implements AutoCloseable {
         private final Capture capture = new Capture();
+        private final AtomicReference<Object> businessToken = new AtomicReference<>();
+        private final AtomicReference<Object> heartbeatToken = new AtomicReference<>();
         private final MongodbConnector connector = new MongodbConnector();
         private final TapConnectorContext node;
 
@@ -561,6 +633,14 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
             Object offset = resumeOffset == null ? registry.getTimestampToStreamOffsetFunction()
                     .timestampToStreamOffset(node, null) : resumeOffset;
             capture.consumer = StreamReadConsumer.create((events, currentOffset) -> {
+                if (!events.isEmpty()) {
+                    TapEvent last = events.get(events.size() - 1);
+                    if (last instanceof TapInsertRecordEvent) {
+                        businessToken.set(currentOffset);
+                    } else if (last instanceof HeartbeatEvent && businessToken.get() != null) {
+                        heartbeatToken.compareAndSet(null, currentOffset);
+                    }
+                }
                 capture.lastOffset.set(currentOffset);
                 capture.events.addAll(events);
             });
@@ -610,7 +690,7 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
 
             isolatedConnector.onStart(isolatedContext);
             Object offset = isolatedFunctions.getTimestampToStreamOffsetFunction()
-                    .timestampToStreamOffset(isolatedContext, System.currentTimeMillis());
+                    .timestampToStreamOffset(isolatedContext, null);
 
             capture = new Capture();
             final Capture activeCapture = capture;
@@ -769,6 +849,12 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
         ConnectorFunctions functions = new ConnectorFunctions();
         TapCodecsRegistry codecRegistry = TapCodecsRegistry.create();
         connector.registerCapabilities(functions, codecRegistry);
+        // ConnectorIT supplies the runner's wall clock for "now". Translate that clock
+        // only in this fixture, keeping the real connector's explicit timestamp path.
+        TimestampToStreamOffsetFunction timestampOffset = functions.getTimestampToStreamOffsetFunction();
+        assertNotNull(timestampOffset, "MongoDB must register timestampToStreamOffset");
+        functions.supportTimestampToStreamOffset((node, runnerTime) ->
+                timestampOffset.timestampToStreamOffset(node, runnerTime == null ? null : mongoTime(runnerTime)));
         ConnectorTestContext testContext = ConnectorTestContext.builder()
                 .connector(connector)
                 .nodeContext(nodeContext)
@@ -952,18 +1038,35 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
     }
 
     private Object currentOffset() throws Throwable {
-        return functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), System.currentTimeMillis());
+        return functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), null);
+    }
+
+    private long mongoTime(long runnerTime) {
+        MongoDatabase db = directClient().getDatabase(context.getConfig().getString("database"));
+        long before = System.currentTimeMillis();
+        Date serverTime = db.runCommand(new Document("isMaster", 1)).getDate("localTime");
+        long after = System.currentTimeMillis();
+        assertNotNull(serverTime, "MongoDB must report localTime");
+        // The sample was taken between before and after. Use the lower bound so
+        // network latency cannot move the start past an immediately following write.
+        System.out.printf("[IT] MongoDB clock: runnerMinusServerMs=[%d,%d]%n",
+                before - serverTime.getTime(), after - serverTime.getTime());
+        return serverTime.getTime() - (after - runnerTime);
     }
 
     private MongoClient client() {
         return MongoClients.create(context.getConfig().getString("uri"));
     }
 
-    private MongoCollection<Document> collection() {
+    private MongoClient directClient() {
         if (directClient == null) {
             directClient = client();
         }
-        return collection(directClient);
+        return directClient;
+    }
+
+    private MongoCollection<Document> collection() {
+        return collection(directClient());
     }
 
     private MongoCollection<Document> collection(MongoClient client) {
