@@ -80,11 +80,12 @@ final class PostgresCdcCapabilityProbe {
 
     private static boolean latest(CdcEventCapabilitiesRequest request) {
         // Current catalogs cannot establish the identity or publication that applied to older WAL.
+        // The host's batch size affects delivery batching, not the old-row evidence.
         CdcStartPosition start = request.getStartPosition();
         return CdcEventCapabilitiesRequest.STREAM_READ.equals(request.getReadVariant())
                 && !request.getTableIds().isEmpty() && start != null && start.getKind() == CdcStartPositionKind.LATEST
                 && start.getReaderOffset() == null && start.getTimestampEpochMillis() == null
-                && request.getReadOptions().isEmpty();
+                && Set.of("batchSize").containsAll(request.getReadOptions().keySet());
     }
 
     private static boolean needsFiles(DataMap map) {
