@@ -779,7 +779,7 @@ public class PostgresConnectorIT extends TpccConnectorIT {
             Assertions.assertNotNull(registry.getCdcEventCapabilitiesFunction());
             CdcStartPosition latest = new CdcStartPosition(CdcStartPositionKind.LATEST, null, null);
             CdcEventCapabilitiesRequest request = new CdcEventCapabilitiesRequest(List.of(a, b),
-                    CdcEventCapabilitiesRequest.STREAM_READ, latest, Map.of());
+                    CdcEventCapabilitiesRequest.STREAM_READ, latest, Map.of("batchSize", 1000));
             String initial = slotState(sql, slot);
             CdcEventCapabilitiesResult result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
             Assertions.assertEquals(1, result.getSchemaVersion());
