@@ -45,7 +45,11 @@ class DummyCdcCapabilityProbeTest {
     }
 
     private long capture(String table, List<Integer> types, CdcStartPositionKind kind) throws Throwable {
-        TapConnectorContext context = context(table, types);
+        return capture(table, types, kind, "uuid");
+    }
+
+    private long capture(String table, List<Integer> types, CdcStartPositionKind kind, String keyType) throws Throwable {
+        TapConnectorContext context = context(table, types, keyType);
         DummyConnector reader = new DummyConnector();
         ConnectorFunctions functions = register(reader);
         DummyOffset offset = (DummyOffset) functions.getTimestampToStreamOffsetFunction()
@@ -113,16 +117,9 @@ class DummyCdcCapabilityProbeTest {
     }
 
     @Test
-    void deleteOnlyCannotAssumeTheSerialCounterWasInitialized() throws Throwable {
-        TapConnectorContext context = context(TABLE, Collections.singletonList(3));
-        CdcStartPosition start = new CdcStartPosition(CdcStartPositionKind.LATEST, null, null);
+    void deleteOnlyWithSerialKeyEmitsWithoutAnInitialRead() throws Throwable {
         for (String type : Arrays.asList("serial", "serial(10,2)")) {
-            context.getConnectionConfig().put("table_fields", Collections.singletonList(
-                    Map.of("name", "id", "type", type, "pri", true)));
-            Map<String, CdcEventCapability> result = probe(context, Collections.singletonList(TABLE), start)
-                    .getDefaultCapabilities();
-            assertCapability(result.get("UPDATE"), UNSUPPORTED, UNKNOWN);
-            assertCapability(result.get("DELETE"), CdcEventEmission.UNKNOWN, UNKNOWN);
+            assertEquals(1, capture(TABLE, Collections.singletonList(3), CdcStartPositionKind.LATEST, type));
         }
     }
 
@@ -159,11 +156,15 @@ class DummyCdcCapabilityProbeTest {
     }
 
     private static TapConnectorContext context(String table, List<Integer> types) {
+        return context(table, types, "uuid");
+    }
+
+    private static TapConnectorContext context(String table, List<Integer> types, String keyType) {
         DataMap config = DataMap.create();
         config.put("incremental_types", types);
         config.put("incremental_interval_totals", 0);
         config.put("table_name", table);
-        config.put("table_fields", Arrays.asList(Map.of("name", "id", "type", "uuid", "pri", true),
+        config.put("table_fields", Arrays.asList(Map.of("name", "id", "type", keyType, "pri", true),
                 Map.of("name", "score", "type", "static", "def", 10),
                 Map.of("name", "label", "type", "uuid"), Map.of("name", "optional", "type", "static")));
         return new TapConnectorContext(new TapNodeSpecification(), config, DataMap.create(), new TapLog());
