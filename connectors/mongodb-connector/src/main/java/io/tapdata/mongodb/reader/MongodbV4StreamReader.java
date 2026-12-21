@@ -29,6 +29,7 @@ import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import org.apache.commons.collections4.MapUtils;
 import org.bson.*;
+import org.bson.codecs.BsonDocumentCodec;
 import org.bson.codecs.DecoderContext;
 import org.bson.codecs.DocumentCodec;
 import org.bson.conversions.Bson;
@@ -118,7 +119,8 @@ public class MongodbV4StreamReader implements MongodbStreamReader {
                 if (offset instanceof Integer) {
                     changeStream = streamDatabase.watch(pipeline, RawBsonDocument.class).startAtOperationTime(new BsonTimestamp((Integer) offset, 0)).fullDocument(fullDocumentOption);
                 } else {
-                    changeStream = streamDatabase.watch(pipeline, RawBsonDocument.class).startAfter((BsonDocument) offset).fullDocument(fullDocumentOption);
+                    changeStream = streamDatabase.watch(pipeline, RawBsonDocument.class)
+                            .startAfter(resumeToken(offset)).fullDocument(fullDocumentOption);
                 }
             } else {
                 changeStream = streamDatabase.watch(pipeline, RawBsonDocument.class).fullDocument(fullDocumentOption);
@@ -224,17 +226,47 @@ public class MongodbV4StreamReader implements MongodbStreamReader {
         }
     }
 
+    private static BsonDocument resumeToken(Object offset) {
+        if (offset instanceof BsonDocument) {
+            return (BsonDocument) offset;
+        }
+        if (!(offset instanceof Map)) {
+            throw new IllegalArgumentException("Expected a MongoDB resume token document");
+        }
+        // PDK may restore a legacy RawBsonDocument as an ordered map. Keep BSON types and field order.
+        BsonDocument token = new BsonDocument();
+        for (Map.Entry<?, ?> field : ((Map<?, ?>) offset).entrySet()) {
+            Object key = field.getKey();
+            Object value = field.getValue();
+            if ("_data".equals(key) && value instanceof String) {
+                value = new BsonString((String) value);
+            }
+            if (!(key instanceof String) || !(value instanceof BsonValue)) {
+                throw new IllegalArgumentException("Cannot restore MongoDB resume token with unknown BSON types");
+            }
+            token.put((String) key, (BsonValue) value);
+        }
+        BsonValue data = token.get("_data");
+        if (data == null || !(data.isString() && !data.asString().getValue().isEmpty()
+                || data.isBinary() && data.asBinary().getData().length > 0)) {
+            throw new IllegalArgumentException("Invalid or missing _data in MongoDB resume token");
+        }
+        return token;
+    }
+
     static class OffsetEvent {
-        private final Object offset;
+        private final BsonDocument offset;
         private final TapEvent event;
 
-        public OffsetEvent(TapEvent event, Object offset) {
+        public OffsetEvent(TapEvent event, BsonDocument offset) {
             this.offset = offset;
             this.event = event;
         }
 
-        public Object getOffset() {
-            return offset;
+        public BsonDocument getOffset() {
+            // Decode only the token handed to the batch or heartbeat consumer, not every change.
+            return offset instanceof RawBsonDocument
+                    ? ((RawBsonDocument) offset).decode(new BsonDocumentCodec()) : offset;
         }
 
         public TapEvent getEvent() {
