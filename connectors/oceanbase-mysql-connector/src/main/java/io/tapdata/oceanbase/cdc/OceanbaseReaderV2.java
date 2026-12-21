@@ -35,6 +35,7 @@ import io.tapdata.util.DateUtil;
 
 import java.io.UnsupportedEncodingException;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 
 
@@ -368,7 +369,11 @@ public class OceanbaseReaderV2 {
         if (value.getIsNull()) {
             return null;
         }
-        String valueString = value.getValueString();
+        // The native helper chooses the oneof field by ASCII content, independently of SQL type.
+        if ("binary".equals(dataType) || "varbinary".equals(dataType)) {
+            return (value.hasValueBytes() ? value.getValueBytes() : value.getValueStringBytes()).toByteArray();
+        }
+        String valueString = value.hasValueBytes() ? value.getValueBytes().toStringUtf8() : value.getValueString();
         switch (dataType) {
             case "tinyint":
             case "smallint":
@@ -410,10 +415,7 @@ public class OceanbaseReaderV2 {
             case "text":
             case "mediumtext":
             case "longtext":
-                return new String(Base64.getDecoder().decode(valueString));
-            case "binary":
-            case "varbinary":
-                return value.getValueBytes().toByteArray();
+                return new String(Base64.getDecoder().decode(valueString), StandardCharsets.UTF_8);
             case "tinyblob":
             case "blob":
             case "mediumblob":
