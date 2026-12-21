@@ -49,6 +49,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -64,7 +65,7 @@ public class DorisConnector extends CommonDbConnector {
     private final DorisWriteStats writeStats = new DorisWriteStats();
     private DorisWriteCoordinator coordinator = new DorisWriteCoordinator();
     private volatile boolean stopped;
-    private volatile DorisAsyncWriter asyncWriter;
+    private final AtomicReference<DorisAsyncWriter> asyncWriter = new AtomicReference<>();
     private final Map<Long, DorisStreamLoader> dorisStreamLoaderMap = new ConcurrentHashMap<>();
 
 
@@ -90,7 +91,7 @@ public class DorisConnector extends CommonDbConnector {
         }
         tapLogger = tapConnectionContext.getLog();
         if (tapConnectionContext instanceof TapConnectorContext && tapConnectionContext.getFlushOffsetCallback() != null) {
-            asyncWriter = new DorisAsyncWriter((TapConnectorContext) tapConnectionContext, dorisJdbcContext);
+            asyncWriter.set(new DorisAsyncWriter((TapConnectorContext) tapConnectionContext, dorisJdbcContext));
         }
         commonDbConfig = dorisConfig;
         jdbcContext = dorisJdbcContext;
@@ -127,7 +128,7 @@ public class DorisConnector extends CommonDbConnector {
         connectorFunctions.supportCountByPartitionFilterFunction(this::countByAdvanceFilter);
         connectorFunctions.supportWriteRecord(this::writeRecord);
         connectorFunctions.supportProcessControlFunction((context, event) -> {
-            DorisAsyncWriter writer = asyncWriter;
+            DorisAsyncWriter writer = asyncWriter.get();
             if (writer != null && event instanceof HeartbeatEvent) writer.control((HeartbeatEvent) event);
         });
         connectorFunctions.supportCreateTableV2(this::createDorisTable);
@@ -227,7 +228,7 @@ public class DorisConnector extends CommonDbConnector {
 
     private void writeRecord(TapConnectorContext connectorContext, List<TapRecordEvent> tapRecordEvents, TapTable tapTable, Consumer<WriteListResult<TapRecordEvent>> writeListResultConsumer) throws Throwable {
         try {
-            DorisAsyncWriter writer = asyncWriter;
+            DorisAsyncWriter writer = asyncWriter.get();
             if (writer != null && writer.accept(tapRecordEvents, tapTable, writeListResultConsumer)) return;
             getDorisStreamLoader().writeRecord(tapRecordEvents, tapTable, writeListResultConsumer);
         } catch (Throwable t) {
@@ -241,7 +242,7 @@ public class DorisConnector extends CommonDbConnector {
     }
 
     private void drainPending() {
-        DorisAsyncWriter writer = asyncWriter;
+        DorisAsyncWriter writer = asyncWriter.get();
         if (writer != null) writer.drain();
     }
 
@@ -341,7 +342,7 @@ public class DorisConnector extends CommonDbConnector {
 
     @Override
     public void onStop(TapConnectionContext connectionContext) {
-        DorisAsyncWriter writer = asyncWriter;
+        DorisAsyncWriter writer = asyncWriter.get();
         if (writer != null) writer.close();
         synchronized (dorisStreamLoaderMap) {
             stopped = true;
