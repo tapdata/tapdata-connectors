@@ -366,6 +366,10 @@ public class FtpFileStorage implements TapFileStorage {
                         failure = appendFailure(failure, throwable);
                     }
                 }
+                // A failed close can leave an unread transfer reply on the control socket.
+                if (failure != null) {
+                    reconnectRequired = true;
+                }
                 permit.release();
             }
             throwFailure(failure);
@@ -518,6 +522,10 @@ public class FtpFileStorage implements TapFileStorage {
                     } catch (Throwable throwable) {
                         failure = appendFailure(failure, throwable);
                     }
+                }
+                // A failed close can leave an unread transfer reply on the control socket.
+                if (failure != null) {
+                    reconnectRequired = true;
                 }
                 permit.release();
             }
