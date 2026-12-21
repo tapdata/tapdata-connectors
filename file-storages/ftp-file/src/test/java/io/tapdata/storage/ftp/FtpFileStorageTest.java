@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -31,7 +32,17 @@ class FtpFileStorageTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        storage = new FtpFileStorage();
+        storage = new FtpFileStorage() {
+            @Override
+            protected FTPClient createFtpClient() {
+                return new FTPClient() {
+                    @Override
+                    public void connect(String host, int port) throws IOException {
+                        throw new IOException("reconnect attempted");
+                    }
+                };
+            }
+        };
         client = new RecordingFtpClient();
         FtpConfig config = new FtpConfig();
         config.setEncoding(StandardCharsets.UTF_8.name());
@@ -47,6 +58,8 @@ class FtpFileStorageTest {
         stream.close();
 
         assertTrue(client.completePendingCommandCalled);
+        assertTrue(storage.isFileExist("/source.txt"));
+        assertFalse(client.disconnectCalled);
     }
 
     @Test
@@ -59,6 +72,32 @@ class FtpFileStorageTest {
 
         assertEquals("close failed", exception.getMessage());
         assertTrue(client.completePendingCommandCalled);
+        assertReconnectOnNextLookup();
+    }
+
+    @Test
+    void rejectedDownloadCompletionInvalidatesControlConnection() throws Exception {
+        InputStream stream = storage.readFile("/source.txt");
+        client.completionAccepted = false;
+
+        assertThrows(IOException.class, stream::close);
+        assertReconnectOnNextLookup();
+    }
+
+    @Test
+    void failedUploadCompletionInvalidatesControlConnection() throws Exception {
+        OutputStream stream = storage.openFileOutputStream("/target.txt", false);
+        client.completionFailure = new IOException("lost final reply");
+
+        assertSame(client.completionFailure, assertThrows(IOException.class, stream::close));
+        assertReconnectOnNextLookup();
+    }
+
+    private void assertReconnectOnNextLookup() {
+        assertFalse(client.disconnectCalled);
+        IOException failure = assertThrows(IOException.class, () -> storage.getFile("/source.txt"));
+        assertTrue(client.disconnectCalled);
+        assertEquals("reconnect attempted", failure.getMessage());
     }
 
     @Test
@@ -316,7 +355,7 @@ class FtpFileStorageTest {
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {
-        Field field = target.getClass().getDeclaredField(name);
+        Field field = FtpFileStorage.class.getDeclaredField(name);
         field.setAccessible(true);
         field.set(target, value);
     }
@@ -340,6 +379,8 @@ class FtpFileStorageTest {
         }
 
         private boolean completePendingCommandCalled;
+        private boolean completionAccepted = true;
+        private IOException completionFailure;
         private boolean blockCompletePendingCommand;
         private boolean disconnectCalled;
         private final CountDownLatch allowCompletePendingCommand = new CountDownLatch(1);
@@ -402,7 +443,10 @@ class FtpFileStorageTest {
                     throw new IOException("interrupted while waiting for pending command", e);
                 }
             }
-            return true;
+            if (completionFailure != null) {
+                throw completionFailure;
+            }
+            return completionAccepted;
         }
 
         @Override
