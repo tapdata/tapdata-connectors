@@ -43,13 +43,17 @@ class PostgresCdcCatalogTest {
     }
 
     private CdcEventCapabilitiesResult probe(List<String> ids) {
+        return probe(ids, Map.of());
+    }
+
+    private CdcEventCapabilitiesResult probe(List<String> ids, Map<String, Object> options) {
         try (MockedConstruction<Driver> ignored = mockConstruction(Driver.class, (driver, context) ->
                 when(driver.connect(anyString(), any())).thenReturn(db))) {
             TapConnectorContext input = new TapConnectorContext(null, connection, node, new TapLog());
             input.setStateMap(state);
             return PostgresCdcCapabilityProbe.probe(input, new CdcEventCapabilitiesRequest(ids,
                     CdcEventCapabilitiesRequest.STREAM_READ,
-                    new CdcStartPosition(CdcStartPositionKind.LATEST, null, null), Map.of()));
+                    new CdcStartPosition(CdcStartPositionKind.LATEST, null, null), options));
         }
     }
 
@@ -62,6 +66,28 @@ class PostgresCdcCatalogTest {
         assertEquals(delete, events.get("DELETE").getEmission());
         assertEquals(before, events.get("UPDATE").getBefore());
         assertEquals(delete == UNSUPPORTED ? CdcBeforeImage.UNKNOWN : before, events.get("DELETE").getBefore());
+    }
+
+    @Test
+    void batchSizeDoesNotChangeCatalogEvidence() throws Exception {
+        Map<String, CdcEventCapability> events = probe(List.of("A"), Map.of("batchSize", 1000))
+                .getDefaultCapabilities();
+        for (String operation : List.of("UPDATE", "DELETE")) {
+            assertEquals(SUPPORTED, events.get(operation).getEmission());
+            assertEquals(CdcBeforeImage.PARTIAL, events.get(operation).getBefore());
+        }
+        verify(catalog).executeQuery();
+    }
+
+    @Test
+    void unrecognizedReadOptionRetainsUnknownEvidence() throws Exception {
+        Map<String, CdcEventCapability> events = probe(List.of("A"),
+                Map.of("batchSize", 1000, "cutoffEpochMillis", 1L)).getDefaultCapabilities();
+        for (String operation : List.of("UPDATE", "DELETE")) {
+            assertEquals(UNKNOWN, events.get(operation).getEmission());
+            assertEquals(CdcBeforeImage.UNKNOWN, events.get(operation).getBefore());
+        }
+        verifyNoInteractions(db);
     }
 
     @Test
