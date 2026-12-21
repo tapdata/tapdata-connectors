@@ -2,7 +2,6 @@ package io.tapdata.dummy;
 
 import io.tapdata.dummy.constants.RecordOperators;
 import io.tapdata.dummy.po.DummyConfig;
-import io.tapdata.dummy.utils.TypeMappingUtils;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.cdc.CdcBeforeImage;
@@ -46,15 +45,11 @@ final class DummyCdcCapabilityProbe {
         boolean update = operators.contains(RecordOperators.Update);
         boolean delete = operators.contains(RecordOperators.Delete);
         TapTable schema = schemas.get(0);
-        // DELETE alone needs a serial counter from a prior initial read, which a cold binding cannot prove.
-        boolean needsCounter = delete && !insert && !update && schema.getNameFieldMap().values().stream()
-                .anyMatch(field -> field.getDefaultValue() == null
-                        && TypeMappingUtils.getType(field.getDataType()) == TypeMappingUtils.getType("serial"));
         // Offsets only track counters. Each iteration starts with a fresh insert or independent synthetic values.
         Map<String, CdcEventCapability> events = new LinkedHashMap<>();
         events.put(UPDATE, capability(update, insert));
         // After an update the generator still copies the insert, not the updated row.
-        events.put(DELETE, needsCounter ? unknown : capability(delete, insert && !update));
+        events.put(DELETE, capability(delete, insert && !update));
         Map<String, Map<String, CdcEventCapability>> overrides = new LinkedHashMap<>();
         for (String table : request.getTableIds()) {
             if (!schema.getName().equals(table)) {
