@@ -9,6 +9,7 @@ import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.control.HeartbeatEvent;
+import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
@@ -337,6 +338,64 @@ class DorisAsyncWriterTest {
         assertFalse(jsonBatches.get(0).get(1).has("aux"));
         assertTrue(jsonBatches.get(0).get(1).get("note").isNull());
         assertFalse(jsonBatches.get(1).get(0).has("note"));
+    }
+
+    private static TapDeleteRecordEvent delete(Map<String, Object> before) {
+        TapDeleteRecordEvent event = new TapDeleteRecordEvent().init().before(before);
+        event.addInfo("syncStage", "CDC");
+        return event;
+    }
+
+    @Test
+    void schedulesDeletesAndReinsertsByKeyAcrossCalls() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushTimeoutSeconds", 300));
+            when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+            sizes.clear();
+            jsonBatches.clear();
+            TapTable target = table("orders").add(new TapField("state", "string"));
+            for (int id = 1; id <= 24; id++) {
+                submit(target, row(id, "old"), update(id, "state"));
+                submit(target, delete(Collections.singletonMap("id", id)));
+                submit(target, row(id, "new"), update(id, "state"));
+                if (id % 2 == 0) submit(target, delete(Collections.singletonMap("id", id)));
+            }
+            writer.drain();
+            assertEquals(Arrays.asList(24, 24, 24, 24, 24, 12), sizes);
+            for (int i = 0; i < sizes.size(); i++) {
+                for (int n = 0; n < sizes.get(i); n++) {
+                    JsonNode row = jsonBatches.get(i).get(n);
+                    assertEquals(String.valueOf((n + 1) * (i == 5 ? 2 : 1)), row.get("id").asText());
+                    assertEquals(i % 3 == 2 ? 1 : 0, row.get(Constants.DORIS_DELETE_SIGN).asInt());
+                    if (i % 3 == 0) assertEquals(i == 0 ? "old" : "new", row.get("note").asText());
+                    if (i % 3 == 1) assertTrue(row.get("state").isNull());
+                }
+            }
+        }
+    }
+
+    @Test
+    void groupsFullImageDeletesWithIndependentInsertsButNeverTheirOwnReinsert() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 1L);
+        before.put("note", "old");
+        submit(table("orders"), delete(before), row(2, "another"), row(1, "new"));
+        writer.drain();
+        assertEquals(Arrays.asList(2, 1), sizes);
+        assertEquals(Arrays.asList("MERGE", "MERGE"), mergeTypes);
+        assertEquals(1, jsonBatches.get(0).get(0).get(Constants.DORIS_DELETE_SIGN).asInt());
+        assertEquals(0, jsonBatches.get(0).get(1).get(Constants.DORIS_DELETE_SIGN).asInt());
+        assertEquals("new", jsonBatches.get(1).get(0).get("note").asText());
+    }
+
+    @Test
+    void missingDeleteKeyStillPreventsReordering() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        submit(table("orders"), row(1, "before"), delete(Collections.singletonMap("note", "unknown")), row(2, "after"));
+        writer.drain();
+        assertEquals(Arrays.asList(1, 1, 1), sizes);
+        assertEquals(1, jsonBatches.get(1).get(0).get(Constants.DORIS_DELETE_SIGN).asInt());
     }
 
     @Test

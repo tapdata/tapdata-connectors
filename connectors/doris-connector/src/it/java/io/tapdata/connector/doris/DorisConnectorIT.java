@@ -6,6 +6,7 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
+import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
@@ -273,7 +274,9 @@ public class DorisConnectorIT extends ConnectorIT {
                         results.incrementAndGet();
                         long inserts = events.stream().filter(TapInsertRecordEvent.class::isInstance).count();
                         assertEquals(inserts, result.getInsertedCount());
-                        assertEquals(events.size() - inserts, result.getModifiedCount());
+                        long deletes = events.stream().filter(TapDeleteRecordEvent.class::isInstance).count();
+                        assertEquals(deletes, result.getRemovedCount());
+                        assertEquals(events.size() - inserts - deletes, result.getModifiedCount());
                     });
             assertEquals(1, notifications.get());
         }
@@ -564,6 +567,130 @@ public class DorisConnectorIT extends ConnectorIT {
                 gate.release();
             }
             assertTrue(offsets.isEmpty());
+        }
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_replay_unconfirmed_deletes_after_stopping_before_reinsert() throws Throwable {
+        TapTable table = seeded("replay_delete");
+        String endpoint = context.getConfig().getString("dorisHttp");
+        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            int pauseAt = attempt == 0 ? 2 : Integer.MAX_VALUE;
+            try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId(), pauseAt)) {
+                try (Target target = new Target(context.getConfig(), gate.address(), offsets::add, "disk")) {
+                    for (long id = 1; id <= 10; id++) {
+                        Map<String, Object> before = new LinkedHashMap<>();
+                        before.put("id", id);
+                        before.put("c1", "a");
+                        before.put("c2", "b");
+                        before.put("keep_v", "keep-" + id);
+                        Map<String, Object> after = new LinkedHashMap<>(before);
+                        after.put("c1", "reinsert-" + id);
+                        after.put("keep_v", null);
+                        TapRecordEvent delete = new TapDeleteRecordEvent().init().before(before);
+                        TapRecordEvent insert = new TapInsertRecordEvent().init().after(after);
+                        tag(delete, id * 2 - 1);
+                        tag(insert, id * 2);
+                        target.write(table, Arrays.asList(delete, insert));
+                    }
+                    target.control(20);
+                    if (attempt == 0) {
+                        assertTrue(gate.awaitBlocked());
+                        assertTrue(offsets.isEmpty());
+                        try (Statement st = sql.createStatement();
+                             ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + table.getId())) {
+                            assertTrue(rs.next());
+                            assertEquals(0, rs.getInt(1));
+                        }
+                    } else {
+                        assertOffset(offsets, 20);
+                    }
+                } finally {
+                    gate.release();
+                }
+                assertTrue(offsets.isEmpty());
+                assertEquals(2, gate.requests(table.getId()));
+            }
+        }
+        try (Statement st = sql.createStatement();
+             ResultSet rs = st.executeQuery("SELECT id,c1,c2,keep_v FROM " + table.getId() + " ORDER BY id")) {
+            for (int id = 1; id <= 10; id++) {
+                assertTrue(rs.next());
+                assertEquals(id, rs.getLong(1));
+                assertEquals("reinsert-" + id, rs.getString(2));
+                assertEquals("b", rs.getString(3));
+                assertNull(rs.getString(4));
+            }
+            assertFalse(rs.next());
+        }
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_batch_deletes_and_reinsert_only_after_the_delete_is_visible() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            TapTable table = seeded("del_" + mode, true, false);
+            BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+            String endpoint = context.getConfig().getString("dorisHttp");
+            try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId(), 4).captureAttempts();
+                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
+                int position = 0;
+                for (int i = 1; i <= 24; i++) {
+                    String key = "k-" + i;
+                    for (int round = 1; round <= 2; round++) {
+                        Map<String, Object> row = new LinkedHashMap<>();
+                        row.put("id", key);
+                        row.put("c1", "insert-" + round);
+                        row.put("c2", "value-" + round);
+                        List<TapRecordEvent> events = new ArrayList<>();
+                        events.add(new TapInsertRecordEvent().init().after(row));
+                        events.add(keyedUpdate(key, "c1", "update-" + round));
+                        if (round == 1 || i % 2 == 0) {
+                            events.add(new TapDeleteRecordEvent().init().before(Collections.singletonMap("id", key)));
+                        }
+                        for (TapRecordEvent event : events) tag(event, ++position);
+                        target.write(table, events);
+                    }
+                }
+                target.control(position);
+                try {
+                    assertTrue(gate.awaitBlocked());
+                    assertTrue(offsets.isEmpty());
+                    try (Statement st = sql.createStatement();
+                         ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + table.getId() + " WHERE id LIKE 'k-%'")) {
+                        assertTrue(rs.next());
+                        assertEquals(0, rs.getInt(1));
+                    }
+                } finally {
+                    gate.release();
+                }
+                assertOffset(offsets, position);
+                assertTrue(offsets.isEmpty());
+                assertEquals(6, gate.requests(table.getId()));
+                ObjectMapper mapper = new ObjectMapper();
+                for (int i = 0; i < 6; i++) {
+                    Set<String> keys = new HashSet<>();
+                    for (com.fasterxml.jackson.databind.JsonNode row : mapper.readTree(gate.body(i))) {
+                        assertTrue(keys.add(row.get("id").asText()));
+                        assertEquals(i % 3 == 2 ? 1 : 0, row.get("__DORIS_DELETE_SIGN__").asInt());
+                    }
+                    for (int n = 1; n <= 24; n++) assertEquals(i != 5 || n % 2 == 0, keys.remove("k-" + n));
+                    assertTrue(keys.isEmpty());
+                }
+                try (Statement st = sql.createStatement();
+                     ResultSet rs = st.executeQuery("SELECT id,c1,c2 FROM " + table.getId() + " WHERE id LIKE 'k-%'")) {
+                    Set<String> remaining = new HashSet<>();
+                    while (rs.next()) {
+                        assertTrue(remaining.add(rs.getString(1)));
+                        assertEquals("update-2", rs.getString(2));
+                        assertEquals("value-2", rs.getString(3));
+                    }
+                    for (int i = 1; i <= 24; i += 2) assertTrue(remaining.remove("k-" + i));
+                    assertTrue(remaining.isEmpty());
+                }
+            }
         }
     }
 

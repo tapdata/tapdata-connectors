@@ -1,5 +1,6 @@
 package io.tapdata.connector.doris.streamload;
 
+import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
@@ -27,20 +28,23 @@ final class DorisRowKey {
     static Object capture(TapRecordEvent event, DorisWriteSchema schema) {
         if (event.getTableId() != null && !event.getTableId().equals(schema.tableId)) return null;
         Map<String, Object> before = null;
-        Map<String, Object> after;
+        Map<String, Object> keyImage;
         if (event instanceof TapInsertRecordEvent) {
-            after = ((TapInsertRecordEvent) event).getAfter();
+            keyImage = ((TapInsertRecordEvent) event).getAfter();
+        } else if (event instanceof TapDeleteRecordEvent) {
+            keyImage = ((TapDeleteRecordEvent) event).getBefore();
         } else if (event instanceof TapUpdateRecordEvent) {
             before = ((TapUpdateRecordEvent) event).getBefore();
-            after = ((TapUpdateRecordEvent) event).getAfter();
+            keyImage = ((TapUpdateRecordEvent) event).getAfter();
             if (before == null) return null;
         } else {
             return null;
         }
+        if (keyImage == null) return null;
         List<String> keys = schema.keys();
         List<Object> tuple = keys.size() > 1 ? new ArrayList<>(keys.size()) : null;
         for (String key : keys) {
-            Object value = normalize(after.get(key));
+            Object value = normalize(keyImage.get(key));
             if (value == null || (before != null && !value.equals(normalize(before.get(key))))) return null;
             if (tuple == null) return value;
             tuple.add(value);
