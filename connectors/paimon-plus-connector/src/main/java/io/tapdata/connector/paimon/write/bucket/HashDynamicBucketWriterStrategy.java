@@ -40,7 +40,7 @@ public final class HashDynamicBucketWriterStrategy extends AbstractPaimonBucketW
         int bucket =
                 stopScope.call("assign hash bucket", () -> assigner.assign(
                         extractor.partition(row), extractor.trimmedPrimaryKey(row).hashCode()));
-        stopScope.run("write assigned hash row", () -> delegate.write(row, bucket));
+        stopScope.run("write assigned hash row", () -> emitToNativeWriter(row, bucket));
     }
 
     @Override

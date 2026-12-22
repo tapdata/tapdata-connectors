@@ -1,5 +1,7 @@
 package io.tapdata.connector.paimon.service;
 
+import io.tapdata.connector.paimon.metrics.MetricsGuard;
+
 import io.tapdata.connector.paimon.util.PaimonFailures;
 import io.tapdata.connector.paimon.write.PaimonCompactionLifecycle;
 import java.util.LinkedHashMap;
@@ -41,7 +43,11 @@ public final class PaimonStopController {
         synchronized (gate) {
             if (recoveryThread != Thread.currentThread()) { throw new IllegalStateException("Foreign reclaimer"); }
             recoveryThread = null;
-            if (released) { PaimonStopResources.release(this); resourceRoot = null; }
+            if (released) {
+                PaimonStopResources.release(this);
+                resourceRoot = null;
+                finalAttempt = null;
+            }
         }
     }
 
@@ -62,7 +68,24 @@ public final class PaimonStopController {
     volatile boolean startLogged;
     volatile boolean businessDrained;
     final java.util.concurrent.atomic.AtomicBoolean terminalLogged = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile java.util.function.Consumer<Terminal> terminalListener;
     private volatile Terminal terminal;
+
+    public void onTerminal(java.util.function.Consumer<Terminal> listener) {
+        synchronized (gate) {
+            if (!finished) { terminalListener = listener; }
+        }
+    }
+
+    private void signalTerminal() {
+        completed.countDown();
+        java.util.function.Consumer<Terminal> listener = terminalListener;
+        if (listener != null) {
+            try { listener.accept(terminal); }
+            catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
+            finally { terminalListener = null; }
+        }
+    }
     public Terminal terminal() { return terminal; }
 
     public PaimonStopController(String owner, long totalSeconds, long finalSeconds, long graceSeconds) {
@@ -258,13 +281,15 @@ public final class PaimonStopController {
         }
         // 强引用登记先于 finished/countDown；ConcurrentHashMap 操作不调用原生 IO。
         PaimonStopResources.retain(this, this.resourceRoot == null ? resourceRoot : this.resourceRoot);
+        boolean notifyWinner = false;
         synchronized (gate) {
             if (!finished) {
                 terminal = new Terminal(progress, failure, true, now() - startedNanos, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
                 finished = true;
+                notifyWinner = true;
             }
         }
-        completed.countDown();
+        if (notifyWinner) { signalTerminal(); }
     }
 
     public void complete(Throwable cause) {
@@ -273,9 +298,15 @@ public final class PaimonStopController {
             if (finished || frozen) { return; }
             if (failure == null) { failure = cause; }
             terminal = new Terminal(progress, failure, false, now() - startedNanos, discardedTables, actions.values().toString(), diagnosticsLocked(), timeout != null);
+            // Immutable diagnostics retain the final attempt identity after physical cleanup.
+            if (finalAttempt != null && (finalAttempt.lifecycle == null || finalAttempt.terminated
+                    || Boolean.TRUE.equals(finalAttempt.executorTerminated))) {
+                finalAttempt = null;
+            }
             finished = true;
         }
-        completed.countDown();
+        // Losers returned under gate. Only the winner reaches the lock-free notification.
+        signalTerminal();
     }
 
     /** 终态字段一次发布；迟到 worker 不能把 FAILED_RETAINED 改写为正常退出。 */
@@ -345,6 +376,7 @@ public final class PaimonStopController {
         }
         public void markPrepareReturned() { prepareReturned = true; }
         public boolean cancelRequested() { return decision == Decision.CANCEL_REQUESTED; }
+        public boolean hasInitialPrepareBudget() { return allowance > 0; }
         public boolean permitsPrepare() { return allowance > 0 && !cancelRequested() && !owner.isRetained(); }
         public boolean belongsTo(PaimonCompactionLifecycle value) { return lifecycle == value; }
         public String identity() { return owner.owner + ':' + table + ':' + identifier; }

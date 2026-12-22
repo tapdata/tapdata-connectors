@@ -108,6 +108,22 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
         doWrite(Objects.requireNonNull(row, "row"));
     }
 
+    // Serialized by the existing per-table writer lock. Count native calls, including rows
+    // filtered inside TableWriteImpl and synthetic deletes emitted by GlobalIndexAssigner.
+    private long nativeCalls;
+
+    public final long emittedRows() { return nativeCalls; }
+
+    protected final void emitToNativeWriter(InternalRow row) throws Exception {
+        nativeCalls++;
+        delegate.write(row);
+    }
+
+    protected final void emitToNativeWriter(InternalRow row, int bucket) throws Exception {
+        nativeCalls++;
+        delegate.write(row, bucket);
+    }
+
     protected abstract void doWrite(InternalRow row) throws Exception;
 
     @Override

@@ -40,6 +40,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -105,7 +106,8 @@ class PaimonServiceIncompleteCleanupTest {
                     eq("default.orders"), eq("orders"), same(runtimeTable), anyString(), anyString(), anyLong(),
                     any(PaimonTableWriteContext.CommitStateStore.class),
                     any(io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterRuntimeFactory.class),
-                    any(PaimonWriteSemanticContract.class), any(PaimonStopResources.Scope.class));
+                    any(PaimonWriteSemanticContract.class), any(PaimonStopResources.Scope.class),
+                    isNull()); // startForTest publishes the lifecycle without starting metrics.
             factory.when(creation).thenThrow(incomplete);
 
             assertSame(incomplete, assertThrows(Exception.class, () -> service.writeRecords(

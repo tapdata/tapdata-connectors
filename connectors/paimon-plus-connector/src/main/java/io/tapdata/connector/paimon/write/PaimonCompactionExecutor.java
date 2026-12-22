@@ -1,6 +1,12 @@
 package io.tapdata.connector.paimon.write;
 
+import io.tapdata.connector.paimon.metrics.CompactionOutcome;
+import io.tapdata.connector.paimon.metrics.MetricsGuard;
+import io.tapdata.connector.paimon.metrics.PaimonCompactionObserver;
+
 import org.apache.paimon.compact.CompactTask;
+import org.apache.paimon.compact.CompactResult;
+import org.apache.paimon.io.DataFileMeta;
 import io.tapdata.connector.paimon.service.PaimonStopController.FinalAttempt;
 import java.util.ArrayList;
 
@@ -22,11 +28,14 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Paimon 1.3.2 Compaction 的唯一执行器：任务结果由原生 Future 消费，控制失败保存首个证据。 */
 public final class PaimonCompactionExecutor extends AbstractExecutorService {
     private static final ThreadGroup THREAD_GROUP = stableThreadGroup();
     private final ThreadPoolExecutor delegate;
+    private volatile PaimonCompactionObserver observer;
+    private long nextTaskId;
     private final Object controlLock = new Object();
     private Throwable controlFailure;
     private boolean sealed;
@@ -48,6 +57,7 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
     }
 
     public void cancelForStop(FinalAttempt attempt) {
+        List<Runnable> drained;
         synchronized (controlLock) {
             if (finalAttempt != attempt || !attempt.cancelRequested()) {
                 throw new IllegalArgumentException("Unauthorised Compaction cancellation");
@@ -55,11 +65,15 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
             sealed = true;
             // 已入队和正在运行的任务都登记在 outstanding；cancel/isDone 不证明实际退场。
             for (GuardedFuture<?> future : new ArrayList<>(outstanding)) { future.cancelForStop(attempt); }
-            for (Runnable queued : delegate.shutdownNow()) {
+            drained = delegate.shutdownNow();
+            for (Runnable queued : drained) {
                 GuardedFuture<?> future = (GuardedFuture<?>) queued;
                 future.cancelForStop(attempt);
                 outstanding.remove(future); // 已移出队列，且不会开始 run。
             }
+        }
+        for (Runnable queued : drained) {
+            ((GuardedFuture<?>) queued).state.finish(CompactionOutcome.CANCELLED_BEFORE_START);
         }
     }
 
@@ -74,6 +88,11 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
 
 
     public PaimonCompactionExecutor(String tableKey) {
+        this(tableKey, PaimonCompactionObserver.NOOP);
+    }
+
+    public PaimonCompactionExecutor(String tableKey, PaimonCompactionObserver observer) {
+        this.observer = observer == null ? PaimonCompactionObserver.NOOP : observer;
         ClassLoader contextLoader = Thread.currentThread().getContextClassLoader();
         delegate = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
                 new LinkedBlockingQueue<>(), runnable -> {
@@ -82,7 +101,11 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
                     thread.setContextClassLoader(contextLoader);
                     thread.setDaemon(true);
                     return thread;
-                });
+                }) {
+            @Override protected void terminated() {
+                PaimonCompactionExecutor.this.observer = PaimonCompactionObserver.NOOP;
+            }
+        };
     }
 
     @Override
@@ -107,32 +130,46 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
                 recordControlFailure(failure);
                 throw failure;
             }
-            TaskState state = new TaskState();
+            TaskState state = new TaskState(++nextTaskId);
             GuardedFuture<T> future = new GuardedFuture<>(() -> {
                 try {
+                    state.started();
                     T result = task.call();
                     if (Thread.currentThread().isInterrupted() && state.cancelOwner == null) {
                         throw new InterruptedException("Paimon Compaction worker interrupted");
                     }
+                    state.capture(result);
+                    state.outcome = CompactionOutcome.COMPLETED;
                     return result;
                 } catch (Exception | Error failure) {
+                    state.failure = failure;
                     if (state.cancelOwner != null) {
                         // FutureTask 取消后会丢弃 callable 的结果；迟到 Error/独立 IO 必须另存审计证据。
                         if (!onlyExpectedInterruption(failure)) { recordControlFailure(failure); }
+                        else { state.outcome = CompactionOutcome.STOP_AUTHORIZED_CANCELLATION; }
                         throw failure;
                     }
                     if (controlCause(failure) != null || Thread.currentThread().isInterrupted()) {
                         recordControlFailure(failure);
                         throw failure;
                     }
+                    state.outcome = CompactionOutcome.NATIVE_TASK_FAILURE;
                     throw new NativeCompactionFailure(failure);
                 }
             }, state);
             outstanding.add(future);
             try {
+                state.submitted();
                 delegate.execute(future);
-            } catch (RejectedExecutionException failure) {
-                outstanding.remove(future);
+            } catch (RuntimeException | Error failure) {
+                MetricsGuard.nonFatal(failure);
+                // A factory can fail before a worker exists. Claim only a task that run()
+                // has not already taken, even if execute threw after enqueueing it.
+                if (future.claimed.compareAndSet(false, true)) {
+                    delegate.remove(future);
+                    outstanding.remove(future);
+                    state.rollback();
+                }
                 recordControlFailure(failure);
                 throw failure;
             }
@@ -199,25 +236,99 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
         return true;
     }
 
-    private static final class TaskState {
+    private final class TaskState {
+        // shutdownNow can terminate the delegate before its drained callbacks run.
+        private PaimonCompactionObserver taskObserver = observer;
+        final long id;
+        Object handle;
+        long start;
+        boolean entered;
+        Throwable failure;
+        int before, after;
+        long input, output;
+
+        // Snapshot while the worker still owns the result. Future.get may merge its lists.
+        void capture(Object value) {
+            if (taskObserver == PaimonCompactionObserver.NOOP || !(value instanceof CompactResult)) { return; }
+            try {
+                CompactResult result = (CompactResult) value;
+                long in = 0, out = 0;
+                for (DataFileMeta file : result.before()) { in += file.fileSize(); }
+                for (DataFileMeta file : result.after()) { out += file.fileSize(); }
+                before = result.before().size();
+                after = result.after().size();
+                input = in;
+                output = out;
+            } catch (Throwable failure) {
+                MetricsGuard.nonFatal(failure);
+                try { taskObserver.onCaptureFailed(handle); }
+                catch (Throwable ignored) { MetricsGuard.nonFatal(ignored); }
+            }
+        }
+        CompactionOutcome outcome = CompactionOutcome.CONTROL_FAILURE;
+
+        TaskState(long id) { this.id = id; }
+
+        void submitted() {
+            try { handle = taskObserver.onSubmitted(id, System.nanoTime()); }
+            catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
+        }
+
+        void rollback() {
+            try { taskObserver.onSubmissionRolledBack(id, handle); }
+            catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
+            finally { taskObserver = PaimonCompactionObserver.NOOP; }
+        }
+
+        void started() {
+            start = System.nanoTime();
+            entered = true;
+            try { taskObserver.onStarted(id, handle, start); }
+            catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
+        }
+
+        void finish(CompactionOutcome result) {
+            long end = System.nanoTime();
+            try {
+                taskObserver.onTerminal(id, handle, result, end, entered ? TimeUnit.NANOSECONDS.toMillis(end - start) : 0,
+                        before, after, input, output, failure == null ? null : failure.getClass().getName(),
+                        failure instanceof java.io.IOException ? "io_failure" : null);
+            } catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
+            finally { taskObserver = PaimonCompactionObserver.NOOP; }
+        }
+
         volatile FinalAttempt cancelOwner;
         volatile Thread runner;
     }
 
     private final class GuardedFuture<T> extends FutureTask<T> {
         private final TaskState state;
+        private final AtomicBoolean claimed = new AtomicBoolean();
         private GuardedFuture(Callable<T> callable, TaskState state) { super(callable); this.state = state; }
         @Override public void run() {
+            if (!claimed.compareAndSet(false, true)) { return; }
             state.runner = Thread.currentThread();
             try { super.run(); }
             finally {
                 state.runner = null;
                 synchronized (controlLock) { outstanding.remove(this); }
+                // A dequeued future can skip its Callable entirely. The handle's prior state
+                // determines which counter to release, even if STOP already froze the registry.
+                CompactionOutcome outcome = state.outcome;
+                if (!state.entered) {
+                    outcome = CompactionOutcome.CANCELLED_BEFORE_START;
+                } else if (state.cancelOwner != null && outcome != CompactionOutcome.CONTROL_FAILURE) {
+                    outcome = state.cancelOwner.hasInitialPrepareBudget()
+                            ? CompactionOutcome.STOP_AUTHORIZED_CANCELLATION
+                            : CompactionOutcome.FINAL_BUDGET_EXHAUSTED;
+                }
+                state.finish(outcome);
             }
         }
         private void cancelForStop(FinalAttempt attempt) {
             if (isDone()) { return; }
-            if (state.runner != null && state.runner.isInterrupted()) {
+            Thread runner = state.runner;
+            if (runner != null && runner.isInterrupted()) {
                 recordControlFailure(new InterruptedException("Worker was interrupted before controlled cancellation"));
             }
             state.cancelOwner = attempt;

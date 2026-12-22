@@ -112,7 +112,7 @@ public final class KeyDynamicBucketWriterStrategy extends AbstractPaimonBucketWr
                 // trusts the configured rowkind field, so keep both representations consistent.
                 PaimonRowKindField.apply(
                         writeSemanticContract(), emitted.row, emitted.row.getRowKind());
-                stopScope.run("write global index emission", () -> delegate.write(emitted.row, emitted.bucket));
+                stopScope.run("write global index emission", () -> emitToNativeWriter(emitted.row, emitted.bucket));
             }
         } finally {
             emittedRows.clear();

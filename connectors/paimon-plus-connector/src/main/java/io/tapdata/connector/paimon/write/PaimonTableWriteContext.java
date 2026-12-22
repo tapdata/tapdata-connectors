@@ -1,6 +1,12 @@
 package io.tapdata.connector.paimon.write;
 
+import io.tapdata.connector.paimon.metrics.PaimonTableMetricsCollector;
+import io.tapdata.connector.paimon.metrics.CommitTrigger;
+import io.tapdata.connector.paimon.metrics.FinalCompactionDecision;
+import io.tapdata.connector.paimon.metrics.NativeCommitStatus;
+
 import io.tapdata.connector.paimon.util.PaimonFailures;
+import io.tapdata.connector.paimon.write.bucket.AbstractPaimonBucketWriterStrategy;
 import io.tapdata.connector.paimon.write.bucket.DefaultPaimonBucketWriterRuntimeFactory;
 import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategy;
 
@@ -41,6 +47,18 @@ public final class PaimonTableWriteContext implements AutoCloseable {
     private final String tableName;
     private final String commitUser;
     private final PaimonBucketWriterStrategy writerStrategy;
+    private PaimonTableMetricsCollector metrics;
+
+    void attachMetrics(PaimonTableMetricsCollector collector) { metrics = collector; }
+
+    public PaimonTableMetricsCollector metrics() { return metrics; }
+
+    public long emittedRows() {
+        return writerStrategy instanceof AbstractPaimonBucketWriterStrategy
+                ? ((AbstractPaimonBucketWriterStrategy) writerStrategy).emittedRows()
+                : 0;
+    }
+
     private final PaimonTableCommitter tableCommitter;
     private final CommitStateStore commitStateStore;
     private final IOManager ioManager;
@@ -239,6 +257,18 @@ public final class PaimonTableWriteContext implements AutoCloseable {
     }
 
     public synchronized long commit() throws Exception {
+        return observedCommit(pendingCommits.isEmpty() ? CommitTrigger.SIZE : CommitTrigger.PENDING_RETRY, this::commitInternal);
+    }
+
+    private long observedCommit(CommitTrigger trigger, java.util.concurrent.Callable<Long> action) throws Exception {
+        boolean owner = metrics != null && metrics.beginCommit(trigger);
+        Throwable error = null;
+        try { return action.call(); }
+        catch (Exception | Error failure) { error = failure; throw failure; }
+        finally { if (owner) { metrics.finishCommit(error); } }
+    }
+
+    private long commitInternal() throws Exception {
         ensureOpen();
         if (!pendingCommits.isEmpty()) {
             // A previous direct attempt has an unknown outcome. Never issue another direct commit
@@ -286,7 +316,11 @@ public final class PaimonTableWriteContext implements AutoCloseable {
             // Source: paimon-core/src/main/java/org/apache/paimon/table/sink/
             // StreamTableCommit.java#commit, lines 52-62. Baseline:
             // apache/paimon@5c59e6cb01ed0b29563371f56e14fcade4597a2e.
-            stopScope.run("snapshot commit", () -> tableCommitter.commit(identifier, messages));
+            stopScope.run("snapshot commit", () -> {
+                if (metrics != null) { metrics.beforeNative(identifier, false, messages); }
+                try { tableCommitter.commit(identifier, messages); }
+                finally { if (metrics != null) { metrics.afterNative(); } }
+            });
         } catch (RuntimeException directFailure) {
             try {
                 return confirmPendingCommit();
@@ -297,12 +331,14 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                 throw recoveryFailure;
             }
         }
+        if (metrics != null) { metrics.confirmed(NativeCommitStatus.DIRECT_CONFIRMED); }
         return completeConfirmedPending(new LinkedHashMap<>(pendingCommits));
     }
 
     public synchronized long retryPendingCommit() throws Exception {
         ensureOpen();
-        return confirmPendingCommit();
+        if (pendingCommits.isEmpty()) { return nextCommitIdentifier - 1L; }
+        return observedCommit(CommitTrigger.PENDING_RETRY, this::confirmPendingCommit);
     }
 
     private long confirmPendingCommit() throws Exception {
@@ -311,7 +347,14 @@ public final class PaimonTableWriteContext implements AutoCloseable {
         }
 
         Map<Long, List<CommitMessage>> snapshot = new LinkedHashMap<>(pendingCommits);
-        int committed = stopScope.call("snapshot filterAndCommit", () -> tableCommitter.filterAndCommit(snapshot));
+        int committed = stopScope.call("snapshot filterAndCommit", () -> {
+            if (metrics != null) {
+                Map.Entry<Long, List<CommitMessage>> entry = snapshot.entrySet().iterator().next();
+                metrics.beforeNative(entry.getKey(), true, entry.getValue());
+            }
+            try { return tableCommitter.filterAndCommit(snapshot); }
+            finally { if (metrics != null) { metrics.afterNative(); } }
+        });
         if (committed < 0 || committed > snapshot.size()) {
             failed = true;
             throw new IllegalStateException(
@@ -320,6 +363,10 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                             + " for "
                             + snapshot.size()
                             + " pending commits");
+        }
+        if (metrics != null) {
+            metrics.confirmed(committed == 0 ? NativeCommitStatus.FILTER_ALREADY_COMMITTED
+                    : NativeCommitStatus.FILTER_RECOMMITTED);
         }
         return completeConfirmedPending(snapshot);
     }
@@ -335,7 +382,15 @@ public final class PaimonTableWriteContext implements AutoCloseable {
         stopScope.check("publish confirmed pending");
         long confirmedNext = Math.max(nextCommitIdentifier, lastIdentifier + 1L);
         try {
-            stopScope.run("save commit identity", () -> commitStateStore.save(confirmedNext));
+            stopScope.run("save commit identity", () -> {
+                boolean saved = false;
+                try {
+                    commitStateStore.save(confirmedNext);
+                    saved = true;
+                } finally {
+                    if (metrics != null) { metrics.stateSaved(saved); }
+                }
+            });
             stopScope.controller().publish("publish confirmed pending", () -> {
                 pendingCommits.clear(); nextCommitIdentifier = confirmedNext; return null;
             });
@@ -376,6 +431,8 @@ public final class PaimonTableWriteContext implements AutoCloseable {
         PaimonStopController.FinalAttempt attempt = null;
         List<CommitMessage> messages = null;
         boolean hasFinalCompaction = false;
+        boolean finalAdmitted = false;
+        long finalIdentifier = nextCommitIdentifier;
         try {
             if (finalizeCompaction && !controller.isRecoveryThread()) {
                 if (failed || !pendingCommits.isEmpty()) {
@@ -438,6 +495,7 @@ public final class PaimonTableWriteContext implements AutoCloseable {
             compactionLifecycle.auditControlFailure();
             if (attempt != null && failure == null && !discarded && hasFinalCompaction) {
                 if (controller.admitFinalCommit(attempt)) {
+                    finalAdmitted = true;
                     if (nextCommitIdentifier == Long.MAX_VALUE) {
                         throw new IllegalStateException("Paimon commit identifier is exhausted for " + tableKey);
                     }
@@ -446,7 +504,8 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                     controller.publish("retain final pending", () -> {
                         pendingCommits.put(nextCommitIdentifier, prepared); return null;
                     });
-                    commitPrepared(nextCommitIdentifier, messages);
+                    observedCommit(CommitTrigger.FINAL_COMPACTION,
+                            () -> commitPrepared(nextCommitIdentifier, prepared));
                 } else {
                     observe(progress::compactionCancellationRequested);
                     attempt.requestCancellation();
@@ -456,6 +515,12 @@ public final class PaimonTableWriteContext implements AutoCloseable {
         } catch (Exception | Error caught) {
             interrupted |= caught instanceof InterruptedException;
             failure = appendFailure(failure, caught);
+        }
+
+        if (metrics != null && attempt != null) {
+            metrics.finalCompaction(new FinalCompactionDecision(attempt, finalIdentifier,
+                    finalAdmitted, discarded || attempt.cancelRequested() || controller.isRetained(),
+                    controller.isRetained()));
         }
 
         // shutdown/cancel/isDone 都不是删除证据；冻结后每个新清理动作都会被短门禁拒绝。
@@ -487,6 +552,7 @@ public final class PaimonTableWriteContext implements AutoCloseable {
                 observe(progress::spillClosed);
             }
             stopScope.check("publish table cleanup proof");
+            if (metrics != null) { metrics.close(); }
             cleanupComplete = true;
             stopScope.completed();
         } catch (Exception | Error caught) {

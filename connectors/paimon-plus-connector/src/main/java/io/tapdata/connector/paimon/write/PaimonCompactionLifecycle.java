@@ -1,5 +1,7 @@
 package io.tapdata.connector.paimon.write;
 
+import io.tapdata.connector.paimon.metrics.PaimonCompactionObserver;
+
 import java.util.Objects;
 import io.tapdata.connector.paimon.service.PaimonStopController;
 import java.util.concurrent.ExecutorService;
@@ -13,6 +15,11 @@ public final class PaimonCompactionLifecycle {
 
     public static PaimonCompactionLifecycle forTable(String tableKey) {
         return new PaimonCompactionLifecycle(new PaimonCompactionExecutor(Objects.requireNonNull(tableKey)));
+    }
+
+    public static PaimonCompactionLifecycle forTable(String tableKey, PaimonCompactionObserver observer) {
+        return new PaimonCompactionLifecycle(
+                new PaimonCompactionExecutor(Objects.requireNonNull(tableKey), observer));
     }
 
     /** 仅供没有异步生产者的直接测试策略；生产 Factory 始终持有真实 executor。 */
