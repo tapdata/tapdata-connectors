@@ -37,7 +37,7 @@ final class DorisBatchPlanner {
         boolean updates = true;
         for (TapRecordEvent event : input) {
             updates &= event instanceof TapUpdateRecordEvent;
-            Set<String> columns = DorisStreamLoader.getDataColumns(event);
+            Set<String> columns = DorisStreamLoader.getDataColumns(event, table);
             if (previous != null && !previous.equals(columns)) {
                 stats.switches++;
                 if (seen == null) {
@@ -65,12 +65,10 @@ final class DorisBatchPlanner {
         Map<Set<String>, List<TapRecordEvent>> groups = new LinkedHashMap<>();
         for (TapRecordEvent event : input) {
             TapUpdateRecordEvent update = (TapUpdateRecordEvent) event;
-            Map<String, Object> after = update.getAfter();
-            Long id = integer(after.get(key));
-            if (id == null || update.getBefore() == null || !id.equals(integer(update.getBefore().get(key)))
-                    || !ids.add(id) || !table.getNameFieldMap().keySet().containsAll(after.keySet())
+            Long id = stableUpdateKey(update, key);
+            if (id == null || !ids.add(id)
                     || (event.getTableId() != null && !table.getId().equals(event.getTableId()))) return input;
-            groups.computeIfAbsent(after.keySet(), ignored -> new ArrayList<>()).add(event);
+            groups.computeIfAbsent(DorisStreamLoader.getDataColumns(event, table), ignored -> new ArrayList<>()).add(event);
         }
 
         // Never cache this across calls. DDL may have changed the physical model or key.
@@ -96,12 +94,15 @@ final class DorisBatchPlanner {
         if (event instanceof TapInsertRecordEvent) return integer(((TapInsertRecordEvent) event).getAfter().get(key));
         if (event instanceof TapDeleteRecordEvent) return integer(((TapDeleteRecordEvent) event).getBefore().get(key));
         if (!(event instanceof TapUpdateRecordEvent)) return null;
-        TapUpdateRecordEvent update = (TapUpdateRecordEvent) event;
+        return stableUpdateKey((TapUpdateRecordEvent) event, key);
+    }
+
+    static Long stableUpdateKey(TapUpdateRecordEvent update, String key) {
         Long id = integer(update.getAfter().get(key));
         return id != null && update.getBefore() != null && id.equals(integer(update.getBefore().get(key))) ? id : null;
     }
 
-    private static Long integer(Object value) {
+    static Long integer(Object value) {
         if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte) {
             return ((Number) value).longValue();
         }

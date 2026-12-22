@@ -1,5 +1,6 @@
 package io.tapdata.connector.doris.streamload;
 
+import io.tapdata.entity.logger.Log;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpPut;
 import org.apache.http.client.protocol.HttpClientContext;
@@ -13,6 +14,7 @@ import java.util.*;
 import java.util.concurrent.*;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
 
 class StreamLoadRedirectTest {
     private static final byte[] DATA = "[{\"id\":1}]".getBytes(StandardCharsets.UTF_8);
@@ -26,7 +28,7 @@ class StreamLoadRedirectTest {
     @Test
     void diskSlicesReplayTheSameJsonAfterRedirect() throws Exception {
         for (int status : new int[]{307, 308}) {
-            try (DorisWindowFile window = new DorisWindowFile();
+            try (DorisWindowFile window = new DorisWindowFile(mock(Log.class));
                  ScriptServer server = new ScriptServer(status, true, 0);
                  CloseableHttpClient client = new HttpUtil().getHttpClient()) {
                 DorisWindowFile.Part part = window.new Part(new JsonSerializer());
@@ -53,7 +55,7 @@ class StreamLoadRedirectTest {
     @Test
     void diskCsvDoesNotRetainRowArraysOrReadAfterClose() throws Exception {
         DorisWindowFile.Part part;
-        try (DorisWindowFile window = new DorisWindowFile()) {
+        try (DorisWindowFile window = new DorisWindowFile(mock(Log.class))) {
             CsvSerializer serializer = new CsvSerializer();
             part = window.new Part(serializer);
             byte[] data = new byte[70000];
@@ -243,11 +245,10 @@ class StreamLoadRedirectTest {
                 new org.apache.http.ProtocolException("Content-Length header already present"));
         org.mockito.Mockito.when(client.execute(org.mockito.ArgumentMatchers.any(org.apache.http.client.methods.HttpUriRequest.class),
                 org.mockito.ArgumentMatchers.any(org.apache.http.protocol.HttpContext.class))).thenThrow(protocol);
-        DorisStreamLoader loader = new DorisStreamLoader(jdbc, client);
+        DorisStreamLoader loader = new DorisStreamLoader(jdbc, client, mock(Log.class));
         io.tapdata.entity.schema.TapTable table = org.mockito.Mockito.mock(io.tapdata.entity.schema.TapTable.class);
         org.mockito.Mockito.when(table.getId()).thenReturn("t");
         org.mockito.Mockito.when(table.getNameFieldMap()).thenReturn(new java.util.LinkedHashMap<>());
-        org.springframework.test.util.ReflectionTestUtils.setField(loader, "tapTable", table);
         org.springframework.test.util.ReflectionTestUtils.setField(loader, "dataColumns",
                 new java.util.concurrent.atomic.AtomicReference<>(Collections.emptySet()));
         DorisBatch stream = (DorisBatch) org.springframework.test.util.ReflectionTestUtils.getField(loader, "recordStream");

@@ -6,6 +6,7 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.logger.TapLog;
@@ -270,7 +271,9 @@ public class DorisConnectorIT extends ConnectorIT {
                     events, table, result -> {
                         notifications.incrementAndGet();
                         results.incrementAndGet();
-                        assertEquals(events.size(), result.getModifiedCount());
+                        long inserts = events.stream().filter(TapInsertRecordEvent.class::isInstance).count();
+                        assertEquals(inserts, result.getInsertedCount());
+                        assertEquals(events.size() - inserts, result.getModifiedCount());
                     });
             assertEquals(1, notifications.get());
         }
@@ -561,6 +564,113 @@ public class DorisConnectorIT extends ConnectorIT {
                 gate.release();
             }
             assertTrue(offsets.isEmpty());
+        }
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_schedule_repeated_inserts_in_order_before_acknowledging() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            TapTable table = seeded("repeat_" + mode, true, false);
+            BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+            String endpoint = context.getConfig().getString("dorisHttp");
+            try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId(), 7).captureAttempts();
+                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
+                Map<String, List<String>> expected = new LinkedHashMap<>();
+                int position = 0;
+                for (String key : Arrays.asList("1", "2", "3")) {
+                    String pattern = key.equals("2") ? "IUIUUUU" : "IUUUU";
+                    List<String> history = new ArrayList<>();
+                    expected.put(key, history);
+                    for (int step = 0; step < pattern.length(); step++) {
+                        String value = key + "-" + step;
+                        history.add(value);
+                        TapRecordEvent event;
+                        if (pattern.charAt(step) == 'I') {
+                            Map<String, Object> row = new LinkedHashMap<>();
+                            row.put("id", key);
+                            row.put("c1", value);
+                            row.put("c2", "from-" + value);
+                            event = new TapInsertRecordEvent().init().after(row);
+                        } else {
+                            event = keyedUpdate(key, "c1", value);
+                        }
+                        tag(event, ++position);
+                        target.write(table, Collections.singletonList(event));
+                    }
+                }
+                target.control(position);
+                try {
+                    assertTrue(gate.awaitBlocked());
+                    assertTrue(offsets.isEmpty());
+                } finally {
+                    gate.release();
+                }
+                assertOffset(offsets, position);
+                assertTrue(offsets.isEmpty());
+                assertEquals(7, gate.requests(table.getId()));
+                ObjectMapper mapper = new ObjectMapper();
+                Map<String, List<String>> actual = new LinkedHashMap<>();
+                for (int i = 0; i < 7; i++) {
+                    Set<String> seen = new HashSet<>();
+                    for (com.fasterxml.jackson.databind.JsonNode row : mapper.readTree(gate.body(i))) {
+                        String key = row.get("id").asText();
+                        assertTrue(seen.add(key));
+                        actual.computeIfAbsent(key, ignored -> new ArrayList<>()).add(row.get("c1").asText());
+                    }
+                }
+                assertEquals(expected, actual);
+                try (Statement s = sql.createStatement();
+                     ResultSet rs = s.executeQuery("SELECT id,c1,c2,keep_v FROM " + table.getId()
+                             + " WHERE id IN ('1','2','3') ORDER BY id")) {
+                    for (String key : expected.keySet()) {
+                        assertTrue(rs.next());
+                        assertEquals(key, rs.getString(1));
+                        assertEquals(key + (key.equals("2") ? "-6" : "-4"), rs.getString(2));
+                        assertEquals("from-" + key + (key.equals("2") ? "-2" : "-0"), rs.getString(3));
+                        assertEquals("keep-" + key, rs.getString(4));
+                    }
+                    assertFalse(rs.next());
+                }
+            }
+        }
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_plan_hot_keys_preserving_nulls_omissions_and_offsets() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            TapTable table = seeded("hot_" + mode, true, false);
+            BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+            try (StreamLoadGate gate = gate(null);
+                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
+                int position = 0;
+                for (int i = 1; i <= 10; i++) {
+                    String id = String.valueOf(i);
+                    List<TapRecordEvent> events = new ArrayList<>();
+                    events.add(keyedUpdate(id, "c1", "first-" + i));
+                    events.add(keyedUpdate(id, "c2", "before"));
+                    events.add(keyedUpdate(id, "c2", i % 2 == 0 ? null : "last-" + i));
+                    for (TapRecordEvent event : events) tag(event, ++position);
+                    target.write(table, events);
+                }
+                target.control(position);
+                assertOffset(offsets, position);
+                assertTrue(offsets.isEmpty());
+                assertEquals(3, gate.requests(table.getId()));
+                try (Statement s = sql.createStatement();
+                     ResultSet rs = s.executeQuery("SELECT id,c1,c2,keep_v FROM " + table.getId()
+                             + " ORDER BY CAST(id AS BIGINT)")) {
+                    for (int i = 1; i <= 10; i++) {
+                        assertTrue(rs.next());
+                        assertEquals(i, rs.getInt(1));
+                        assertEquals("first-" + i, rs.getString(2));
+                        assertEquals(i % 2 == 0 ? null : "last-" + i, rs.getString(3));
+                        assertEquals("keep-" + i, rs.getString(4));
+                    }
+                    assertFalse(rs.next());
+                }
+            }
         }
     }
 

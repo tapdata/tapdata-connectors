@@ -220,7 +220,7 @@ public class DorisConnector extends CommonDbConnector {
             DorisJdbcContext context = dorisJdbcContext == null ? new DorisJdbcContext(dorisConfig) : dorisJdbcContext;
             CloseableHttpClient httpClient = Boolean.TRUE.equals(dorisConfig.getUseHTTPS())
                     ? HttpUtil.generationHttpClient() : new HttpUtil().getHttpClient();
-            loader = new DorisStreamLoader(context, httpClient, writeStats, coordinator);
+            loader = new DorisStreamLoader(context, httpClient, tapLogger, writeStats, coordinator);
             dorisStreamLoaderMap.put(threadId, loader);
             return loader;
         }

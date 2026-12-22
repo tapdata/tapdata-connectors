@@ -26,6 +26,35 @@ mvn -pl connectors/doris-connector -am verify -DskipITs=false -Djacoco.skip=true
 
 单独验证串行异步合批时，将最后一个参数换成 `-Dit.test=DorisConnectorIT#should_batch_490_serial_calls_and_confirm_only_after_the_last_table`。使用上面的一次性容器时，测试完成后执行 `docker stop tap-doris-it`。
 
+## 热点主键与部分更新
+
+使用 `-Dit.test=DorisConnectorIT#should_plan_hot_keys_preserving_nulls_omissions_and_offsets` 单独运行。内存和磁盘模式各写 10 个主键，每个键依次更新 c1、c2、c2。网关应收到 3 次请求，最终只确认位置 30。独立查询校验最后一次 c2 的值（包括显式 NULL）和未传列 keep_v。
+
+在真实任务里，按任务、表和时间窗口对照 `DorisAsyncWriter` 的两条日志。记录 `partsBeforeCompact`、`partsAfterCompact` 和完成日志中的 `loads`。前两项统计规划前后的分片，最后一项包含重试和超限后的拆分请求。`columnChanges` 仍统计原始字段集合切换次数。可用 Doris 中相同表和时段的事务记录交叉核对成功提交数。
+
+单表热点回归使用 220 个独立主键，每键插入一次后更新 24 次。在同一窗口、主键可验证、各请求未超容量且无重试时，5,500 条事件应按同键顺序分成 25 次请求。停机造数后从原断点启动，先等待窗口完成再核对最终值。再次停启且不造数时检查是否有额外提交。
+
+带重复插入的回归用例是 `DorisConnectorIT#should_schedule_repeated_inserts_in_order_before_acknowledging`。三个键分别写入 5、7、5 条事件，中间的键在第一次更新后再次插入。网关逐请求核对每个键的历史，并在第 7 次请求转发前验证断点尚未确认。放行后核对最终值、保留列和唯一回调。
+
+同一窗口的 `greedyLoads` 是第一轮调度的预计请求数，`savedLoads` 是第二轮减少的请求数。第二轮仅在有机会减少请求时运行。它按每个主键尚未执行的事件数选择下一组列，只从每个键取出当前首条事件。候选方案无法减少请求时保留第一轮结果。对比不同负载时，应区分预计请求数、实际尝试次数和成功提交数。
+
+### 如何解读合批诊断
+
+按表和窗口读取异步规划及写入完成日志。指标只统计本窗口，日志不包含主键值或字段名。
+
+| 指标 | 口径 |
+|---|---|
+| `distinctKeys` | 窗口内不同主键的数量 |
+| `maxEventsPerKey` | 单个主键最多收到多少条事件 |
+| `maxEventsPerKeyAndColumns` | 按写入字段集合首次出现的顺序，列出每组中单个主键的最大事件数。只展示前 16 组，后续组仍计入下限 |
+| `lowerBoundLoads` | 各组最大值之和。同一个请求使用一组列，每个主键最多出现一次。列的先后依赖和容量约束可能使下限无法达到 |
+| `actualLoads` | 与原有 `loads` 相同，统计完成窗口中实际向 Stream Load 提交的次数，包括失败后的重试 |
+| `optimizationGap` | 实际次数减去下限。差值为 0 表示已达下限，正值不代表一定能省下这些请求 |
+| `planGap` | 规划请求数 `partsAfterCompact` 减去下限 |
+| `extraAttempts` | 实际次数减去规划请求数，包含重试和按 BE 限制重新切分的额外请求 |
+
+例如某窗口包含 100 个主键，最长主键有 39 条事件，两组列分别为 `[2,38]`。下限为 40 次，若计划和实际都为 40 次，三个差值均为 0。未能验证主键、窗口包含不同写入结构或写入模式不支持按主键调度时，无法可靠计算的数值显示为 `-1`，分组明细显示为 `NA`。单行且可提取主键时可直接得出下限 1，无需查询表结构。
+
 ## E-235 实库回归
 
 普通 IT 会验证内存和磁盘下的 VARCHAR 单主键合批及冲突顺序。真实 E-235 用例仅在显式开启时运行，要求上述独立单 BE 容器、直连本机 BE、空闲测试库及手动 Compaction 权限。请单独运行，避免低版本上限影响其他用例。以下命令仅用于新建的专用容器。

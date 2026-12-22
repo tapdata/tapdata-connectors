@@ -1,5 +1,6 @@
 package io.tapdata.connector.doris.streamload;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -11,8 +12,10 @@ import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.entity.logger.Log;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.type.TapDateTime;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import org.junit.jupiter.api.AfterEach;
@@ -20,7 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -46,8 +51,13 @@ import static org.springframework.test.util.ReflectionTestUtils.getField;
 
 @Timeout(35)
 class DorisAsyncWriterTest {
+    private final Log log = mock(Log.class);
     private final ObjectMapper json = new ObjectMapper();
     private final List<Integer> sizes = new CopyOnWriteArrayList<>();
+    private final List<String> columnHeaders = new CopyOnWriteArrayList<>();
+    private final List<JsonNode> jsonBatches = new CopyOnWriteArrayList<>();
+    private final List<String> mergeTypes = new CopyOnWriteArrayList<>();
+    private final List<String> csvRows = new CopyOnWriteArrayList<>();
     private final BlockingQueue<Long> confirmed = new LinkedBlockingQueue<>();
     private final CountDownLatch received = new CountDownLatch(1);
     private final CountDownLatch release = new CountDownLatch(1);
@@ -89,6 +99,7 @@ class DorisAsyncWriterTest {
         jdbc = mock(DorisJdbcContext.class);
         when(jdbc.getConfig()).thenReturn(config);
         TapConnectorContext node = mock(TapConnectorContext.class, RETURNS_DEEP_STUBS);
+        when(node.getLog()).thenReturn(log);
         when(node.getNodeConfig()).thenReturn(settings);
         when(node.getFlushOffsetCallback()).thenReturn(offset ->
                 confirmed.add((Long) ((TapCallbackOffset) offset).get("streamOffset")));
@@ -105,7 +116,19 @@ class DorisAsyncWriterTest {
 
     private void respond(HttpExchange request) throws IOException {
         try {
-            com.fasterxml.jackson.databind.JsonNode data = json.readTree(request.getRequestBody());
+            columnHeaders.add(request.getRequestHeaders().getFirst("columns"));
+            mergeTypes.add(request.getRequestHeaders().getFirst("merge_type"));
+            JsonNode data;
+            if ("csv".equals(request.getRequestHeaders().getFirst("format"))) {
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(request.getRequestBody(), StandardCharsets.UTF_8));
+                List<String> lines = reader.lines().collect(java.util.stream.Collectors.toList());
+                csvRows.addAll(lines);
+                data = json.valueToTree(lines);
+            } else {
+                data = json.readTree(request.getRequestBody());
+                jsonBatches.add(data);
+            }
             int rows = data.size();
             sizes.add(rows);
             arrivals.add(request.getRequestURI().getPath());
@@ -270,6 +293,280 @@ class DorisAsyncWriterTest {
 
     private static final String UNIQUE_DDL = "CREATE TABLE `orders` (\n  `id` VARCHAR(36) NOT NULL,\n  `note` STRING NULL\n"
             + ") ENGINE=OLAP\nUNIQUE KEY(`id`)\nPROPERTIES (\n\"enable_unique_key_merge_on_write\" = \"true\"\n)";
+    private static final String BIGINT_DDL = UNIQUE_DDL.replace("VARCHAR(36)", "BIGINT")
+            .replace("`note` STRING NULL", "`note` STRING NULL,\n  `state` STRING NULL");
+
+    private static TapUpdateRecordEvent update(Object id, String field) {
+        Map<String, Object> after = new LinkedHashMap<>();
+        after.put("id", id);
+        after.put(field, null);
+        TapUpdateRecordEvent event = new TapUpdateRecordEvent().init()
+                .before(Collections.singletonMap("id", id)).after(after);
+        event.setTableId("orders");
+        event.addInfo("syncStage", "CDC");
+        return event;
+    }
+
+    @Test
+    void ignoresOnlyUnserializedFieldsWhenSplittingLoads() throws Throwable {
+        TapUpdateRecordEvent extra = update(2, "note");
+        extra.getAfter().put("aux", "unmapped");
+        List<TapRecordEvent> input = Arrays.asList(update(1, "note"), extra, update(3, "note"), row(4, null));
+        assertTrue(writer.accept(input, table, result -> {}));
+        writer.drain();
+        checkProjectedLoads(extra);
+    }
+
+    @Test
+    void synchronousWriterAlsoSplitsByTargetColumns() throws Throwable {
+        TapUpdateRecordEvent extra = update(2, "note");
+        extra.getAfter().put("aux", "unmapped");
+        DorisStreamLoader loader = new DorisStreamLoader(jdbc, new HttpUtil().getHttpClient(), log);
+        try {
+            loader.writeRecord(Arrays.asList(update(1, "note"), extra, update(3, "note"), row(4, null)), table, result -> {});
+            checkProjectedLoads(extra);
+        } finally {
+            loader.shutdown();
+        }
+    }
+
+    private void checkProjectedLoads(TapUpdateRecordEvent extra) {
+        assertEquals(Arrays.asList(3, 1), sizes);
+        assertEquals(Arrays.asList("`id`,`note`,__DORIS_DELETE_SIGN__", "`id`,__DORIS_DELETE_SIGN__"), columnHeaders);
+        assertEquals("unmapped", extra.getAfter().get("aux"));
+        assertFalse(jsonBatches.get(0).get(1).has("aux"));
+        assertTrue(jsonBatches.get(0).get(1).get("note").isNull());
+        assertFalse(jsonBatches.get(1).get(0).has("note"));
+    }
+
+    @Test
+    void plansHotKeysAcrossCallsWithoutDroppingOrReorderingUpdates() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushTimeoutSeconds", 300));
+            when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL);
+            sizes.clear();
+            jsonBatches.clear();
+            TapTable target = varcharTable().add(new TapField("created", "string"));
+            for (int id = 0; id < 220; id++) {
+                String key = "id-" + id;
+                TapInsertRecordEvent insert = (TapInsertRecordEvent) textRow(key, true);
+                insert.getAfter().put("created", "keep");
+                submit(target, insert);
+                for (int n = 1; n <= 24; n++) {
+                    TapUpdateRecordEvent change = update(key, "note");
+                    if (n != 7) change.getAfter().put("note", String.valueOf(n));
+                    submit(target, change);
+                }
+            }
+            writer.control(position(5500));
+            writer.drain();
+            assertEquals(25, sizes.size());
+            assertEquals(Collections.nCopies(25, 220), sizes);
+            for (int n = 0; n < 25; n++) {
+                for (int id = 0; id < 220; id++) {
+                    JsonNode row = jsonBatches.get(n).get(id);
+                    assertEquals("id-" + id, row.get("id").asText());
+                    assertEquals(n == 0, row.has("created"));
+                    if (n == 7) assertTrue(row.get("note").isNull());
+                    else assertEquals(n == 0 ? "a" : String.valueOf(n), row.get("note").asText());
+                }
+            }
+            assertEquals(5500L, confirmed.remove().longValue());
+            assertTrue(confirmed.isEmpty());
+        }
+    }
+
+    @Test
+    void repeatedInsertsDoNotForceAnotherFullTailOfUpdates() throws Throwable {
+        // Reconstructed from the 2,552-row window: 104 inserts and 2,448 updates.
+        for (String mode : Arrays.asList("disk", "memory")) {
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushTimeoutSeconds", 300));
+            when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL);
+            sizes.clear();
+            jsonBatches.clear();
+            TapTable target = varcharTable().add(new TapField("created", "string"));
+            int[] beforeRepeat = {0, 0, 2, 5};
+            Map<String, List<String>> expected = new LinkedHashMap<>();
+            for (int id = 0; id < 100; id++) {
+                String key = "id-" + id;
+                int extra = id == 5 ? 4 : id == 6 ? 3 : id >= 7 && id <= 10 ? 2 : id >= 11 && id <= 36 ? 1 : 0;
+                String prefix = id >= 1 && id <= 4 ? "I" + String.join("", Collections.nCopies(beforeRepeat[id - 1], "U")) : "";
+                String pattern = prefix + "I" + String.join("", Collections.nCopies(24 + extra, "U"));
+                List<String> history = new ArrayList<>();
+                expected.put(key, history);
+                for (int step = 0; step < pattern.length(); step++) {
+                    String value = pattern.charAt(step) + "-" + step;
+                    history.add(value);
+                    if (pattern.charAt(step) == 'I') {
+                        TapInsertRecordEvent insert = (TapInsertRecordEvent) textRow(key, true);
+                        insert.getAfter().put("created", "keep");
+                        insert.getAfter().put("note", value);
+                        submit(target, insert);
+                    } else {
+                        TapUpdateRecordEvent change = update(key, "note");
+                        change.getAfter().put("note", value);
+                        submit(target, change);
+                    }
+                }
+            }
+            writer.control(position(2552));
+            writer.drain();
+            Map<String, List<String>> actual = new LinkedHashMap<>();
+            for (JsonNode batch : jsonBatches) {
+                java.util.Set<String> seen = new java.util.HashSet<>();
+                for (JsonNode row : batch) {
+                    String key = row.get("id").asText();
+                    String value = row.get("note").asText();
+                    assertTrue(seen.add(key));
+                    assertEquals(value.startsWith("I"), row.has("created"));
+                    actual.computeIfAbsent(key, ignored -> new ArrayList<>()).add(value);
+                }
+            }
+            assertEquals(expected, actual);
+            assertEquals(2552, sizes.stream().mapToInt(Integer::intValue).sum());
+            assertEquals(31, sizes.size()); // Longest key has I U*5 I U*24.
+            assertEquals(2552L, confirmed.remove().longValue());
+            assertTrue(confirmed.isEmpty());
+        }
+    }
+
+    @Test
+    void preservesCrossedDependenciesAndSplitsRepeatedKeysInOneShape() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapTable target = table("orders").add(new TapField("state", "string"));
+        submit(target, update(1, "note"), update(2, "state"), update(1L, "state"),
+                update(2L, "note"), update(3, "note"));
+        writer.drain();
+        assertEquals(Arrays.asList(2, 2, 1), sizes);
+        assertEquals(Arrays.asList("1", "3"), jsonBatches.get(0).findValuesAsText("id"));
+        assertEquals(Arrays.asList("2", "1"), jsonBatches.get(1).findValuesAsText("id"));
+        assertEquals("2", jsonBatches.get(2).get(0).get("id").asText());
+        sizes.clear();
+        submit(target, update(1, "note"), update(1L, "note"), update(2, "note"));
+        writer.drain();
+        assertEquals(Arrays.asList(2, 1), sizes);
+    }
+
+    @Test
+    void tracksCompositeKeysByTypedValuesAndRejectsPhysicalKeyMismatches() throws Throwable {
+        TapTable t = table("orders").add(new TapField("tenant", "int").primaryKeyPos(2))
+                .add(new TapField("state", "string"));
+        String ddl = BIGINT_DDL.replace("  `note`", "  `tenant` INT NOT NULL,\n  `note`")
+                .replace("KEY(`id`)", "KEY(`id`, `tenant`)");
+        when(jdbc.showCreateTable("orders")).thenReturn(ddl, BIGINT_DDL);
+        for (int pass = 0; pass < 2; pass++) {
+            sizes.clear();
+            for (int tenant = 1; tenant <= 3; tenant++) {
+                for (String field : Arrays.asList("note", "state")) {
+                    TapUpdateRecordEvent event = update(1, field);
+                    event.getAfter().put("tenant", tenant);
+                    event.before(new LinkedHashMap<>(event.getAfter()));
+                    submit(t, event);
+                }
+            }
+            writer.drain();
+            assertEquals(pass == 0 ? Arrays.asList(3, 3) : Collections.nCopies(6, 1), sizes);
+        }
+    }
+
+    @Test
+    void randomizedPartialUpdatesKeepEachKeysEntireHistory() throws Throwable {
+        TapTable t = table("orders").add(new TapField("state", "string"));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        java.util.Random random = new java.util.Random(13489);
+        Map<String, List<String>> expected = new LinkedHashMap<>();
+        for (int i = 0; i < 5000; i++) {
+            int id = random.nextInt(250);
+            String field = random.nextBoolean() ? "note" : "state";
+            TapUpdateRecordEvent event = update(id, field);
+            String value = i % 11 == 0 ? null : String.valueOf(i);
+            event.getAfter().put(field, value);
+            expected.computeIfAbsent(String.valueOf(id), k -> new ArrayList<>()).add(field + "=" + value);
+            submit(t, event);
+        }
+        writer.drain();
+        Map<String, List<String>> actual = new LinkedHashMap<>();
+        for (JsonNode batch : jsonBatches) {
+            java.util.Set<String> ids = new java.util.HashSet<>();
+            String field = batch.get(0).has("note") ? "note" : "state";
+            for (JsonNode row : batch) {
+                String key = row.get("id").asText();
+                assertTrue(ids.add(key));
+                assertTrue(row.has(field));
+                assertFalse(row.has("note") && row.has("state"));
+                actual.computeIfAbsent(key, k -> new ArrayList<>()).add(field + "=" + row.get(field).asText());
+            }
+        }
+        assertEquals(expected, actual);
+        assertTrue(jsonBatches.size() < 100);
+    }
+
+    @Test
+    void groupsIndependentBigintUpdatesWithinAndAcrossEngineCalls() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushSizeMB", 100).kv("flushTimeoutSeconds", 300));
+            when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+            TapTable target = table("orders").add(new TapField("state", "string"));
+            sizes.clear();
+            jsonBatches.clear();
+            submit(target, update(1, "note"), update(2L, "state"), update(3, "note"));
+            submit(target, update(4, "state"), update(5L, "note"), update(6, "state"));
+            writer.control(position(6));
+            assertTrue(sizes.isEmpty());
+            assertTrue(confirmed.isEmpty());
+            writer.drain();
+            assertEquals(Arrays.asList(3, 3), sizes);
+            assertEquals(Arrays.asList("1", "3", "5"), jsonBatches.get(0).findValuesAsText("id"));
+            assertEquals(Arrays.asList("2", "4", "6"), jsonBatches.get(1).findValuesAsText("id"));
+            assertEquals(Long.valueOf(6), confirmed.poll());
+        }
+    }
+
+    @Test
+    void placesIndependentNoteAfterStateWhenIntegerAndLongRepresentTheSameKey() throws Throwable {
+        TapTable target = table("orders").add(new TapField("state", "string"));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        submit(target, update(1, "note"), update(2, "state"), update(2L, "note"));
+        writer.drain();
+        assertEquals(Arrays.asList(1, 2), sizes);
+        assertTrue(jsonBatches.get(0).get(0).has("state"));
+        assertEquals("2", jsonBatches.get(0).get(0).get("id").asText());
+        assertEquals(Arrays.asList("1", "2"), jsonBatches.get(1).findValuesAsText("id"));
+        assertTrue(jsonBatches.get(1).get(1).has("note"));
+    }
+
+    @Test
+    void reschedulesBothSidesOfAnUnsafeRowWithoutCrossingIt() throws Throwable {
+        TapTable target = table("orders").add(new TapField("state", "string"));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        submit(target, update(1, "note"), update(2, "state"), update(2, "note"),
+                update("02", "note"), update(3, "note"), update(4, "state"), update(4, "note"));
+        writer.drain();
+        assertEquals(Arrays.asList(1, 2, 1, 1, 2), sizes);
+        assertEquals(Arrays.asList("1", "2"), jsonBatches.get(1).findValuesAsText("id"));
+        assertEquals("02", jsonBatches.get(2).get(0).get("id").asText());
+        assertEquals(Arrays.asList("3", "4"), jsonBatches.get(4).findValuesAsText("id"));
+    }
+
+    @Test
+    void neverReordersBigintUpdatesWithAmbiguousKeysOrUnverifiedTable() throws Throwable {
+        TapTable target = table("orders").add(new TapField("state", "string"));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        for (TapRecordEvent last : Arrays.asList(update("02", "note"),
+                update(3, "note").before(null), update(3, "note").before(Collections.singletonMap("id", 2)))) {
+            sizes.clear();
+            submit(target, update(1, "note"), update(2, "state"), last);
+            writer.drain();
+            assertEquals(Arrays.asList(1, 1, 1), sizes);
+        }
+        for (String ddl : Arrays.asList(null, UNIQUE_DDL, BIGINT_DDL.replace("true", "false"), BIGINT_DDL + "sequence_col")) {
+            when(jdbc.showCreateTable("orders")).thenReturn(ddl);
+            sizes.clear();
+            submit(target, update(1, "note"), update(2, "state"), update(3, "note"));
+            writer.drain();
+            assertEquals(Arrays.asList(1, 1, 1), sizes);
+        }
+    }
 
     private static TapTable varcharTable() {
         return new TapTable("orders", "orders").add(new TapField("id", "varchar(36)").primaryKeyPos(1))
@@ -285,12 +582,99 @@ class DorisAsyncWriterTest {
     }
 
     @Test
+    void reportsIndependentColumnMaximaAndActualRequests() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapTable target = table("orders").add(new TapField("state", "string"));
+        // A single key needs 39 loads, but two inserts and 38 updates need 40.
+        for (int i = 0; i < 100; i++) {
+            submit(target, row(i, "insert"));
+            int updates = i == 0 ? 38 : i == 2 ? 27 : i >= 3 && i <= 7 ? 26 : i >= 8 && i <= 25 ? 25 : 24;
+            for (int j = 0; j < updates; j++) {
+                // Separate key 1's two inserts by the last update to key 0.
+                if (i == 0 && j == 37) submit(target, row(1, "insert"));
+                submit(target, update(i, "state"));
+            }
+        }
+        writer.drain();
+        assertEquals(2546, sizes.stream().mapToInt(Integer::intValue).sum());
+        assertEquals(40, sizes.size());
+        verify(jdbc, times(1)).showCreateTable("orders");
+        verify(log).info(contains("maxEventsPerKeyAndColumns="), eq("orders"), eq(202), eq(40),
+                eq(2446), eq(0), eq(0), eq(64), eq(24), eq(100), eq(39), eq("[2,38]"), eq(40));
+        verifyWindowCounts(2546, 40, 40, 0, 0, 0);
+    }
+
+    private void verifyWindowCounts(int rows, int attempts, int bound, int gap, int planGap, int extra) {
+        verify(log).info(contains("optimizationGap="), eq("orders"), eq(rows), eq(attempts),
+                anyInt(), anyInt(), anyInt(), anyLong(), eq("drain"), anyLong(), anyString(),
+                eq(attempts), eq(bound), eq(gap), eq(planGap), eq(extra));
+    }
+
+    @Test
+    void diagnosesCrossedShapesAndStartsFreshOnNextWindow() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapTable t = table("orders").add(new TapField("state", "string"));
+        submit(t, update(1, "note"), update(1, "state"), update(2, "state"), update(2, "note"));
+        writer.drain();
+        verifyWindowCounts(4, 3, 2, 1, 1, 0);
+        submit(t, update(1, "note"), update(1, "note"), update(1, "note"));
+        writer.drain();
+        verifyWindowCounts(3, 3, 3, 0, 0, 0);
+        verify(log).info(contains("maxEventsPerKeyAndColumns="), eq("orders"), eq(1), eq(3),
+                eq(2), eq(0), eq(0), eq(3), eq(0), eq(1), eq(3), eq("[3]"), eq(3));
+    }
+
+    @Test
+    void limitsLoggedColumnDetailsButCountsAllShapes() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapTable t = table("orders");
+        for (int i = 1; i <= 17; i++) t.add(new TapField("f" + i, "string"));
+        for (int i = 1; i <= 17; i++) submit(t, update(1, "f" + i));
+        submit(t, update(1, "f1"), update(2, "f17"), update(2, "f17"), update(2, "f17"));
+        writer.drain();
+        verify(log).info(contains("maxEventsPerKeyAndColumns="), eq("orders"), anyInt(), anyInt(),
+                eq(19), eq(0), eq(0), anyInt(), anyInt(), eq(2), eq(18),
+                eq("[2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,+1more]"), eq(20));
+    }
+
+    @Test
+    void avoidsReportingAnInvalidBoundForUnverifiedOrUnsafeKeys() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(null, BIGINT_DDL);
+        submit(table, row(1, "one"), row(2, "two"));
+        writer.drain();
+        verifyWindowCounts(2, 1, -1, -1, -1, 0);
+        submit(table, row(1, "one"), update("01", "note"), row(1, "two"));
+        writer.drain();
+        verifyWindowCounts(3, 3, -1, -1, -1, 0);
+        submit(table, row(3, "three"));
+        writer.drain();
+        verifyWindowCounts(1, 1, 1, 0, 0, 0);
+        verify(jdbc, times(2)).showCreateTable("orders");
+    }
+
+    @Test
+    void reportsWindowAndStreamLoadToTaskLog() throws Throwable {
+        configure(new DataMap().kv("flushSizeMB", 100).kv("flushTimeoutSeconds", 300));
+        submit(table, row(1, "first"), row(2, null));
+        writer.drain();
+
+        verify(log).info(contains("flushTimeoutSeconds="), eq(100L), eq(300), eq(0L), eq("disk"));
+        verify(log, times(2)).debug(contains("Stream load completed"), anyString(), any(StreamLoadDiagnostics.class));
+        verify(log).info(contains("columnChanges="), eq("orders"), eq(2), eq(2), eq(0), eq(1),
+                eq(0), anyLong(), eq("drain"), anyLong(), eq("disk"),
+                eq(2), eq(-1), eq(-1), eq(-1), eq(0));
+    }
+
+    @Test
     void retriesOnlyRejectedPartAndConfirmsOnce() throws Throwable {
         rejectFirstVersion = true;
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
         submit(table, row(1, "first"), row(2, null));
         writer.control(position(2));
         writer.drain();
         assertEquals(Arrays.asList(1, 1, 1), sizes);
+        verify(log).warn(contains("E-235"), eq("orders"), eq(1), anyInt(), anyInt(), contains("version count"));
+        verifyWindowCounts(2, 3, 2, 1, 0, 1);
         assertEquals(Collections.singletonList(2L), new ArrayList<>(confirmed));
     }
 
@@ -359,17 +743,91 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void mergesSeparatedShapesUntilKeyRepeatsAndRespectsPhysicalModel() throws Throwable {
+    void keepsOtherKeysMergeableAcrossARepeatAndRechecksPhysicalModel() throws Throwable {
         when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL, UNIQUE_DDL.replace("UNIQUE", "DUPLICATE"));
         TapTable t = varcharTable();
         submit(t, textRow("a", true), textRow("b", false));
         submit(t, textRow("c", true), textRow("a", false), textRow("d", true));
         writer.drain();
-        assertEquals(Arrays.asList(2, 1, 1, 1), sizes);
+        assertEquals(Arrays.asList(3, 2), sizes);
+        assertEquals(Arrays.asList("a", "c", "d"), jsonBatches.get(0).findValuesAsText("id"));
+        assertEquals(Arrays.asList("b", "a"), jsonBatches.get(1).findValuesAsText("id"));
         sizes.clear();
         submit(t, textRow("a", true), textRow("b", false), textRow("c", true));
         writer.drain();
         assertEquals(Arrays.asList(1, 1, 1), sizes);
+    }
+
+    @Test
+    void compactsAcrossEquivalentInstancesButNotAcrossSchemaOrKeyChanges() throws Throwable {
+        for (String mode : Arrays.asList("memory", "disk")) {
+            configure(new DataMap().kv("asyncCacheMode", mode));
+            when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL);
+            sizes.clear();
+            submit(varcharTable(), textRow("a", true));
+            submit(varcharTable(), textRow("b", false));
+            submit(varcharTable(), textRow("c", true));
+            writer.drain();
+            assertEquals(Arrays.asList(2, 1), sizes);
+
+            sizes.clear();
+            submit(varcharTable(), textRow("a", true));
+            submit(varcharTable(), textRow("b", false));
+            submit(varcharTable(), textRow("a", true));
+            writer.drain();
+            assertEquals(Arrays.asList(1, 1, 1), sizes);
+
+            sizes.clear();
+            TapTable mutable = varcharTable();
+            submit(mutable, textRow("a", true));
+            mutable.getNameFieldMap().get("note").setDataType("varchar(64)");
+            submit(mutable, textRow("b", false));
+            mutable.getNameFieldMap().get("note").setDataType("string");
+            submit(mutable, textRow("c", true));
+            writer.drain();
+            assertEquals(Arrays.asList(1, 1, 1), sizes);
+        }
+    }
+
+    @Test
+    void resumesCompactionWithinANewSchema() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL);
+        TapTable mutable = varcharTable();
+        submit(mutable, textRow("a", true));
+        mutable.getNameFieldMap().get("note").setDataType("varchar(64)");
+        submit(mutable, textRow("b", true), textRow("c", false), textRow("d", true));
+        writer.drain();
+        assertEquals(Arrays.asList(1, 2, 1), sizes);
+    }
+
+    @Test
+    void snapshotsTypesKeysAndWriteModeBeforeAsyncUpload() throws Throwable {
+        submit(table, row(1, "a"));
+        table.getNameFieldMap().get("note").setDataType("datetime");
+        submit(table, row(2, "b"));
+        table.getNameFieldMap().get("note").setTapType(new TapDateTime());
+        submit(table, row(3, "c"));
+        table.setLogicPrimaries(Collections.singletonList("note"));
+        submit(table, row(4, "d"));
+        config.setUniqueKeyType("Duplicate");
+        submit(table, row(5, "e"));
+        writer.drain();
+        assertEquals(Arrays.asList(1, 1, 1, 1, 1), sizes);
+        assertEquals(Arrays.asList("MERGE", "MERGE", "MERGE", "MERGE", "APPEND"), mergeTypes);
+    }
+
+    @Test
+    void csvPreservesOriginalColumnOrderAcrossInPlaceSchemaChanges() throws Throwable {
+        configure(new DataMap().kv("writeFormat", "csv"));
+        submit(table, row(1, "first"));
+        submit(table("orders"), row(2, "second"));
+        table.getNameFieldMap().put("id", table.getNameFieldMap().remove("id"));
+        submit(table, row(3, "third"));
+        writer.drain();
+        assertEquals(Arrays.asList(2, 1), sizes);
+        assertEquals(Arrays.asList("`id`,`note`,__DORIS_DELETE_SIGN__", "`note`,`id`,__DORIS_DELETE_SIGN__"),
+                columnHeaders);
+        assertEquals(Arrays.asList("1||%%||first||%%||0", "2||%%||second||%%||0", "third||%%||3||%%||0"), csvRows);
     }
 
     @Test
@@ -382,7 +840,7 @@ class DorisAsyncWriterTest {
         assertTrue(sizes.isEmpty());
         assertTrue(confirmed.isEmpty());
         writer.drain();
-        assertEquals(Arrays.asList(2, 2, 1), sizes);
+        assertEquals(Arrays.asList(2, 3), sizes);
         assertEquals(Collections.singletonList(5L), new ArrayList<>(confirmed));
     }
 

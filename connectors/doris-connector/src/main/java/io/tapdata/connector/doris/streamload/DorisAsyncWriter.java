@@ -4,7 +4,6 @@ import io.tapdata.connector.doris.DorisJdbcContext;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
 import io.tapdata.entity.event.TapCallbackOffset;
-import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
@@ -93,17 +92,16 @@ public final class DorisAsyncWriter implements AutoCloseable {
 
         DorisWindowFile.Part diskPart() {
             if (!batch.disk) return null;
-            if (file == null) file = new DorisWindowFile();
+            if (file == null) file = new DorisWindowFile(context.getLog());
             return file.new Part(serializer);
         }
 
-        void add(TapTable table, TapRecordEvent event, boolean aggregate, byte[] data) {
-            Set<String> columns = DorisStreamLoader.getDataColumns(event);
+        void add(DorisWriteSchema schema, TapRecordEvent event, Set<String> columns, byte[] data) {
             DorisBatch part = partsForTable.isEmpty() ? null : partsForTable.get(partsForTable.size() - 1);
             if (part != null) {
                 // Count all matching predicates. One boundary can have more than one cause.
-                boolean tableChanged = part.table != table;
-                boolean columnsChanged = !aggregate && !part.columns.equals(columns);
+                boolean tableChanged = !part.schema.equals(schema);
+                boolean columnsChanged = !schema.aggregate() && !part.columns.equals(columns);
                 boolean full = !part.canWrite(data.length);
                 if (tableChanged) tableChanges++;
                 if (columnsChanged) columnChanges++;
@@ -111,8 +109,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 if (tableChanged || columnsChanged || full) part = null;
             }
             if (part == null) {
-                part = new DorisBatch(batch.flushSizeBytes, serializer, diskPart(), table, columns,
-                        DorisTableType.Unique.name().equals(config.getUniqueKeyType(table.getId())));
+                part = new DorisBatch(batch.flushSizeBytes, serializer, diskPart(), schema, columns);
                 part.write(serializer.batchStart());
                 partsForTable.add(part);
             }
@@ -128,7 +125,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
         this.context = context;
         this.jdbc = jdbc;
         callback = context.getFlushOffsetCallback();
-        TapLogger.info("DorisAsyncWriter", "flushSizeMB={} flushTimeoutSeconds={} minuteLimitMB={} cache={}",
+        context.getLog().info("[DorisAsyncWriter] flushSizeMB={} flushTimeoutSeconds={} minuteLimitMB={} cache={}",
                 batch.flushSizeBytes >> 20, batch.flushTimeoutSeconds, batch.minuteLimitBytes >> 20,
                 batch.disk ? "disk" : "memory");
         config = (DorisConfig) jdbc.getConfig();
@@ -136,7 +133,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
         // DorisStreamLoader holds request-local mutable state, so never share it across workers.
         uploader = ThreadLocal.withInitial(() -> {
             DorisStreamLoader loader = new DorisStreamLoader(jdbc, Boolean.TRUE.equals(config.getUseHTTPS())
-                    ? HttpUtil.generationHttpClient() : new HttpUtil().getHttpClient());
+                    ? HttpUtil.generationHttpClient() : new HttpUtil().getHttpClient(), context.getLog());
             loaders.add(loader);
             if (closed) loader.shutdown();
             return loader;
@@ -170,14 +167,20 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 return false;
             }
         }
-        boolean aggregate = DorisTableType.Aggregate.name().equals(config.getUniqueKeyType(table.getId()));
         DorisStreamLoader.Metrics metrics = new DorisStreamLoader.Metrics();
         try {
+            DorisWriteSchema schema = new DorisWriteSchema(table, config);
+            Window current = pending.get(schema.tableId);
+            if (current != null) {
+                // Share the snapshot across calls and column splits in the same window.
+                DorisWriteSchema previous = current.partsForTable.get(current.partsForTable.size() - 1).schema;
+                if (previous.equals(schema)) schema = previous;
+            }
             for (TapRecordEvent event : records) {
                 check();
-                byte[] data = serializer.serialize(table, event, aggregate);
+                byte[] data = serializer.serialize(table, event, schema.aggregate());
                 reserve(data.length);
-                collect(table, event, aggregate, data);
+                collect(schema, event, DorisStreamLoader.getDataColumns(event, table), data);
                 metrics.increase(event);
             }
             WriteListResult<TapRecordEvent> result = writeListResult();
@@ -191,15 +194,15 @@ public final class DorisAsyncWriter implements AutoCloseable {
         }
     }
 
-    private void collect(TapTable table, TapRecordEvent event, boolean aggregate, byte[] data) {
-        Window current = pending.get(table.getId());
+    private void collect(DorisWriteSchema schema, TapRecordEvent event, Set<String> columns, byte[] data) {
+        Window current = pending.get(schema.tableId);
         if (current != null && current.bytes + data.length >= batch.flushSizeBytes) {
             seal(current, "bytes");
         } else if (current != null && current.expired()) {
             seal(current, "timer");
         }
-        Window window = pending.computeIfAbsent(table.getId(), Window::new);
-        window.add(table, event, aggregate, data);
+        Window window = pending.computeIfAbsent(schema.tableId, Window::new);
+        window.add(schema, event, columns, data);
         if (window.bytes >= batch.flushSizeBytes) seal(window, "bytes");
         if (!batch.disk && pendingBytes >= MEMORY_BYTES) {
             // Keep a node heap guard without flushing all cold tables.
@@ -302,14 +305,28 @@ public final class DorisAsyncWriter implements AutoCloseable {
         try {
             context.configContext();
             check();
-            for (DorisBatch part : DorisBatch.compact(window.partsForTable, jdbc)) {
+            DorisAsyncBatchPlanner planner = new DorisAsyncBatchPlanner();
+            List<DorisBatch> requests = planner.plan(window.partsForTable, jdbc, serializer);
+            int before = window.partsForTable.size();
+            int bound = planner.lowerBoundLoads;
+            window.partsForTable.clear();
+            context.getLog().info("[DorisAsyncWriter] table={} partsBeforeCompact={} partsAfterCompact={} "
+                            + "repeatedKeyRows={} unsafeRows={} unverifiedRows={} greedyLoads={} savedLoads={} "
+                            + "distinctKeys={} maxEventsPerKey={} maxEventsPerKeyAndColumns={} lowerBoundLoads={}",
+                    window.id, before, requests.size(), planner.repeatedKeys, planner.unsafeRows, planner.unverifiedRows,
+                    requests.size() + planner.savedRequests, planner.savedRequests, planner.distinctKeys,
+                    planner.maxEventsPerKey, planner.maxEventsPerKeyAndColumns, bound);
+            for (DorisBatch part : requests) {
                 uploadPart(window, part);
             }
-            TapLogger.info("DorisAsyncWriter", "table={} rows={} loads={} tableChanges={} columnChanges={} "
-                            + "capacitySplits={} elapsedMs={} trigger={} bytes={} cache={}",
+            context.getLog().info("[DorisAsyncWriter] table={} rows={} loads={} tableChanges={} columnChanges={} "
+                            + "capacitySplits={} elapsedMs={} trigger={} bytes={} cache={} "
+                            + "actualLoads={} lowerBoundLoads={} optimizationGap={} planGap={} extraAttempts={}",
                     window.id, window.rows, window.loads, window.tableChanges, window.columnChanges,
                     window.capacitySplits, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - window.started),
-                    trigger, window.bytes, batch.disk ? "disk" : "memory");
+                    trigger, window.bytes, batch.disk ? "disk" : "memory", window.loads, bound,
+                    bound < 0 ? -1 : window.loads - bound, bound < 0 ? -1 : requests.size() - bound,
+                    window.loads - requests.size());
             window.close();
             uploading.remove(window.id, window);
             window.done.complete(null);
@@ -333,7 +350,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 if (!(serializer instanceof JsonSerializer) || request.rows() == 1 || rejected.sent != request.getContentLength()
                         || rejected.limit <= 0 || rejected.limit >= rejected.sent) throw rejected;
                 long effective = requestLimit.accumulateAndGet(rejected.limit, Math::min);
-                TapLogger.info("DorisAsyncWriter", "Splitting rejected JSON request of {} bytes at {} bytes",
+                context.getLog().info("[DorisAsyncWriter] Splitting rejected JSON request of {} bytes at {} bytes",
                         rejected.sent, effective);
             }
         }
@@ -346,14 +363,14 @@ public final class DorisAsyncWriter implements AutoCloseable {
             check();
             window.loads++;
             try {
-                uploader.get().uploadBatch(part.table, part.columns, request);
+                uploader.get().uploadBatch(part.schema, part.columns, request);
                 return;
             } catch (DorisVersionLimit rejected) {
                 if (attempt >= VERSION_RETRIES) throw rejected;
                 int base = 1000 << attempt;
                 int delay = base + RETRY_JITTER.nextInt(base / 4);
-                TapLogger.warn("DorisAsyncWriter", "Table {} E-235 retry {}/{} in {} ms: {}",
-                        part.table.getId(), attempt + 1, VERSION_RETRIES, delay, rejected.getMessage());
+                context.getLog().warn("[DorisAsyncWriter] Table {} E-235 retry {}/{} in {} ms: {}",
+                        part.schema.tableId, attempt + 1, VERSION_RETRIES, delay, rejected.getMessage());
                 TimeUnit.MILLISECONDS.sleep(delay);
             }
         }
