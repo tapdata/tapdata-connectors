@@ -83,6 +83,7 @@ public class RegisterMain {
         HUAWEI_CLOUD_GAUSSDB(GA, TAG_JDBC),
         HUBSPOT(BETA),
         HUDI(BETA),
+        ICEBERG(ALPHA),
         JSON(ALPHA, TAG_FILE),
         KAFKA(GA, TAG_MQ),
         KAFKA_ENHANCED(GA, TAG_MQ),
