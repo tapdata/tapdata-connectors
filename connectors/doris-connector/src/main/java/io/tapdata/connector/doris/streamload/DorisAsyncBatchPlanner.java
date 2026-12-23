@@ -239,12 +239,13 @@ final class DorisAsyncBatchPlanner {
         lowerBoundLoads = Math.max(longest, bound);
     }
 
-    // The first plan is optimal if it meets either lower bound. Only revisit a
-    // verified run when interleaving different column sets can save requests.
+    // Only a single verified run has a window-wide bound. Otherwise use the run's own limits.
     private void finishRun(List<DorisBatch> parts, int startPart, int startRow, int endPart, int endRow,
                            int startRequest, MessageSerializer serializer) {
         int count = requests.size() - startRequest;
-        boolean tryAgain = longest > 1 && available.size() > 1 && count > Math.max(longest, available.size());
+        boolean tryAgain = longest > 1 && available.size() > 1
+                && count > Math.max(longest, available.size())
+                && (lowerBoundLoads < 0 || count > lowerBoundLoads);
         last.clear();
         available.clear();
         longest = 0;

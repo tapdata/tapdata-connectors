@@ -764,6 +764,34 @@ class DorisAsyncWriterTest {
     }
 
     @Test
+    void skipsCandidateBatchesWhenIndependentColumnGroupsReachTheirCombinedBound() throws Throwable {
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapTable target = table("orders").add(new TapField("state", "string"));
+        DorisWriteSchema schema = new DorisWriteSchema(target, config);
+        JsonSerializer serializer = new JsonSerializer();
+        List<DorisBatch> parts = new ArrayList<>();
+        for (String column : Arrays.asList("note", "state")) {
+            int id = parts.size() + 1;
+            DorisBatch part = new DorisBatch(1 << 20, serializer, null, schema,
+                    new java.util.HashSet<>(Arrays.asList("id", column)));
+            part.write(serializer.batchStart());
+            for (int i = 0; i < 100; i++) {
+                TapUpdateRecordEvent event = update(id, column);
+                part.add(event, serializer.serialize(target, event, false));
+            }
+            parts.add(spy(part));
+        }
+
+        DorisAsyncBatchPlanner planner = new DorisAsyncBatchPlanner();
+        List<DorisBatch> requests = planner.plan(parts, jdbc, serializer, false);
+        assertEquals(100, planner.maxEventsPerKey);
+        assertEquals(200, planner.lowerBoundLoads);
+        assertEquals(200, requests.size());
+        // An unnecessary second pass would create candidate batches and discard them.
+        for (DorisBatch part : parts) verify(part, times(100)).emptyJson(serializer);
+    }
+
+    @Test
     void reportsIndependentColumnMaximaAndActualRequests() throws Throwable {
         when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
         TapTable target = table("orders").add(new TapField("state", "string"));
