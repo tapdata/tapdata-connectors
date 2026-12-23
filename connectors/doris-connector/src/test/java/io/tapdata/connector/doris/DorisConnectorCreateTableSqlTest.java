@@ -80,6 +80,25 @@ public class DorisConnectorCreateTableSqlTest {
         assertTrue(sql.contains("PROPERTIES(\"replication_num\"=\"3\", \"storage_medium\"=\"SSD\")"), "sql should contain joined PROPERTIES clause, but was: " + sql);
     }
 
+    @Test
+    void shouldEscapeTableCommentBetweenKeyAndDistribution() {
+        TapTable table = simpleTable("test_table");
+        table.setComment(" 订单's \"note\" \\n\\'\n\t\r\b\0\032 ");
+        String sql = connector.buildCreateTableSql(table);
+        assertTrue(sql.contains(") COMMENT ' 订单\\'s \"note\" \\\\n\\\\\\'\\n\\t\\r\\b\\0\\Z ' DISTRIBUTED BY HASH"), sql);
+    }
+
+    @Test
+    void shouldOmitOnlyNullAndEmptyTableComments() {
+        TapTable table = simpleTable("test_table");
+        String original = connector.buildCreateTableSql(table);
+        assertFalse(original.contains(" COMMENT "));
+        table.setComment("");
+        org.junit.jupiter.api.Assertions.assertEquals(original, connector.buildCreateTableSql(table));
+        table.setComment("   ");
+        assertTrue(connector.buildCreateTableSql(table).contains(" COMMENT '   ' "));
+    }
+
     private TapTable simpleTable(String tableName) {
         TapTable tapTable = new TapTable(tableName);
         TapField field = new TapField("id", "VARCHAR");
