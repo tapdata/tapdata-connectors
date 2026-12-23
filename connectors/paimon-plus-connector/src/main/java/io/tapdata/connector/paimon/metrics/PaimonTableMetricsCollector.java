@@ -193,6 +193,19 @@ public final class PaimonTableMetricsCollector implements PaimonCompactionObserv
         }
     }
 
+    /** A native write can launch and complete compaction before recordBatch runs. */
+    public void beginInitialBatch() {
+        if (initial.started) return;
+        coordinator.admit(
+                () -> {
+                    if (!installed()) return;
+                    long now = coordinator.now();
+                    synchronized (windowLock) {
+                        initial.startIfNeeded(now);
+                    }
+                });
+    }
+
     public void recordBatch(boolean cdc, long ins, long upd, long del, long rows, long durationMs) {
         coordinator.observeWriter(
                 this,
@@ -213,11 +226,7 @@ public final class PaimonTableMetricsCollector implements PaimonCompactionObserv
                         window.sawCdc |= cdc;
                         window.add(durationMs);
                         if (!cdc) {
-                            if (!initial.started) {
-                                initial.startedAtNanos =
-                                        now - TimeUnit.MILLISECONDS.toNanos(durationMs);
-                                initial.started = true;
-                            }
+                            initial.startIfNeeded(now - TimeUnit.MILLISECONDS.toNanos(durationMs));
                             initial.ins += ins;
                             initial.upd += upd;
                             initial.del += del;
@@ -293,9 +302,7 @@ public final class PaimonTableMetricsCollector implements PaimonCompactionObserv
     /** The service rethrows its first business failure and suppresses the retry error. */
     public void retryFailed(Throwable failure) {
         CommitObservation.Attempt attempt = commits.current;
-        if (attempt != null && attempt.save == StateSaveStatus.SUCCEEDED) {
-            attempt.publicationFailure = failure;
-        }
+        if (attempt != null) attempt.latestFailure = failure;
     }
 
     public void finishCommit(Throwable error) {
@@ -307,8 +314,7 @@ public final class PaimonTableMetricsCollector implements PaimonCompactionObserv
                 () -> {
                     if (!installed()) return;
                     long now = coordinator.now();
-                    Throwable cause =
-                            attempt.publicationFailure == null ? error : attempt.publicationFailure;
+                    Throwable cause = attempt.latestFailure != null ? attempt.latestFailure : error;
                     CommitObservation o = new CommitObservation(attempt, now, cause);
                     KernelGaugeSnapshot sample = sample(now);
                     long retries =
@@ -626,9 +632,17 @@ public final class PaimonTableMetricsCollector implements PaimonCompactionObserv
     }
 
     static final class InitialSyncStats {
-        boolean started, finished;
+        volatile boolean started;
+        boolean finished;
         long startedAtNanos, ins, upd, del, emittedRows, compactionsCompleted;
         long taskCompactionInputBytes, taskCompactionOutputBytes, bufferPreemptTotal;
+
+        // Called under windowLock. Later batches can skip admission via the volatile flag.
+        void startIfNeeded(long now) {
+            if (started || finished) return;
+            startedAtNanos = now;
+            started = true;
+        }
     }
 
     static final class TableGenerationStats {

@@ -93,6 +93,7 @@ class PaimonMetricsConfigTest {
             for (DataMap table :
                     List.of(
                             DataMap.create().kv(ENABLE, false),
+                            DataMap.create().kv(INTERVAL, 60),
                             DataMap.create().kv(INTERVAL, "invalid"))) {
                 var context = mock(TapConnectionContext.class);
                 when(context.getConnectionConfig())

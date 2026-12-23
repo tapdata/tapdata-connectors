@@ -24,6 +24,7 @@ import org.apache.paimon.table.sink.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -454,6 +455,166 @@ class CommitMetricsPolicyTest {
                 assertSame(first, sticky);
             }
         }
+    }
+
+    @Test
+    void interruptedFirstWaitPreservesInitialFilterFailure() throws Exception {
+        assertInterruptedWait(1, FailureStage.CONFIRM);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FailureStage.class, names = {"STATE_SAVE", "CONFIRM"})
+    void interruptedSecondWaitPreservesCompletedRetryFailure(FailureStage stage) throws Exception {
+        assertInterruptedWait(2, stage);
+    }
+
+    private void assertInterruptedWait(int interruptAt, FailureStage stage) throws Exception {
+        var f = new Local(temp);
+        var interrupted = new InterruptedException("retry wait " + interruptAt);
+        var failure = new UnsupportedOperationException("last completed stage failed");
+        boolean firstWait = interruptAt == 1;
+        var initial = firstWait ? failure : new IllegalStateException("initial filter failed");
+        var waits = new AtomicInteger();
+        boolean save = stage == FailureStage.STATE_SAVE;
+        try {
+            var t = f.create("retry_interrupted", "2", false, true);
+            f.insert(t, 1, false);
+            var ctx = f.writer(t);
+            var committer = spy((PaimonTableCommitter) field(ctx, "tableCommitter"));
+            set(ctx, "tableCommitter", committer);
+            doThrow(new IllegalStateException("direct failed"))
+                    .when(committer)
+                    .commit(anyLong(), anyList());
+            doThrow(initial).doCallRealMethod().when(committer).filterAndCommit(anyMap());
+            if (save) {
+                var store = mock(PaimonTableWriteContext.CommitStateStore.class);
+                doThrow(failure).when(store).save(anyLong());
+                set(ctx, "commitStateStore", store);
+            } else if (!firstWait) {
+                var batches =
+                        spy((PaimonMicroBatchCoordinator) field(f.service, "microBatchCoordinator"));
+                set(f.service, "microBatchCoordinator", batches);
+                doThrow(failure).when(batches).publishCommit(any(), anyLong(), same(f.stop));
+            }
+            var waiterType = f.service.getClass().getDeclaredField("retryWaiter").getType();
+            var waiter =
+                    mock(
+                            waiterType,
+                            invocation -> {
+                                if (waits.incrementAndGet() == interruptAt) throw interrupted;
+                                return null;
+                            });
+            set(f.service, "retryWaiter", waiter);
+
+            assertSame(
+                    interrupted,
+                    assertThrows(
+                            InterruptedException.class,
+                            () -> f.service.afterInitialSync(f.context, t)));
+            assertTrue(Thread.interrupted());
+            assertTrue(Arrays.asList(interrupted.getSuppressed()).contains(initial));
+            assertEquals(interruptAt, waits.get());
+            verify(committer, times(interruptAt)).filterAndCommit(anyMap());
+            assertEquals(1, f.metrics.stats.commitFailures.get());
+            assertEquals(0, f.metrics.stats.totalCommits.get());
+        } finally {
+            Thread.interrupted();
+            try {
+                f.close();
+            } catch (InterruptedException sticky) {
+                assertSame(interrupted, sticky);
+            }
+        }
+        f.first(EventType.SERVICE_STOP_SUMMARY);
+        var alert =
+                f.events(EventType.DEGRADATION_ALERT).stream()
+                        .filter(e -> "COMMIT_FAILED".equals(e.fields.get("alertCode")))
+                        .findFirst()
+                        .orElseThrow()
+                        .fields;
+        if (firstWait) {
+            assertEquals("UNKNOWN_OR_FAILED", alert.get("nativeCommitStatus"));
+            assertEquals("NOT_ATTEMPTED", alert.get("stateSaveStatus"));
+        } else {
+            assertEquals("FILTER_RECOMMITTED", alert.get("nativeCommitStatus"));
+            assertEquals(save ? "FAILED" : "SUCCEEDED", alert.get("stateSaveStatus"));
+        }
+        assertEquals(stage.name(), alert.get("failureStage"));
+        assertEquals("UnsupportedOperationException", alert.get("errorType"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = FailureStage.class, names = {"STATE_SAVE", "CONFIRM"})
+    void retryFailureMatchesLastStageWithoutReplacingBusinessFailure(FailureStage stage)
+            throws Exception {
+        var f = new Local(temp);
+        var first = new IllegalStateException("initial filter failed");
+        boolean save = stage == FailureStage.STATE_SAVE;
+        Exception retry =
+                save ? new IOException("save failed") : new IllegalArgumentException("filter failed");
+        CommitObservation observation;
+        try {
+            var t = f.create("retry_failure", "2", false, true);
+            f.insert(t, 1, false);
+            var ctx = f.writer(t);
+            var committer = spy((PaimonTableCommitter) field(ctx, "tableCommitter"));
+            set(ctx, "tableCommitter", committer);
+            var waiter = f.service.getClass().getDeclaredField("retryWaiter").getType();
+            set(f.service, "retryWaiter", mock(waiter));
+            doThrow(new IllegalStateException("direct failed"))
+                    .when(committer)
+                    .commit(anyLong(), anyList());
+            if (save) {
+                doThrow(first).doCallRealMethod().when(committer).filterAndCommit(anyMap());
+                var store = mock(PaimonTableWriteContext.CommitStateStore.class);
+                doThrow(retry).when(store).save(anyLong());
+                set(ctx, "commitStateStore", store);
+            } else {
+                // Exhaust all service retries, then allow STOP to confirm the pending envelope.
+                doThrow(first, new RuntimeException(), new UnsupportedOperationException(), retry)
+                        .doCallRealMethod()
+                        .when(committer)
+                        .filterAndCommit(anyMap());
+            }
+            assertSame(
+                    first,
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> f.service.afterInitialSync(f.context, t)));
+            assertTrue(Arrays.asList(first.getSuppressed()).contains(retry));
+            assertEquals(!save, ctx.hasPendingCommit());
+            observation = ctx.metrics().commits.last;
+        } finally {
+            try {
+                f.close();
+            } catch (IllegalStateException sticky) {
+                assertSame(first, sticky);
+            }
+        }
+        f.first(EventType.SERVICE_STOP_SUMMARY);
+        assertSame(first, f.stop.terminal().failure);
+        var alert =
+                f.events(EventType.DEGRADATION_ALERT).stream()
+                        .filter(e -> "COMMIT_FAILED".equals(e.fields.get("alertCode")))
+                        .findFirst()
+                        .orElseThrow()
+                        .fields;
+        var status =
+                save ? LogicalCommitStatus.STATE_SAVE_FAILED : LogicalCommitStatus.FAILED_OR_UNKNOWN;
+        assertEquals(stage, observation.failureStage);
+        assertEquals(status, observation.logicalCommitStatus);
+        assertEquals(stage.name(), alert.get("failureStage"));
+        assertEquals(status.name(), alert.get("logicalCommitStatus"));
+        String type = retry.getClass().getSimpleName();
+        assertAll(
+                () -> assertEquals(type, observation.errorType),
+                () -> assertEquals(type, alert.get("errorType")),
+                () ->
+                        assertFalse(
+                                f.events(EventType.DIAGNOSTIC_FAILURE).stream()
+                                        .anyMatch(
+                                                e -> "STOP_CONTROL".equals(e.fields.get("failureStage"))),
+                                "STOP must not report the same business failure twice"));
     }
 
     @Test

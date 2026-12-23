@@ -47,6 +47,44 @@ class PaimonWriteHeartbeatTest {
     }
 
     @Test
+    void disabledMetricsSkipNativeCountsAndCompactionAndCallbackTiming() throws Exception {
+        AtomicInteger callbacks = new AtomicInteger();
+        try (Local f = new Local(temp, false, ignored -> callbacks.incrementAndGet())) {
+            var fixed = f.create("fixed", "2", false, true);
+            var dynamic = f.create("dynamic", "-1", false, true);
+            f.insert(fixed, 1, true);
+            f.insert(dynamic, 2, true);
+
+            var writer = f.writer(fixed);
+            PaimonCompactionLifecycle lifecycle = field(writer, "compactionLifecycle");
+            var executor = lifecycle.compactionExecutor();
+            assertSame(PaimonCompactionObserver.NOOP, field(executor, "observer"));
+            var future = executor.submit(task(() -> {}));
+            future.get(3, TimeUnit.SECONDS);
+            Object state = field(future, "state");
+            assertEquals(Boolean.TRUE, field(state, "entered"));
+
+            // Inspect the invocation that actually entered the STOP gate, without timing the test.
+            var gate = spy(f.stop);
+            set(f.service, "stopController", gate);
+            try {
+                f.service.processHeartbeat(heartbeat());
+            } finally {
+                set(f.service, "stopController", f.stop);
+            }
+            var invoked =
+                    org.mockito.ArgumentCaptor.forClass(PaimonStopController.CheckedRunnable.class);
+            verify(gate).run(eq("offset callback"), invoked.capture());
+            assertEquals(1, callbacks.get());
+            assertAll(
+                    () -> assertEquals(0L, writer.emittedRows()),
+                    () -> assertEquals(0L, f.writer(dynamic).emittedRows()),
+                    () -> assertEquals(Long.valueOf(0), field(state, "start")),
+                    () -> assertEquals(Long.valueOf(0), field(invoked.getValue(), "started")));
+        }
+    }
+
+    @Test
     void realHeartbeatCountsLogicalDmlAndLeavesIdleTablesAndTaskLogSilent() throws Exception {
         try (Local f = new Local(temp)) {
             var t = f.create("active", "2", false, true);

@@ -35,8 +35,15 @@ public final class PaimonMetricsConfig {
     private PaimonMetricsConfig(PaimonConfig config) {
         enableMetrics = enabled(config.getEnableMetrics());
         reportIntervalSeconds = interval(config.getMetricsReportIntervalSeconds());
-        if (config.getTableConfig() != null) {
-            for (Map<String, Object> table : config.getTableConfig().values()) {
+        validateTableOverrides(config.getTableConfig(), enableMetrics, reportIntervalSeconds);
+    }
+
+    public static void validateTableOverrides(
+            Map<String, ? extends Map<String, Object>> tableConfig,
+            boolean enableMetrics,
+            int reportIntervalSeconds) {
+        if (tableConfig != null) {
+            for (Map<String, Object> table : tableConfig.values()) {
                 if (table == null) continue;
                 try {
                     if ((!table.containsKey("enableMetrics")

@@ -247,7 +247,7 @@ public final class PaimonTableWriteContextFactory {
                                     strategyWriter,
                                     commitUser,
                                     strategyIoManager,
-                                    writeSemanticContract, scope),
+                                    writeSemanticContract, scope, observer != null),
                             runtimeFactory));
 
             PaimonTableWriteContext context = new PaimonTableWriteContext(

@@ -1296,6 +1296,9 @@ public class PaimonService implements AutoCloseable {
                 long batchStart = collector == null ? 0 : System.nanoTime();
                 long beforeRows = collector == null ? 0 : writeContext.emittedRows();
                 int inserts = 0, updates = 0, deletes = 0;
+                if (collector != null && !metadata.cdc && !recordEvents.isEmpty()) {
+                    collector.beginInitialBatch();
+                }
                 writerIngressStarted = true;
                 for (TapRecordEvent event : recordEvents) {
                     if (event instanceof TapInsertRecordEvent) {
@@ -1542,6 +1545,8 @@ public class PaimonService implements AutoCloseable {
                 throw firstFailure;
             }
             microBatchCoordinator.markPendingCommit(target);
+            PaimonTableMetricsCollector collector = writeContext.metrics();
+            if (collector != null) { collector.retryFailed(firstFailure); }
             int retry = 1;
             while (retry <= COMMIT_RETRY_LIMIT) {
                 stopController.checkAction("commit retry");
@@ -1567,11 +1572,19 @@ public class PaimonService implements AutoCloseable {
                     if (!writeContext.hasPendingCommit()) {
                         IllegalStateException missingPending = new IllegalStateException(
                                 "Paimon pending commit disappeared before confirmation for " + target.tableKey());
+                        // A failed state save can already have cleared pending. This
+                        // diagnostic must not replace the failure from the actual retry.
                         PaimonFailures.append(firstFailure, missingPending);
                         break;
                     }
-                    writeContext.retryPendingCommit();
-                    return publishSuccessfulCommit(target, trigger + "-retry-" + retry, startedAt);
+                    // A cancelled wait must not overwrite the last completed retry's failure.
+                    try {
+                        writeContext.retryPendingCommit();
+                        return publishSuccessfulCommit(target, trigger + "-retry-" + retry, startedAt);
+                    } catch (Exception | Error retryFailure) {
+                        if (collector != null) { collector.retryFailed(retryFailure); }
+                        throw retryFailure;
+                    }
                 } catch (InterruptedException interrupted) {
                     throw interrupted;
                 } catch (Error retryFailure) {
@@ -1579,8 +1592,6 @@ public class PaimonService implements AutoCloseable {
                     recordStickyFailure(retryFailure, null, target.tableKey());
                     throw retryFailure;
                 } catch (Exception retryFailure) {
-                    PaimonTableMetricsCollector collector = writeContext.metrics();
-                    if (collector != null) { collector.retryFailed(retryFailure); }
                     PaimonFailures.append(firstFailure, retryFailure);
                     retry++;
                 }
@@ -1641,7 +1652,7 @@ public class PaimonService implements AutoCloseable {
                             @Override
                             public void run() {
                                 Object payload = reservation.payload();
-                                started = System.nanoTime();
+                                if (metrics != null) { started = System.nanoTime(); }
                                 entered = true;
                                 callback.accept(payload);
                             }
@@ -1705,7 +1716,10 @@ public class PaimonService implements AutoCloseable {
         if (failure == null) { return; }
         boolean first = stickyWriteFailure.compareAndSet(null, failure);
         lifecycle.fail(stickyWriteFailure.get());
-        if (first && stage != null && metrics != null) { metrics.diagnostic(table, stage, failure); }
+        if (first && metrics != null) {
+            metrics.pinStickyFailure(failure);
+            if (stage != null) { metrics.diagnostic(table, stage, failure); }
+        }
     }
 
     private static void rethrow(Throwable failure) throws Exception {

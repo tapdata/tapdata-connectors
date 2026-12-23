@@ -4,9 +4,14 @@ import static io.tapdata.connector.paimon.metrics.LogMetricsSinkTest.event;
 import static io.tapdata.connector.paimon.metrics.PaimonMetricsRegistryTest.field;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
+import io.tapdata.connector.paimon.commit.PaimonMicroBatchCoordinator;
 import io.tapdata.connector.paimon.config.PaimonConfig;
+import io.tapdata.connector.paimon.service.PaimonStopController;
+import io.tapdata.connector.paimon.service.PaimonStopResources;
 import io.tapdata.entity.logger.Log;
 
 import org.junit.jupiter.api.AfterEach;
@@ -14,6 +19,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
@@ -173,20 +180,751 @@ class PaimonMetricsDispatcherTest {
         assertTrue(launcher(channel).awaitTermination(2, TimeUnit.SECONDS));
     }
 
-    static final class RecordingSink implements PaimonMetricsSink {
+    static class RecordingSink implements PaimonMetricsSink {
         final List<String> steps = new CopyOnWriteArrayList<>();
+        Thread reconciler;
+        Thread closer;
 
         public void onEvent(PaimonMetricEvent event) {
             steps.add(event.type.name());
         }
 
         public void onReconcile(long version, List<RegisteredMetricEntry> live) {
+            reconciler = Thread.currentThread();
             steps.add("sync" + live.size());
         }
 
         public void close() {
+            closer = Thread.currentThread();
             steps.add("close");
         }
+    }
+
+    @Test
+    void slowLiveWorkerKeepsItsQueuedDrainAcrossConfirmations() throws Exception {
+        var sink = new RecordingSink();
+        start(null, NoopMetricsSink.INSTANCE, sink);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        var launcher = launcher(box);
+        ThreadPoolExecutor pool = field(box, "executor");
+        ThreadFactory factory = pool.getThreadFactory();
+        pool.setThreadFactory(
+                work ->
+                        factory.newThread(
+                                () -> {
+                                    block(); // Live, but has not yet polled the work queue.
+                                    work.run();
+                                }));
+        try {
+            output.publish(regular);
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            var queued = pool.getQueue().element();
+            // The only launcher tasks are the initial launch and subsequent confirmations.
+            await(() -> launcher.getCompletedTaskCount() >= 5);
+            assertEquals(1, pool.getPoolSize());
+            assertEquals(0, stats.metricsInternalErrors.get());
+            assertSame(queued, pool.getQueue().element());
+            output.close();
+        } finally {
+            release.countDown();
+        }
+        assertTerminated(box);
+        assertEquals(List.of("WRITE_HEARTBEAT", "sync0", "close"), sink.steps);
+        assertEquals(0, stats.metricsInternalErrors.get());
+    }
+
+    @Test
+    void replacementDequeuingBeforeRemoveKeepsOnlyOriginalCloseDrain() throws Exception {
+        var sink = new RecordingSink();
+        start(null, NoopMetricsSink.INSTANCE, sink);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        var launcher = launcher(box);
+        ThreadPoolExecutor original = field(box, "executor");
+        var dequeued = new CountDownLatch(1);
+        var confirmed = new CountDownLatch(1);
+        var submissions = new AtomicInteger();
+        var missedRemovals = new AtomicInteger();
+        var workerFailure = new AtomicReference<Throwable>();
+        // Model the gap between worker exit and replacement registration. The first
+        // execute leaves a real queued Drain and no live worker for confirm() to see.
+        var pool =
+                new ThreadPoolExecutor(
+                        0, 1, 80, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1), r -> null) {
+                    @Override
+                    public void execute(Runnable task) {
+                        submissions.incrementAndGet();
+                        super.execute(task);
+                    }
+
+                    @Override
+                    public boolean remove(Runnable task) {
+                        setThreadFactory(original.getThreadFactory());
+                        setCorePoolSize(1);
+                        await(dequeued);
+                        boolean removed = super.remove(task);
+                        if (!removed) missedRemovals.incrementAndGet();
+                        // The launcher runs this marker after confirm() and any duplicate launch.
+                        launcher.execute(confirmed::countDown);
+                        return removed;
+                    }
+
+                    @Override
+                    protected void beforeExecute(Thread thread, Runnable task) {
+                        dequeued.countDown();
+                        await(confirmed);
+                    }
+
+                    @Override
+                    protected void afterExecute(Runnable task, Throwable failure) {
+                        if (failure != null) workerFailure.compareAndSet(null, failure);
+                    }
+                };
+        try {
+            PaimonMetricsRegistryTest.set(box, "executor", pool);
+            original.shutdown();
+            registry.close();
+            output.close();
+            assertTerminated(box);
+            assertTerminated(field(output, "engine"));
+            assertTerminated(field(output, "task"));
+            assertEquals(1, missedRemovals.get());
+            assertAll(
+                    () -> assertEquals(1, submissions.get()),
+                    () -> assertEquals(1, pool.getCompletedTaskCount()),
+                    () -> assertNull(workerFailure.get()),
+                    () -> assertEquals(0, stats.metricsInternalErrors.get()),
+                    () -> assertEquals(0, stats.sinkFailures.get()),
+                    () -> assertEquals(List.of("sync0", "close"), sink.steps));
+        } finally {
+            confirmed.countDown();
+            pool.shutdownNow();
+            launcher.shutdownNow();
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(3, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static final class TwoHopRejection extends InheritableThreadLocal<Integer> {
+        final Map<Thread, AtomicInteger> rejected = new ConcurrentHashMap<>();
+
+        @Override
+        protected Integer childValue(Integer hop) {
+            if (hop == 0) return 1;
+            rejected.computeIfAbsent(Thread.currentThread(), t -> new AtomicInteger())
+                    .incrementAndGet();
+            throw new SecurityException("launcher cannot create worker");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SUCCESS", "FAILED_RETAINED"})
+    void twoHopRejectionAtInitCannotStrandTerminalLogs(String outcome) throws Exception {
+        var engine = new RecordingSink();
+        var log = mock(Log.class);
+        var poison = new TwoHopRejection();
+        poison.set(0);
+        try {
+            start(log, engine);
+        } finally {
+            poison.remove();
+        }
+
+        var summary = event(EventType.SERVICE_STOP_SUMMARY, "INFO", Map.of("outcome", outcome));
+        List<Object> channels = List.of(field(output, "engine"), field(output, "task"));
+        try {
+            // Hold both launchers until closing is visible, so every rejection is a close attempt.
+            for (Object channel : channels) launcher(channel).execute(this::block);
+            output.publish(summary);
+            if ("FAILED_RETAINED".equals(outcome)) output.onTerminalFrozen();
+            else output.close();
+            release.countDown();
+
+            for (Object channel : channels) {
+                assertTerminated(channel);
+                ThreadPoolExecutor executor = field(channel, "executor");
+                for (var pool : List.of(launcher(channel), executor)) {
+                    assertEquals(0, pool.getPoolSize());
+                    assertTrue(pool.getQueue().isEmpty());
+                }
+                Deque<?> queue = field(channel, "queue");
+                assertTrue(queue.isEmpty());
+                assertNull(field(channel, "activeDrain"));
+                assertNull(field(channel, "sink"));
+            }
+            assertEquals(2, poison.rejected.size());
+            for (Thread thread : poison.rejected.keySet()) {
+                thread.join(2000);
+                assertFalse(thread.isAlive());
+                assertEquals(3, poison.rejected.get(thread).get());
+            }
+            assertEquals(6, stats.metricsInternalErrors.get());
+            assertEquals(List.of("SERVICE_STOP_SUMMARY", "close"), engine.steps);
+            verify(log).info(LogMetricsSink.format(summary));
+        } finally {
+            release.countDown();
+            for (Object channel : channels) {
+                launcher(channel).shutdownNow();
+                ThreadPoolExecutor executor = field(channel, "executor");
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void twoHopRejectionAtInitCannotStrandRetainedMailbox(boolean failingReconcile)
+            throws Exception {
+        var liveReconciles = new AtomicInteger();
+        var sink =
+                new RecordingSink() {
+                    @Override
+                    public void onReconcile(long version, List<RegisteredMetricEntry> live) {
+                        if (live.isEmpty()) super.onReconcile(version, live);
+                        else liveReconciles.incrementAndGet();
+                        if (failingReconcile) throw new IllegalStateException("reconcile failed");
+                    }
+                };
+        var log = mock(Log.class);
+        var engine = new RecordingSink();
+        var stop = new PaimonStopController("abcdefgh", 20, 1, 30);
+        var poison = new TwoHopRejection();
+        PaimonMetricsCoordinator coordinator;
+        poison.set(0);
+        try {
+            coordinator =
+                    new PaimonMetricsCoordinator(
+                            config,
+                            "012345abcdef",
+                            stop,
+                            new PaimonMicroBatchCoordinator(10, 1),
+                            log,
+                            System::nanoTime,
+                            List.of(sink));
+        } finally {
+            poison.remove();
+        }
+        try {
+            PaimonMetricsDispatcher dispatcher = field(coordinator, "dispatcher");
+            List<?> boxes = field(dispatcher, "mailboxes");
+            Object box = boxes.get(0);
+            Thread closer = field(box, "closeThread");
+            Object engineChannel = field(dispatcher, "engine");
+            PaimonMetricsRegistryTest.set(engineChannel, "sink", engine);
+            var channels = List.of(engineChannel, field(dispatcher, "task"), box);
+            var launchers = new ArrayList<Thread>();
+            // Hold all launches until the summary is queued and the terminal freeze is visible.
+            for (Object channel : channels) {
+                var launcher = launcher(channel);
+                launchers.add(launcher.submit(Thread::currentThread).get(2, TimeUnit.SECONDS));
+                launcher.execute(this::block);
+            }
+            stop.onTerminal(coordinator::onTerminalFreezeRequested);
+            coordinator.start();
+            Thread control = field(coordinator, "controlThread");
+            if (failingReconcile) {
+                // A lifecycle version gap requires a snapshot before resources close.
+                long version = coordinator.registry.snapshotActiveMetrics().snapshotVersion;
+                dispatcher.lifecycle(version + 2, ignored -> {});
+            }
+            stop.start();
+            stop.retain(stop.timeoutFailure(), this);
+            control.join(2000);
+            assertFalse(control.isAlive());
+            PaimonMetricEvent summary = field(coordinator, "terminalSummary");
+            assertEquals("FAILED_RETAINED", summary.fields.get("outcome"));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            release.countDown();
+            for (Thread thread : launchers) {
+                TimeUnit.NANOSECONDS.timedJoin(thread, deadline - System.nanoTime());
+                assertFalse(thread.isAlive(), thread.getName());
+                assertEquals(3, poison.rejected.get(thread).get());
+            }
+            for (Object channel : channels) {
+                ThreadPoolExecutor executor = field(channel, "executor");
+                assertEquals(60_000, executor.getKeepAliveTime(TimeUnit.MILLISECONDS));
+                assertEquals(channel != box, executor.isShutdown());
+                for (var pool : List.of(launcher(channel), executor)) {
+                    assertEquals(0, pool.getPoolSize());
+                    assertTrue(pool.getQueue().isEmpty());
+                }
+                assertNull(field(channel, "activeDrain"));
+            }
+            assertEquals(9, coordinator.stats.metricsInternalErrors.get());
+            assertEquals(
+                    List.of("DIAGNOSTIC_FAILURE", "SERVICE_STOP_SUMMARY", "close"), engine.steps);
+            verify(log).info(LogMetricsSink.format(summary));
+            assertEquals(Thread.State.NEW, closer.getState());
+            assertFalse((boolean) field(box, "closing"));
+            assertEquals(failingReconcile, (boolean) field(box, "needsReconcile"));
+            assertEquals(failingReconcile ? 3 : 0, liveReconciles.get());
+            assertEquals(failingReconcile ? 3 : 0, coordinator.stats.sinkFailures.get());
+            assertEquals(List.of("DIAGNOSTIC_FAILURE", "SERVICE_STOP_SUMMARY"), sink.steps);
+
+            coordinator.onResourcesClosed();
+            closer.join(2000);
+            assertEquals(Thread.State.TERMINATED, closer.getState());
+            assertTerminated(box);
+            assertSame(closer, sink.reconciler);
+            assertSame(closer, sink.closer);
+            assertEquals(
+                    failingReconcile
+                            ? List.of("sync0", "sync0", "sync0", "close")
+                            : List.of("sync0", "close"),
+                    sink.steps.subList(2, sink.steps.size()));
+            assertEquals(failingReconcile ? 6 : 0, coordinator.stats.sinkFailures.get());
+            assertEquals(9, coordinator.stats.metricsInternalErrors.get());
+        } finally {
+            release.countDown();
+            stop.complete(null);
+            coordinator.onResourcesClosed();
+            var cleanup =
+                    PaimonStopResources.class.getDeclaredMethod(
+                            "release", PaimonStopController.class);
+            cleanup.setAccessible(true);
+            cleanup.invoke(null, stop);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"normal", "childValue", "nullThread"})
+    void retainedFreezeReleasesLaunchersAndLateResourceCloseUsesReservedThread(String mode)
+            throws Exception {
+        var sink = new RecordingSink();
+        var stop = new PaimonStopController("abcdefgh", 20, 1, 30);
+        var coordinator =
+                new PaimonMetricsCoordinator(
+                        config,
+                        "012345abcdef",
+                        stop,
+                        new PaimonMicroBatchCoordinator(10, 1),
+                        mock(Log.class),
+                        System::nanoTime,
+                        List.of(sink));
+        stop.onTerminal(coordinator::onTerminalFreezeRequested);
+        coordinator.start();
+        try {
+            Thread control = field(coordinator, "controlThread");
+            PaimonMetricsDispatcher dispatcher = field(coordinator, "dispatcher");
+            Object engine = field(dispatcher, "engine");
+            Object task = field(dispatcher, "task");
+            List<?> boxes = field(dispatcher, "mailboxes");
+            Object box = boxes.get(0);
+            Thread closer = field(box, "closeThread");
+            Thread original = launcher(box).submit(Thread::currentThread).get(2, TimeUnit.SECONDS);
+            assertEquals(Thread.State.NEW, closer.getState());
+            assertTrue(closer.isDaemon());
+            assertNull(closer.getContextClassLoader());
+            assertNull(closer.getThreadGroup().getParent().getParent());
+            for (Object channel : List.of(engine, task, box)) {
+                assertFalse(launcher(channel).allowsCoreThreadTimeOut());
+                assertEquals(1, launcher(channel).getPoolSize());
+            }
+            stop.start();
+            stop.retain(stop.timeoutFailure(), this);
+            control.join(3000);
+            assertFalse(control.isAlive());
+            PaimonMetricEvent summary = field(coordinator, "terminalSummary");
+            assertEquals("FAILED_RETAINED", summary.fields.get("outcome"));
+            assertTerminated(engine);
+            assertTerminated(task);
+            var launcher = launcher(box);
+            ThreadPoolExecutor pool = field(box, "executor");
+            assertTrue(launcher.allowsCoreThreadTimeOut());
+            assertEquals(200, launcher.getKeepAliveTime(TimeUnit.MILLISECONDS));
+            assertEquals(60_000, pool.getKeepAliveTime(TimeUnit.MILLISECONDS));
+            // Only the healthy worker still has the production idle interval.
+            pool.setKeepAliveTime(80, TimeUnit.MILLISECONDS);
+            original.join(3000);
+            assertFalse(original.isAlive());
+            await(() -> launcher.getPoolSize() == 0 && pool.getPoolSize() == 0);
+            assertFalse(launcher.isShutdown());
+            assertEquals(Thread.State.NEW, closer.getState());
+            assertEquals(List.of("DIAGNOSTIC_FAILURE", "SERVICE_STOP_SUMMARY"), sink.steps);
+            var factory = launcher.getThreadFactory();
+            var starts = new AtomicInteger();
+            var inherited = new AtomicBoolean();
+            var poison =
+                    new InheritableThreadLocal<Boolean>() {
+                        @Override
+                        protected Boolean childValue(Boolean parent) {
+                            inherited.set(true);
+                            throw new SecurityException("cannot inherit caller state");
+                        }
+                    };
+            launcher.setThreadFactory(
+                    work -> {
+                        if (starts.incrementAndGet() == 1 && mode.equals("nullThread")) return null;
+                        return factory.newThread(work);
+                    });
+            if (mode.equals("childValue")) poison.set(true);
+            try {
+                coordinator.onResourcesClosed();
+            } finally {
+                poison.remove();
+            }
+            assertTerminated(box);
+            closer.join(2000);
+            assertEquals(Thread.State.TERMINATED, closer.getState());
+            assertSame(closer, sink.reconciler);
+            assertSame(closer, sink.closer);
+            assertNull(field(box, "closeThread"));
+            assertFalse(inherited.get());
+            assertEquals(0, starts.get());
+            var snapshot = coordinator.registry.snapshotActiveMetrics();
+            assertTrue(snapshot.live.isEmpty());
+            assertEquals(snapshot.snapshotVersion, (long) field(box, "lastReconciledVersion"));
+            assertEquals(
+                    List.of("DIAGNOSTIC_FAILURE", "SERVICE_STOP_SUMMARY", "sync0", "close"),
+                    sink.steps);
+            assertEquals(0, coordinator.stats.metricsInternalErrors.get());
+        } finally {
+            stop.complete(null);
+            coordinator.onResourcesClosed();
+            var cleanup =
+                    PaimonStopResources.class.getDeclaredMethod(
+                            "release", PaimonStopController.class);
+            cleanup.setAccessible(true);
+            cleanup.invoke(null, stop);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void freezeReleasesLauncherEvenWhenLogDeliveryBlocks(boolean alreadyDraining) throws Exception {
+        start(null, event -> block());
+        Object engine = field(output, "engine");
+        ThreadPoolExecutor worker = field(engine, "executor");
+        var launcher = launcher(engine);
+        var allowLaunch = new CountDownLatch(1);
+        try {
+            if (!alreadyDraining) {
+                launcher.submit(() -> allowLaunch.await(5, TimeUnit.SECONDS));
+            }
+            output.publish(regular);
+            if (alreadyDraining) assertTrue(entered.await(2, TimeUnit.SECONDS));
+            output.onTerminalFrozen();
+            allowLaunch.countDown();
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            assertTrue(launcher.awaitTermination(2, TimeUnit.SECONDS));
+            assertFalse(worker.isTerminated());
+        } finally {
+            allowLaunch.countDown();
+            release.countDown();
+        }
+        assertTerminated(engine);
+        assertEquals(0, stats.metricsInternalErrors.get());
+    }
+
+    private void assertDirectClose(Object box, RecordingSink sink, String... expected)
+            throws Exception {
+        assertTerminated(box);
+        assertTerminated(field(output, "engine"));
+        assertTerminated(field(output, "task"));
+        await(() -> sink.steps.contains("close"));
+        sink.closer.join(2000);
+        assertFalse(sink.closer.isAlive());
+        assertSame(sink.reconciler, sink.closer);
+        assertEquals(List.of(expected), sink.steps);
+        assertEquals(0, stats.metricsInternalErrors.get());
+    }
+
+    @Test
+    void lateCloseDuringLauncherIdleExitCannotStrandFinalDrain() throws Exception {
+        var sink = new RecordingSink();
+        start(null, NoopMetricsSink.INSTANCE, sink);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        var original = launcher(box);
+        var exiting = new AtomicReference<Thread>();
+        // ScheduledThreadPoolExecutor fixes its queue internally. Delegate to a real pool
+        // with the same getTask/worker-exit path and an observable empty-queue check.
+        var pool =
+                new ThreadPoolExecutor(
+                        1,
+                        1,
+                        80,
+                        TimeUnit.MILLISECONDS,
+                        pauseIdleExit(exiting),
+                        original.getThreadFactory());
+        var launcher = mock(ScheduledThreadPoolExecutor.class, delegatesTo(pool));
+        var inherited = new AtomicInteger();
+        var poison =
+                new InheritableThreadLocal<Boolean>() {
+                    @Override
+                    protected Boolean childValue(Boolean parent) {
+                        inherited.incrementAndGet();
+                        throw new SecurityException("cannot create a replacement launcher");
+                    }
+                };
+        try {
+            PaimonMetricsRegistryTest.set(box, "launcher", launcher);
+            original.shutdown();
+            assertTrue(original.awaitTermination(2, TimeUnit.SECONDS));
+            // processWorkerExit constructs replacements on the retiring thread itself.
+            pool.submit(() -> poison.set(true)).get(2, TimeUnit.SECONDS);
+            output.onTerminalFrozen();
+            await(entered);
+            assertEquals(1, launcher.getPoolSize());
+            poison.set(true);
+            try {
+                output.close();
+            } finally {
+                poison.remove();
+                release.countDown();
+            }
+            exiting.get().join(2000);
+            assertFalse(exiting.get().isAlive());
+            assertEquals(0, inherited.get());
+            assertTrue(pool.getQueue().isEmpty());
+            assertDirectClose(box, sink, "sync0", "close");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void lateCloseNeverCreatesLauncherOrWorkerFromTwoHopCaller() throws Exception {
+        var sink = new RecordingSink();
+        start(null, NoopMetricsSink.INSTANCE, sink);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        var launcher = launcher(box);
+        ThreadPoolExecutor pool = field(box, "executor");
+        var copies = new AtomicInteger();
+        var poison =
+                new InheritableThreadLocal<Integer>() {
+                    @Override
+                    protected Integer childValue(Integer hop) {
+                        copies.incrementAndGet();
+                        if (hop == 1) throw new SecurityException("launcher cannot create worker");
+                        return hop + 1;
+                    }
+                };
+        try {
+            output.onTerminalFrozen();
+            await(() -> launcher.getPoolSize() == 0 && pool.getPoolSize() == 0);
+            poison.set(0);
+            try {
+                output.close();
+            } finally {
+                poison.remove();
+            }
+            await(() -> copies.get() >= 2 || sink.steps.contains("close"));
+            assertEquals(0, copies.get());
+            assertEquals(0, launcher.getTaskCount());
+            assertEquals(0, pool.getLargestPoolSize());
+            assertDirectClose(box, sink, "sync0", "close");
+        } finally {
+            launcher.shutdownNow();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void postFreezeCloseDoesNotWaitForAnIdleWorkerToTimeOut() throws Exception {
+        var sink = new RecordingSink();
+        start(null, NoopMetricsSink.INSTANCE, sink);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        ThreadPoolExecutor pool = field(box, "executor");
+        pool.setKeepAliveTime(60, TimeUnit.SECONDS);
+        output.publish(regular);
+        await(() -> pool.getCompletedTaskCount() == 1);
+        assertEquals(1, pool.getPoolSize());
+        output.onTerminalFrozen();
+        output.close();
+        try {
+            assertDirectClose(box, sink, "WRITE_HEARTBEAT", "sync0", "close");
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    private BlockingQueue<Runnable> pauseIdleExit(AtomicReference<Thread> exiting) {
+        return new ArrayBlockingQueue<Runnable>(1) {
+            @Override
+            public boolean isEmpty() {
+                // Pause getTask after it observed an empty queue, before decrementing ctl.
+                boolean empty = super.isEmpty();
+                if (empty && exiting.compareAndSet(null, Thread.currentThread())) {
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        // shutdown() may wake an idle launcher while it is exiting.
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return empty;
+            }
+        };
+    }
+
+    private ThreadPoolExecutor pauseWorkerExit(Object box, AtomicReference<Thread> exiting)
+            throws Exception {
+        ThreadPoolExecutor original = field(box, "executor");
+        var pool =
+                new ThreadPoolExecutor(
+                        0,
+                        1,
+                        10,
+                        TimeUnit.MILLISECONDS,
+                        pauseIdleExit(exiting),
+                        original.getThreadFactory());
+        PaimonMetricsRegistryTest.set(box, "executor", pool);
+        original.shutdown();
+        output.publish(regular);
+        assertTrue(entered.await(2, TimeUnit.SECONDS));
+        return pool;
+    }
+
+    @Test
+    void replacementRegisteringBetweenConfirmationReadsKeepsOriginalDrain() throws Exception {
+        var sink = new RecordingSink();
+        start(null, NoopMetricsSink.INSTANCE, sink);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        var launcher = launcher(box);
+        ThreadPoolExecutor original = field(box, "executor");
+        var factory = original.getThreadFactory();
+        var exiting = new AtomicReference<Thread>();
+        var replacing = new CountDownLatch(1);
+        var register = new CountDownLatch(1);
+        var dequeue = new CountDownLatch(1);
+        var replacementObserved = new CountDownLatch(1);
+        var removals = new AtomicInteger();
+        var finishExit =
+                new FutureTask<>(
+                        () -> {
+                            register.countDown();
+                            exiting.get().join(2000);
+                            assertFalse(exiting.get().isAlive());
+                            return null;
+                        });
+        var pool =
+                new ThreadPoolExecutor(
+                        0, 1, 10, TimeUnit.MILLISECONDS, pauseIdleExit(exiting), factory) {
+                    @Override
+                    public int getPoolSize() {
+                        int size = super.getPoolSize();
+                        // A pool-first read returns a stale zero after W2 registers and W1 exits.
+                        if (size == 0 && replacing.getCount() == 0) finishExit.run();
+                        if (size == 1 && finishExit.isDone()) replacementObserved.countDown();
+                        return size;
+                    }
+
+                    @Override
+                    public boolean remove(Runnable task) {
+                        removals.incrementAndGet();
+                        return super.remove(task);
+                    }
+                };
+        Runnable drain;
+        try {
+            PaimonMetricsRegistryTest.set(box, "executor", pool);
+            original.shutdown();
+            output.publish(regular);
+            await(entered);
+            pool.setThreadFactory(
+                    work -> {
+                        replacing.countDown();
+                        await(register);
+                        return factory.newThread(
+                                () -> {
+                                    await(dequeue);
+                                    work.run();
+                                });
+                    });
+            output.close();
+            await(() -> !pool.getQueue().isEmpty());
+            drain = pool.getQueue().element();
+            release.countDown();
+            await(replacing);
+            // A live W1 short-circuits the size read. Let a full confirmation pass,
+            // then complete the same handoff if the stale-read hook never fired.
+            long before = launcher.getCompletedTaskCount();
+            await(() -> launcher.getCompletedTaskCount() >= before + 2);
+            finishExit.run();
+            finishExit.get(2, TimeUnit.SECONDS);
+            // Let confirm observe W2 in the pool while it still cannot take the drain.
+            await(replacementObserved);
+            assertEquals(1, pool.getPoolSize());
+            assertEquals(0, removals.get());
+            assertSame(drain, pool.getQueue().element());
+        } finally {
+            release.countDown();
+            register.countDown();
+            dequeue.countDown();
+        }
+        assertTerminated(box);
+        assertTrue((boolean) field(drain, "entered"));
+        assertEquals(2, pool.getCompletedTaskCount());
+        assertEquals(List.of("WRITE_HEARTBEAT", "sync0", "close"), sink.steps);
+        assertEquals(0, stats.metricsInternalErrors.get());
+    }
+
+    @Test
+    void slowHealthyReplacementKeepsOriginalDrainAcrossConfirmations() throws Exception {
+        var sink = new RecordingSink();
+        output =
+                new PaimonMetricsDispatcher(
+                        config,
+                        stats,
+                        null,
+                        registry::snapshotActiveMetrics,
+                        List.of(sink),
+                        NoopMetricsSink.INSTANCE,
+                        80,
+                        100);
+        registry.bind(output);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        var launcher = launcher(box);
+        var exiting = new AtomicReference<Thread>();
+        var pool = pauseWorkerExit(box, exiting);
+        var factory = pool.getThreadFactory();
+        var replacing = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        pool.setThreadFactory(
+                work -> {
+                    if (Thread.currentThread() == exiting.get()) {
+                        replacing.countDown();
+                        await(proceed);
+                    }
+                    return factory.newThread(work);
+                });
+        Runnable drain;
+        try {
+            output.close();
+            await(() -> !pool.getQueue().isEmpty());
+            drain = pool.getQueue().element();
+            release.countDown();
+            await(replacing);
+            assertEquals(0, pool.getPoolSize());
+            assertTrue(exiting.get().isAlive());
+            // Only confirmations remain. Allow for one already in flight, then five full intervals.
+            long before = launcher.getCompletedTaskCount();
+            await(() -> launcher.getCompletedTaskCount() >= before + 6);
+            assertEquals(0, stats.metricsInternalErrors.get());
+            assertSame(drain, pool.getQueue().element());
+        } finally {
+            release.countDown();
+            proceed.countDown();
+        }
+        assertTerminated(box);
+        assertTrue((boolean) field(drain, "entered"));
+        assertEquals(2, pool.getCompletedTaskCount());
+        assertEquals(List.of("WRITE_HEARTBEAT", "sync0", "close"), sink.steps);
+        assertEquals(0, stats.metricsInternalErrors.get());
     }
 
     @ParameterizedTest
@@ -197,24 +935,10 @@ class PaimonMetricsDispatcherTest {
         List<?> boxes = field(output, "mailboxes");
         Object box = boxes.get(0);
         ScheduledThreadPoolExecutor launcher = launcher(box);
-        ThreadPoolExecutor original = field(box, "executor");
-        ThreadFactory factory = original.getThreadFactory();
         var exiting = new AtomicReference<Thread>();
-        var queue =
-                new ArrayBlockingQueue<Runnable>(1) {
-                    @Override
-                    public boolean isEmpty() {
-                        // Pause getTask after it observed an empty queue, before decrementing ctl.
-                        boolean empty = super.isEmpty();
-                        if (empty && exiting.compareAndSet(null, Thread.currentThread())) block();
-                        return empty;
-                    }
-                };
-        var pool = new ThreadPoolExecutor(0, 1, 10, TimeUnit.MILLISECONDS, queue, factory);
-        PaimonMetricsRegistryTest.set(box, "executor", pool);
-        original.shutdown();
-        output.publish(regular);
-        assertTrue(entered.await(2, TimeUnit.SECONDS));
+        var pool = pauseWorkerExit(box, exiting);
+        var queue = pool.getQueue();
+        var factory = pool.getThreadFactory();
         Thread old = exiting.get();
         var failure = new SecurityException(mode);
         var replacements = new AtomicInteger();
@@ -503,6 +1227,83 @@ class PaimonMetricsDispatcherTest {
     }
 
     @Test
+    void permanentFinalReconcileFailureStillClosesAndReleasesSink() throws Exception {
+        var steps = new CopyOnWriteArrayList<String>();
+        var failing = new AtomicBoolean(true);
+        start(
+                null,
+                NoopMetricsSink.INSTANCE,
+                new PaimonMetricsSink() {
+                    public void onEvent(PaimonMetricEvent e) {}
+
+                    public void onReconcile(long version, List<RegisteredMetricEntry> live) {
+                        steps.add("sync" + live.size());
+                        if (failing.get()) throw new AssertionError("reconcile failed");
+                    }
+
+                    public void close() {
+                        steps.add("close");
+                        throw new IllegalStateException("close failed");
+                    }
+                });
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        try {
+            registry.close();
+            output.close();
+            assertTerminated(box);
+            assertEquals(List.of("sync0", "sync0", "sync0", "close"), steps);
+            assertEquals(4, stats.sinkFailures.get());
+            assertNull(field(box, "sink"));
+            assertNull(field(box, "snapshots"));
+        } finally {
+            failing.set(false); // Allow cleanup even if a regression retries forever.
+        }
+    }
+
+    @Test
+    void closeDuringThirdFrozenReconcileStillRunsFinalBarrier() throws Exception {
+        var attempts = new AtomicInteger();
+        var closedAfter = new AtomicInteger();
+        start(
+                null,
+                NoopMetricsSink.INSTANCE,
+                new PaimonMetricsSink() {
+                    public void onEvent(PaimonMetricEvent event) {}
+
+                    public void onReconcile(long version, List<RegisteredMetricEntry> live) {
+                        if (attempts.incrementAndGet() == 3) block();
+                        throw new IllegalStateException("reconcile failed");
+                    }
+
+                    public void close() {
+                        closedAfter.set(attempts.get());
+                    }
+                });
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        Thread closer = field(box, "closeThread");
+        var allowLaunch = new CountDownLatch(1);
+        launcher(box).execute(() -> await(allowLaunch));
+        try {
+            output.lifecycle(2, ignored -> {}); // A version gap requires a snapshot.
+            output.onTerminalFrozen();
+            allowLaunch.countDown();
+            await(entered);
+            output.close();
+            // The closer yields to the active drain before its third failure returns.
+            closer.join(2000);
+            assertEquals(Thread.State.TERMINATED, closer.getState());
+        } finally {
+            allowLaunch.countDown();
+            release.countDown();
+        }
+        assertTerminated(box);
+        assertEquals(6, closedAfter.get());
+        assertNull(field(box, "activeDrain"));
+    }
+
+    @Test
     void finalCloseWakesIdleBackoffImmediately() throws Exception {
         AtomicInteger callbacks = new AtomicInteger();
         CountDownLatch closed = new CountDownLatch(1);
@@ -540,5 +1341,74 @@ class PaimonMetricsDispatcherTest {
         output.close();
         assertTrue(closed.await(1, TimeUnit.SECONDS));
         assertEquals(1, callbacks.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lateCloseRacingInFlightLaunchStillTerminatesExecutorWithEmptyQueue(boolean pauseInOffer)
+            throws Exception {
+        var sink = new RecordingSink();
+        start(null, NoopMetricsSink.INSTANCE, sink);
+        List<?> boxes = field(output, "mailboxes");
+        Object box = boxes.get(0);
+        Thread closer = field(box, "closeThread");
+        ThreadPoolExecutor original = field(box, "executor");
+        var reached = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        var queue =
+                new ArrayBlockingQueue<Runnable>(1) {
+                    @Override
+                    public boolean offer(Runnable r) {
+                        if (pauseInOffer) {
+                            reached.countDown();
+                            await(proceed);
+                        }
+                        return super.offer(r);
+                    }
+                };
+        var pool =
+                new ThreadPoolExecutor(
+                        0,
+                        1,
+                        80,
+                        TimeUnit.MILLISECONDS,
+                        queue,
+                        work -> {
+                            throw new SecurityException("two-hop worker rejected");
+                        }) {
+                    @Override
+                    public void execute(Runnable command) {
+                        if (!pauseInOffer) {
+                            reached.countDown();
+                            await(proceed);
+                        }
+                        super.execute(command);
+                    }
+
+                    @Override
+                    public boolean remove(Runnable task) {
+                        boolean removed = super.remove(task);
+                        proceed.countDown();
+                        return removed;
+                    }
+                };
+        PaimonMetricsRegistryTest.set(box, "executor", pool);
+        original.shutdown();
+
+        try {
+            output.publish(event(EventType.SERVICE_STOP_SUMMARY, "INFO", Map.of()));
+            assertTrue(reached.await(2, TimeUnit.SECONDS));
+            output.onTerminalFrozen();
+            registry.close();
+            output.close();
+            assertTrue(proceed.await(2, TimeUnit.SECONDS));
+        } finally {
+            proceed.countDown();
+        }
+        closer.join(2000);
+        assertEquals(Thread.State.TERMINATED, closer.getState());
+        assertTerminated(box);
+        assertTrue(queue.isEmpty());
+        assertEquals(List.of("SERVICE_STOP_SUMMARY", "sync0", "close"), sink.steps);
     }
 }

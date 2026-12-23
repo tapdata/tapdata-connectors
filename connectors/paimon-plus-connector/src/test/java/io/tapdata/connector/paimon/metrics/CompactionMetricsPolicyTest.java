@@ -11,14 +11,17 @@ import static java.util.concurrent.TimeUnit.*;
 import io.tapdata.connector.paimon.metrics.CommitMetricsPolicyTest.Fixture;
 import io.tapdata.connector.paimon.service.PaimonStopController;
 import io.tapdata.connector.paimon.write.*;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 
 import org.apache.paimon.compact.CompactResult;
 import org.apache.paimon.compact.CompactTask;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.BucketMode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -55,6 +58,51 @@ class CompactionMetricsPolicyTest {
         assertEquals(0, table.runningTasks.get());
         assertEquals(0, table.waitingTasks.get());
         assertNull(table.runningTask.get());
+    }
+
+    @Test
+    void initialSummaryIncludesCompactionCompletedInsideFirstBatch(@TempDir Path temp)
+            throws Exception {
+        try (Local f = new Local(temp)) {
+            var table = f.create("first_batch", "2", false, true);
+            var event =
+                    spy(
+                            new TapInsertRecordEvent()
+                                    .init()
+                                    .table(table.getName())
+                                    .after(Map.of("id", 1, "pt", 1)));
+            var file = mock(DataFileMeta.class);
+            when(file.fileSize()).thenReturn(100L);
+            var result = new CompactResult(List.of(file, file), List.of(file));
+            var submitted = new AtomicBoolean();
+            doAnswer(
+                            invocation -> {
+                                // Preflight reads the image before the writer is installed.
+                                var writer = f.writer(table);
+                                if (writer != null && submitted.compareAndSet(false, true)) {
+                                    PaimonCompactionLifecycle lifecycle =
+                                            field(writer, "compactionLifecycle");
+                                    lifecycle.compactionExecutor()
+                                            .submit(task(() -> result))
+                                            .get(3, SECONDS);
+                                    // Future.get precedes the executor's terminal callback.
+                                    f.first(EventType.COMPACTION_COMPLETED);
+                                    assertEquals(0, f.metrics.stats.totalRecords.get());
+                                    f.clock.addAndGet(SECONDS.toNanos(2));
+                                }
+                                return invocation.callRealMethod();
+                            })
+                    .when(event)
+                    .getAfter();
+            f.write(table, event, false);
+            f.service.afterInitialSync(f.context, table);
+            var summary = f.first(EventType.INITIAL_SYNC_SUMMARY).fields;
+            assertEquals(1L, summary.get("totalRecords"));
+            assertEquals(1L, summary.get("compactionsCompleted"));
+            assertEquals(200L, summary.get("taskCompactionInputBytes"));
+            assertEquals(100L, summary.get("taskCompactionOutputBytes"));
+            assertEquals(2000L, summary.get("elapsedMs"));
+        }
     }
 
     @Test
@@ -296,16 +344,17 @@ class CompactionMetricsPolicyTest {
                         }
                         return new Thread(worker);
                     });
-            var future = CompletableFuture.supplyAsync(() -> e.submit(task(CompactResult::new)));
             try {
+                var future = CompletableFuture.supplyAsync(() -> e.submit(task(CompactResult::new)));
                 assertTrue(paused.await(3, SECONDS));
                 f.stop.complete(null);
                 f.first(EventType.SERVICE_STOP_SUMMARY);
+                release.countDown();
+                future.get(3, SECONDS).get(3, SECONDS);
             } finally {
                 release.countDown();
+                e.shutdownNow();
             }
-            future.get(3, SECONDS).get(3, SECONDS);
-            e.shutdown();
             assertTrue(e.awaitTermination(3, SECONDS));
             empty(f.table);
             assertEquals(0, f.c.stats.compactionsCompleted.get());

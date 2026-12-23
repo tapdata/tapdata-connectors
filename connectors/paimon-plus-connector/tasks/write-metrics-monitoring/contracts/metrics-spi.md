@@ -111,10 +111,10 @@ public interface PaimonMetricsSink extends AutoCloseable {
      * overflow OR a failed onMetricRegistered/onMetricGroupClosed callback (in both cases, stale
      * queued lifecycle commands are purged under mailboxLock and needsReconcile=true triggers
      * bounded backoff self-wakeup even on an idle mailbox — R3-P1-02 / R4-P1-05 / M23).
-     * Pull/registry sinks MUST replace their active series map with authoritativeLiveMetrics;
-     * LogMetricsSink documents a no-op since it holds no series map. If onReconcile throws,
-     * dispatcher increments sinkFailures, keeps needsReconcile=true, retries on backoff wakeup,
-     * and wakes immediately for a final close reconcile barrier before sink.close().
+     * Pull/registry sinks MUST replace their active series map with authoritativeLiveMetrics.
+     * Each non-fatal failure increments sinkFailures and triggers backoff during normal operation.
+     * Close wakes the mailbox immediately. The final empty snapshot gets at most three attempts
+     * before sink.close(), even if every attempt fails.
      */
     default void onReconcile(long snapshotVersion, List<RegisteredMetricEntry> authoritativeLiveMetrics) {}
 
@@ -208,8 +208,8 @@ public interface PaimonCompactionObserver {
 
 - **SLF4J 通道**：Logger `io.tapdata.connector.paimon.metrics`，前缀 `[paimon-metrics] `，固定头 `event=... owner=... [table=...] ...`，严格标量字段 + 白名单 `errorSummary`；异步队列 `1024`，满丢弃计 `droppedEngineEvents`。
 - **任务 `Log` 通道**：单一 `taskQueueLock` 保护 `ArrayDeque`（容量 `256`，原子预留 `32` 高优先级槽位，M22），双重白名单守卫仅允许 `INITIAL_SYNC_SUMMARY`、`SERVICE_STOP_SUMMARY`、`DEGRADATION_ALERT`；满丢弃计 `droppedTaskLogs`。
-- **外部 Sink 邮箱**：每 Sink 独立有序 FIFO 队列（容量 `1024`），每条生命周期命令携带注册表单调 `registryVersion`。当生命周期命令溢出**或**正常出队执行 `onMetricRegistered`/`onMetricGroupClosed` 抛出异常时（R4-P1-05），均在 `mailboxLock` 内先清空所有陈旧生命周期命令、递增 `reconcileEpoch` 置 `needsReconcile=true`。当 `needsReconcile=true` 时，工作线程在锁外按有界指数退避（默认 `100ms → 5s`，测试可注入）自主唤醒重试 `onReconcile(snapshotVersion, authoritativeLiveMetrics)`（即使邮箱空闲无新事件）；成功后推进 `lastReconciledVersion` 丢弃 `<= lastReconciledVersion` 的过时命令，失败则计 `sinkFailures` 保持 `needsReconcile=true` 继续退避重试；最终关闭对账屏障与 `sink.close()` 由定稿后的单消费者 `performResourceCloseLocked()` 统一立即唤醒触发（绝不早于终态定稿，M23 / R6-P1-01）。
-- **关闭顺序与线程（区分控制线程与分发线程）**：专用根 `ThreadGroup` 工厂显式 `setContextClassLoader(null)`（不依赖保留调用方 TCCL 的 `PaimonBackgroundThreads`）。其中异步分发通道采用 `core=0, max=1, keepAlive=60s` 空闲可退线程，专用 `metricsControlThread` 为单一 `daemon` 控制线程（运行期不空闲退出，仅在 `TERMINAL_FROZEN` 并排空关闭后退出）。提前到达的 `onResourcesClosed()` 仅发布 `volatile resourcesCloseRequested=true` 并唤醒控制线程；实际关闭残余 Scope、触发最终 Sink 对账与 `sink.close()` 以及断开对 `PaimonService`/Collector/原生 Gauge 强引用均统一由定稿后的单消费者 `performResourceCloseLocked()` 执行。
+- **外部 Sink 邮箱**：每 Sink 独立有序 FIFO 队列（容量 `1024`），每条生命周期命令携带注册表单调 `registryVersion`。当生命周期命令溢出**或**正常出队执行 `onMetricRegistered`/`onMetricGroupClosed` 抛出异常时（R4-P1-05），均在 `mailboxLock` 内先清空所有陈旧生命周期命令、递增 `reconcileEpoch` 置 `needsReconcile=true`。当 `needsReconcile=true` 时，工作线程在锁外按有界指数退避（默认 `100ms → 5s`，测试可注入）自主唤醒重试 `onReconcile(snapshotVersion, authoritativeLiveMetrics)`（即使邮箱空闲无新事件）；成功后推进 `lastReconciledVersion` 丢弃 `<= lastReconciledVersion` 的过时命令，失败则计 `sinkFailures` 保持 `needsReconcile=true` 继续退避重试；定稿后的单消费者 `performResourceCloseLocked()` 唤醒邮箱并触发最终空快照对账。最终对账最多尝试 3 次，成功或用尽预算后调用一次 `sink.close()`。每次非致命异常都计入 `sinkFailures`，即使关闭抛错也释放引用并关闭两个线程池。
+- **关闭顺序与线程（区分控制线程与分发线程）**：专用根 `ThreadGroup` 工厂显式 `setContextClassLoader(null)`（不依赖保留调用方 TCCL 的 `PaimonBackgroundThreads`）。各通道的 worker 采用 `core=0, max=1, keepAlive=60s`，独立 launcher 在运行期预启动且不超时。终态汇总入队后，两个日志通道排空并关闭。外部 Sink 的 launcher 在空闲 60 秒后退出。冻结后收到资源释放请求时，由正在排空邮箱的 worker 或初始化时预建的关闭线程完成最终对账和关闭，无需重启 launcher。专用 `metricsControlThread` 为单一 `daemon` 控制线程（运行期不空闲退出，仅在 `TERMINAL_FROZEN` 并排空关闭后退出）。提前到达的 `onResourcesClosed()` 仅发布 `volatile resourcesCloseRequested=true` 并唤醒控制线程；实际关闭残余 Scope、触发最终 Sink 对账与 `sink.close()` 以及断开对 `PaimonService`/Collector/原生 Gauge 强引用均统一由定稿后的单消费者 `performResourceCloseLocked()` 执行。
 
 ---
 

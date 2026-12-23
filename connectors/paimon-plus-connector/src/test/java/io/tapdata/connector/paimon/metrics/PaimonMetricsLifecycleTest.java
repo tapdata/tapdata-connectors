@@ -18,6 +18,7 @@ import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterRuntimeFactory
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.crosspartition.GlobalIndexAssigner;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,6 +35,93 @@ import java.util.function.LongSupplier;
 
 class PaimonMetricsLifecycleTest {
     @TempDir Path temp;
+
+    @Test
+    void stopDoesNotRepeatFirstStickyFailureWhenAnotherTableFinishesReportingFirst()
+            throws Exception {
+        try (Fixture f = new Fixture()) {
+            var a = f.table;
+            var b = f.c.openTable("db.b", a.capabilities);
+            b.bound();
+            b.install();
+            var failureA = new IllegalStateException("sticky failure");
+            var failureB = new IOException("second table");
+            assertTrue(a.beginCommit(CommitTrigger.SIZE));
+            assertTrue(b.beginCommit(CommitTrigger.SIZE));
+            // A wins the service's sticky-failure race, but B reaches finishCommit first.
+            b.finishCommit(failureB);
+            a.finishCommit(failureA);
+            f.stop.complete(failureA);
+
+            var summary = f.first(EventType.SERVICE_STOP_SUMMARY);
+            assertSame(failureA, f.stop.terminal().failure);
+            assertEquals("FAILED", summary.get("outcome"));
+            assertEquals(2L, summary.get("commitFailures"));
+            assertFalse(
+                    f.events(EventType.DIAGNOSTIC_FAILURE).stream()
+                            .anyMatch(e -> "STOP_CONTROL".equals(e.fields.get("failureStage"))));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void stickyCommitFailureSurvives130TablesInEitherReportOrder(boolean reportLast)
+            throws Exception {
+        var f = new Local(temp);
+        var first = new IllegalStateException("table 1");
+        var workers = Executors.newFixedThreadPool(8);
+        try {
+            var record =
+                    PaimonService.class.getDeclaredMethod(
+                            "recordStickyFailure", Throwable.class, FailureStage.class, String.class);
+            record.setAccessible(true);
+            var capabilities = new TableMetricCapabilities(BucketMode.HASH_FIXED, true, false, 30);
+            var tables = new ArrayList<PaimonTableMetricsCollector>();
+            // Admit every commit before the first failure fences new ingress.
+            for (int i = 1; i <= 130; i++) {
+                var table = f.metrics.openTable("db.t" + i, capabilities);
+                table.bound();
+                table.install();
+                assertTrue(table.beginCommit(CommitTrigger.SIZE));
+                tables.add(table);
+            }
+            var winner = tables.get(0);
+            record.invoke(f.service, first, null, winner.table);
+            if (!reportLast) winner.finishCommit(first);
+            var others = new ArrayList<Callable<Void>>();
+            for (var table : tables.subList(1, tables.size())) {
+                others.add(
+                        () -> {
+                            var failure = new IOException(table.table);
+                            record.invoke(f.service, failure, null, table.table);
+                            table.finishCommit(failure);
+                            return null;
+                        });
+            }
+            for (var result : workers.invokeAll(others, 10, SECONDS)) result.get();
+            if (reportLast) winner.finishCommit(first);
+        } finally {
+            workers.shutdownNow();
+            try {
+                f.close();
+            } catch (IllegalStateException sticky) {
+                assertSame(first, sticky);
+            }
+        }
+        var summary = f.first(EventType.SERVICE_STOP_SUMMARY);
+        assertSame(first, f.stop.terminal().failure);
+        assertEquals("FAILED", summary.fields.get("outcome"));
+        assertEquals(130L, summary.fields.get("commitFailures"));
+        var alerts = f.events(EventType.DEGRADATION_ALERT);
+        assertEquals(130, alerts.size());
+        assertTrue(alerts.stream().allMatch(e -> "COMMIT_FAILED".equals(e.fields.get("alertCode"))));
+        assertEquals("db.t1", alerts.get(reportLast ? 129 : 0).tableKey);
+        assertEquals(
+                0,
+                f.events(EventType.DIAGNOSTIC_FAILURE).stream()
+                        .filter(e -> "STOP_CONTROL".equals(e.fields.get("failureStage")))
+                        .count());
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"BUDGET_EXHAUSTED", "STOP_CANCELLED", "NATIVE_FAILURE", "ADMITTED"})

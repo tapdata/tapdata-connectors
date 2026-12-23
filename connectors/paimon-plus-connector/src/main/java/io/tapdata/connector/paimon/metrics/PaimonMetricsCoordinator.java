@@ -9,11 +9,14 @@ import io.tapdata.entity.logger.Log;
 
 import org.apache.paimon.table.FileStoreTable;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -24,6 +27,8 @@ import java.util.function.LongSupplier;
 
 /** Service-local coordinator. No worker ever needs a service/context monitor to finalize. */
 public final class PaimonMetricsCoordinator {
+    private static final int MAX_REPORTED_FAILURES = 128;
+
     enum State {
         NEW,
         RUNNING,
@@ -41,7 +46,12 @@ public final class PaimonMetricsCoordinator {
     final PaimonMetricsConfig config;
     final ServiceLifetimeStats stats;
     final AlertMetricsPolicy alerts;
-    private volatile Throwable reportedFailure;
+    private final Set<Throwable> reportedFailures =
+            Collections.newSetFromMap(new IdentityHashMap<>());
+    // Guarded by reportedFailures. The service's first failure must survive FIFO eviction.
+    private final ArrayDeque<Throwable> reportedFailureOrder = new ArrayDeque<>();
+    private Throwable stickyFailure;
+    private boolean stickyFailureReported;
     final PaimonMetricsRegistry registry;
     private final PaimonMetricsDispatcher dispatcher;
     private final String owner;
@@ -219,13 +229,49 @@ public final class PaimonMetricsCoordinator {
     public void diagnostic(String table, FailureStage stage, Throwable failure) {
         admit(
                 () -> {
-                    reportedFailure = failure;
+                    rememberFailure(failure);
                     alerts.diagnostic(table, stage, failure);
                 });
     }
 
     void commitFailed(Throwable failure) {
-        reportedFailure = failure;
+        rememberFailure(failure);
+    }
+
+    // Tables can finish reporting in a different order from sticky failure registration.
+    public void pinStickyFailure(Throwable failure) {
+        if (failure == null) return;
+        synchronized (reportedFailures) {
+            stickyFailure = failure;
+            if (reportedFailures.contains(failure)) stickyFailureReported = true;
+        }
+    }
+
+    private void rememberFailure(Throwable failure) {
+        if (failure == null) return;
+        synchronized (reportedFailures) {
+            if (failure == stickyFailure) stickyFailureReported = true;
+            if (reportedFailures.contains(failure)) return;
+            if (reportedFailures.size() >= MAX_REPORTED_FAILURES) {
+                reportedFailures.remove(reportedFailureOrder.removeFirst());
+            }
+            reportedFailures.add(failure);
+            reportedFailureOrder.addLast(failure);
+        }
+    }
+
+    private boolean shouldReportTerminalFailure(Throwable failure) {
+        synchronized (reportedFailures) {
+            boolean reported =
+                    failure != null
+                            && ((failure == stickyFailure && stickyFailureReported)
+                                    || reportedFailures.contains(failure));
+            stickyFailure = null;
+            stickyFailureReported = false;
+            reportedFailures.clear();
+            reportedFailureOrder.clear();
+            return failure != null && !reported;
+        }
     }
 
     public void callback(CallbackResult result, long nanos) {
@@ -355,13 +401,12 @@ public final class PaimonMetricsCoordinator {
                                         stats.startedAtNanos);
                         for (PaimonTableMetricsCollector table : activeScopes())
                             MetricsGuard.run(stats.metricsInternalErrors, table::flush);
-                        if (terminal.failure != null && terminal.failure != reportedFailure) {
+                        if (shouldReportTerminalFailure(terminal.failure)) {
                             alerts.diagnostic(
                                     terminal.table == null ? MetricScopeId.SERVICE : terminal.table,
                                     FailureStage.STOP_CONTROL,
                                     terminal.failure);
                         }
-                        reportedFailure = null;
                         terminalSummary =
                                 event(
                                         EventType.SERVICE_STOP_SUMMARY,
@@ -370,6 +415,7 @@ public final class PaimonMetricsCoordinator {
                         dispatcher.publish(terminalSummary);
                     });
             terminalFinalized = true;
+            MetricsGuard.run(stats.metricsInternalErrors, dispatcher::onTerminalFrozen);
         } finally {
             lifecycleRwLock.writeLock().unlock();
             controlExited = true;
@@ -391,11 +437,19 @@ public final class PaimonMetricsCoordinator {
             if ((state.get() == State.NEW || terminalFinalized)
                     && resourcesCloseRequested
                     && !resourcesClosed) {
+                boolean shouldCloseDispatcher = false;
                 lifecycleRwLock.writeLock().lock();
                 try {
-                    performResourceCloseLocked();
+                    if (!resourcesClosed) {
+                        performResourceCloseLocked();
+                        shouldCloseDispatcher = true;
+                    }
                 } finally {
                     lifecycleRwLock.writeLock().unlock();
+                }
+                // A late close may have to construct a new launcher thread.
+                if (shouldCloseDispatcher) {
+                    MetricsGuard.run(stats.metricsInternalErrors, dispatcher::close);
                 }
             }
             missed = lifecycleDrainWip.addAndGet(-missed);
@@ -408,7 +462,6 @@ public final class PaimonMetricsCoordinator {
             tables.clear();
         }
         MetricsGuard.run(stats.metricsInternalErrors, registry::close);
-        MetricsGuard.run(stats.metricsInternalErrors, dispatcher::close);
         batches = null;
         stopController = null;
         pendingTerminal = null;

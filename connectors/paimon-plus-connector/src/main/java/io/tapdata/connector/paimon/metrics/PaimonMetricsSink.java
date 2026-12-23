@@ -20,10 +20,10 @@ public interface PaimonMetricsSink extends AutoCloseable {
      * overflow OR a failed onMetricRegistered/onMetricGroupClosed callback (in both cases, stale
      * queued lifecycle commands are purged under mailboxLock and needsReconcile=true triggers
      * bounded backoff self-wakeup even on an idle mailbox — R3-P1-02 / R4-P1-05 / M23).
-     * Pull/registry sinks MUST replace their active series map with authoritativeLiveMetrics;
-     * LogMetricsSink documents a no-op since it holds no series map. If onReconcile throws,
-     * dispatcher increments sinkFailures, keeps needsReconcile=true, retries on backoff wakeup, and
-     * wakes immediately for a final close reconcile barrier before sink.close().
+     * Pull/registry sinks MUST replace their active series map with authoritativeLiveMetrics.
+     * Each non-fatal failure increments sinkFailures and triggers backoff during normal operation.
+     * Close wakes the mailbox immediately. The final empty snapshot gets at most three attempts
+     * before sink.close(), even if every attempt fails.
      */
     default void onReconcile(
             long snapshotVersion, List<RegisteredMetricEntry> authoritativeLiveMetrics) {}

@@ -36,19 +36,24 @@ class PaimonDualHistogramTest {
                         () -> {
                             for (int i = 0; i < 20000 || !sampled.get(); i++) h.update(1000);
                         });
-        do {
-            HistogramSnapshot s = h.snapshot();
-            long[] buckets = s.cumulativeBucketCounts();
-            assertEquals(s.count(), buckets[15]);
-            assertEquals(s.count(), s.sumSeconds(), 0);
-            for (int j = 1; j < 16; j++) assertTrue(buckets[j] >= buckets[j - 1]);
-            buckets[15] = -1;
-            s.upperBoundsSeconds()[15] = -1;
-            assertEquals(s.count(), s.cumulativeBucketCounts()[15]);
-            assertEquals(Double.POSITIVE_INFINITY, s.upperBoundsSeconds()[15]);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        try {
+            do {
+                HistogramSnapshot s = h.snapshot();
+                long[] buckets = s.cumulativeBucketCounts();
+                assertEquals(s.count(), buckets[15]);
+                assertEquals(s.count(), s.sumSeconds(), 0);
+                for (int j = 1; j < 16; j++) assertTrue(buckets[j] >= buckets[j - 1]);
+                buckets[15] = -1;
+                s.upperBoundsSeconds()[15] = -1;
+                assertEquals(s.count(), s.cumulativeBucketCounts()[15]);
+                assertEquals(Double.POSITIVE_INFINITY, s.upperBoundsSeconds()[15]);
+                sampled.set(true);
+            } while (!writer.isDone() && System.nanoTime() - deadline < 0);
+        } finally {
             sampled.set(true);
-        } while (!writer.isDone());
-        writer.get(3, TimeUnit.SECONDS);
+            writer.get(3, TimeUnit.SECONDS);
+        }
     }
 
     @Test

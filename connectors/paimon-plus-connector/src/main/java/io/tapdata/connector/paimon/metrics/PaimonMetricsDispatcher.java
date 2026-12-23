@@ -12,16 +12,19 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** One ordered drain per channel. Neither callbacks nor snapshot reads run under queue locks. */
 final class PaimonMetricsDispatcher implements AutoCloseable {
+    private static final int MAX_FINAL_RECONCILE_ATTEMPTS = 3;
     private final ServiceLifetimeStats stats;
     private final Channel engine;
     private final Channel task;
     private final List<Channel> mailboxes = new ArrayList<>();
     private volatile Log taskLog;
+    private volatile boolean terminalFrozen;
 
     PaimonMetricsDispatcher(
             PaimonMetricsConfig config,
@@ -113,11 +116,27 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
         for (Channel box : mailboxes) box.offer(command);
     }
 
-    @Override
-    public void close() {
+    void onTerminalFrozen() {
+        finishLogs();
+        // Retained resources may never close. Late close has its own unstarted thread.
+        terminalFrozen = true;
+        for (Channel box : mailboxes) {
+            long idleMs = box.executor.getKeepAliveTime(TimeUnit.MILLISECONDS);
+            box.launcher.setKeepAliveTime(
+                    Math.max(1L, Math.min(idleMs, box.retryMs * 2)), TimeUnit.MILLISECONDS);
+            box.launcher.allowCoreThreadTimeOut(true);
+        }
+    }
+
+    private void finishLogs() {
         taskLog = null;
         engine.finish();
         task.finish();
+    }
+
+    @Override
+    public void close() {
+        finishLogs(); // Also covers rollback before the control thread started.
         for (Channel box : mailboxes) box.finish();
     }
 
@@ -134,6 +153,7 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
     }
 
     private final class Channel {
+        private static final int MAX_CLOSE_LAUNCH_FAILURES = 3;
         final Object mailboxLock = new Object();
         final ArrayDeque<Command> queue = new ArrayDeque<>();
         final ScheduledThreadPoolExecutor launcher;
@@ -144,8 +164,13 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
         final long retryMs;
         PaimonMetricsSink sink;
         Supplier<PaimonMetricsRegistry.Snapshot> snapshots;
+        private Thread closeThread;
+        private volatile Thread lastWorker;
         boolean scheduled;
+        Drain activeDrain;
+        boolean draining;
         boolean closing;
+        int closeLaunchFailures;
         boolean needsReconcile;
         long reconcileEpoch;
         long lastReconciledVersion;
@@ -168,6 +193,12 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
             this.dropped = dropped;
             this.snapshots = snapshots;
             this.retryMs = retryMs;
+            // Construct during initialization so late close never inherits the caller's
+            // thread locals, even indirectly via a replacement launcher or worker.
+            if (snapshots != null) {
+                closeThread =
+                        MetricsThreads.create(this::runPostFreezeClose, "paimon-metrics-close-" + name);
+            }
             // Thread construction can block in an inherited thread-local callback.
             launcher =
                     new ScheduledThreadPoolExecutor(
@@ -206,7 +237,9 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
                     }
                     queue.addLast(c);
                 }
-                if (!requestDrain()) return;
+                // Leave post-freeze commands (including registry removals) in FIFO order
+                // for finish(). The launcher may already have timed out.
+                if (terminalFrozen || !requestDrain()) return;
             }
             launcher.execute(this::launch);
         }
@@ -247,12 +280,18 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
         }
 
         void launch() {
-            Drain work = new Drain();
+            Drain work;
+            synchronized (mailboxLock) {
+                if (!scheduled || draining || activeDrain != null || launcher.isShutdown()) return;
+                work = new Drain();
+                activeDrain = work;
+            }
             try {
                 executor.execute(work);
             } catch (Throwable failure) {
                 MetricsGuard.nonFatal(failure);
                 // With core=0 even a failed execute can leave work in the queue.
+                if (executor.isShutdown()) executor.remove(work);
             }
             // An idle worker counted by execute may exit and fail to start its replacement.
             // Only entry into this specific drain acknowledges the reservation.
@@ -265,15 +304,24 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
 
             @Override
             public void run() {
+                lastWorker = Thread.currentThread();
                 synchronized (this) {
                     entered = true;
-                    if (confirmation != null) confirmation.cancel(false);
+                    cancelConfirmation();
+                }
+                synchronized (mailboxLock) {
+                    if (activeDrain != this || draining) return;
+                    draining = true;
                 }
                 drain();
             }
 
+            synchronized void cancelConfirmation() {
+                if (confirmation != null) confirmation.cancel(false);
+            }
+
             synchronized void scheduleConfirmation() {
-                if (!entered) {
+                if (!entered && !launcher.isShutdown()) {
                     confirmation = launcher.schedule(this::confirm, retryMs, TimeUnit.MILLISECONDS);
                 }
             }
@@ -281,22 +329,53 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
             private void confirm() {
                 synchronized (mailboxLock) {
                     // Closing still needs its final drain until the worker shuts down.
-                    if (!scheduled || executor.isShutdown()) return;
+                    if (!scheduled || launcher.isShutdown() || executor.isShutdown()) return;
                 }
                 synchronized (this) {
                     if (entered) return;
+                    // processWorkerExit registers a replacement before the retiring thread
+                    // dies. Read liveness first so a stale empty pool cannot span that handoff.
+                    Thread retiring = lastWorker;
+                    boolean retiringAlive = retiring != null && retiring.isAlive();
+                    if (retiringAlive || executor.getPoolSize() != 0) {
+                        scheduleConfirmation();
+                        return;
+                    }
+                    // A replacement can register and dequeue this drain between the
+                    // pool-size check and remove. It still owns the reservation.
                     if (!executor.remove(this) && executor.getPoolSize() != 0) {
-                        // Already taken by a worker that has not yet reached run().
                         scheduleConfirmation();
                         return;
                     }
                 }
-                stats.metricsInternalErrors.incrementAndGet();
+                boolean drainOnLauncher;
+                boolean shutdownExecutor;
+                synchronized (mailboxLock) {
+                    if (activeDrain != this || draining || launcher.isShutdown()) return;
+                    stats.metricsInternalErrors.incrementAndGet();
+                    drainOnLauncher =
+                            (closing || terminalFrozen)
+                                    && ++closeLaunchFailures >= MAX_CLOSE_LAUNCH_FAILURES;
+                    shutdownExecutor = closing;
+                    if (drainOnLauncher) {
+                        // Keep this reservation. Inherited thread state can reject every worker.
+                        draining = true;
+                    } else {
+                        activeDrain = null;
+                    }
+                }
+                if (drainOnLauncher) {
+                    if (shutdownExecutor) executor.shutdown();
+                    drain();
+                    return;
+                }
                 launch();
             }
         }
 
         void finish() {
+            Thread closer;
+            boolean submit = false;
             synchronized (mailboxLock) {
                 if (closing) return;
                 closing = true;
@@ -307,17 +386,68 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
                     retryAt = System.nanoTime();
                     backoff = retryMs;
                 }
-                if (!requestDrain()) return;
+                closer = terminalFrozen ? closeThread : null;
+                closeThread = null;
+                if (closer != null) {
+                    mailboxLock.notifyAll();
+                } else {
+                    submit = requestDrain();
+                    if (!submit && !draining) return; // Startup still needs confirmation.
+                }
             }
-            launcher.execute(this::launch);
+            if (closer != null) closer.start();
+            else if (submit) launcher.execute(this::launch);
+            else launcher.shutdown();
         }
 
-        void drain() {
+        private void runPostFreezeClose() {
+            launcher.shutdown();
+            Drain orphan;
+            for (; ; ) {
+                synchronized (mailboxLock) {
+                    if (sink == null) {
+                        executor.shutdown();
+                        return;
+                    }
+                    // An entered worker owns the final barrier and close.
+                    if (draining) return;
+                    Thread retiring = lastWorker;
+                    if (executor.getPoolSize() == 0 && (retiring == null || !retiring.isAlive())) {
+                        orphan = activeDrain;
+                        if (orphan != null) orphan.cancelConfirmation();
+                        activeDrain = new Drain();
+                        scheduled = true;
+                        draining = true;
+                        break;
+                    }
+                    // A worker that already released its drain may be parked in getTask()
+                    // for the full keep-alive. Wake it without interrupting an assigned drain.
+                    if (activeDrain == null && !executor.isShutdown()) executor.shutdown();
+                }
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+                Thread.interrupted();
+            }
+            executor.shutdown();
+            if (orphan != null) executor.remove(orphan);
+            drain();
+        }
+
+        private void releaseDrain() {
+            scheduled = false;
+            draining = false;
+            activeDrain = null;
+        }
+
+        private void drain() {
+            int frozenFailures = 0;
+            int finalFailures = 0;
             for (; ; ) {
                 Command command = null;
                 long epoch;
                 boolean finalBarrier;
                 synchronized (mailboxLock) {
+                    // Once entered, this worker owns the close even if a callback blocks.
+                    if (closing && !launcher.isShutdown()) launcher.shutdown();
                     epoch = reconcileEpoch;
                     finalBarrier = closing && queue.isEmpty();
                     long delay = retryAt - System.nanoTime();
@@ -326,11 +456,15 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
                         continue;
                     }
                     if (!finalBarrier) {
-                        if (!needsReconcile || closing || delay > 0) {
+                        // Exhaustion stops retries, but queued events still drain. Leave
+                        // needsReconcile set for finish() and its separate final barrier.
+                        boolean retryReconcile =
+                                needsReconcile && frozenFailures < MAX_FINAL_RECONCILE_ATTEMPTS;
+                        if (!retryReconcile || closing || delay > 0) {
                             command = queue.pollFirst();
                             if (command == null) {
-                                if (!needsReconcile) {
-                                    scheduled = false;
+                                if (!retryReconcile) {
+                                    releaseDrain();
                                     return;
                                 }
                                 waitForRetry(delay);
@@ -347,15 +481,22 @@ final class PaimonMetricsDispatcher implements AutoCloseable {
                 if (command != null) {
                     deliver(command);
                 } else if (finalBarrier) {
-                    if (snapshots != null && !reconcile(epoch)) continue;
-                    MetricsGuard.run(stats.sinkFailures, sink::close);
-                    sink = null;
-                    snapshots = null;
+                    if (snapshots != null
+                            && !reconcile(epoch)
+                            && ++finalFailures < MAX_FINAL_RECONCILE_ATTEMPTS) continue;
+                    PaimonMetricsSink toClose;
+                    synchronized (mailboxLock) {
+                        toClose = sink;
+                        sink = null;
+                        snapshots = null;
+                        releaseDrain();
+                    }
+                    if (toClose != null) MetricsGuard.run(stats.sinkFailures, toClose::close);
                     executor.shutdown();
-                    launcher.shutdown();
                     return;
                 } else {
-                    reconcile(epoch);
+                    boolean frozen = terminalFrozen;
+                    if (!reconcile(epoch) && frozen) frozenFailures++;
                 }
             }
         }

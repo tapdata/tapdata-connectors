@@ -270,24 +270,28 @@ public final class PaimonCompactionExecutor extends AbstractExecutorService {
         TaskState(long id) { this.id = id; }
 
         void submitted() {
+            if (taskObserver == PaimonCompactionObserver.NOOP) { return; }
             try { handle = taskObserver.onSubmitted(id, System.nanoTime()); }
             catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
         }
 
         void rollback() {
+            if (taskObserver == PaimonCompactionObserver.NOOP) { return; }
             try { taskObserver.onSubmissionRolledBack(id, handle); }
             catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
             finally { taskObserver = PaimonCompactionObserver.NOOP; }
         }
 
         void started() {
-            start = System.nanoTime();
             entered = true;
+            if (taskObserver == PaimonCompactionObserver.NOOP) { return; }
+            start = System.nanoTime();
             try { taskObserver.onStarted(id, handle, start); }
             catch (Throwable failure) { MetricsGuard.nonFatal(failure); }
         }
 
         void finish(CompactionOutcome result) {
+            if (taskObserver == PaimonCompactionObserver.NOOP) { return; }
             long end = System.nanoTime();
             try {
                 taskObserver.onTerminal(id, handle, result, end, entered ? TimeUnit.NANOSECONDS.toMillis(end - start) : 0,

@@ -111,11 +111,11 @@
      - 正常事件入口先做无锁快检 `if (freezeRequested || state == TERMINAL_FROZEN || state == RESOURCES_CLOSED || stopController.isFinished()) return;`，再进入 `lifecycleRwLock.readLock()` 复检并完成纯内存更新与 Level 4 非阻塞入队。
      - **提前截止点重新调度（R7-P2-01）**：当控制线程按默认 180s 心跳 `parkNanos` 期间新产生更早截止点（10s Commit 节流桶开启、30s Compaction 节流桶开启、`waitingTasks` `0→1` 触发 30s 队列检查、或任务进入 `RUNNING` 触发 30s 在途心跳）时，调用无锁 `notifyEarlierDeadline()`（`LockSupport.unpark(controlThread)`）立即唤醒控制线程重算最小截止点，无需等待后续业务事件。
      - **退出谓词与非终态中断清理（R6-P1-01 & R7-P2-01）**：`metricsControlThread` 每次从 `LockSupport.parkNanos` 返回后（无论超时、中断、`unpark` 或伪唤醒）**必须先重检终态谓词 `if (freezeRequested || stopController.isFinished()) break;`**；若非终态且 `Thread.interrupted()` 为 `true`，立即清除非终态中断标志并再次复检终态谓词后继续正常截止点循环（防止 OpenJDK `Parker::park` 在中断标志残留时连续立即返回造成空转），**唯有终态谓词为真才允许退出周期循环进入定稿**。
-     - 退出周期循环后，独占获取 `lifecycleRwLock.writeLock().lock()` 排空所有已准入微秒级读者，取 `t = (pendingTerminal != null) ? pendingTerminal : stopController.terminal()`，唯一一次置 `state = TERMINAL_FROZEN`、`terminalFinalized = true`、刷出待发节流桶、定稿唯一 `SERVICE_STOP_SUMMARY` 并入队，随后释放 `writeLock()`。
+     - 退出周期循环后，独占获取 `lifecycleRwLock.writeLock().lock()` 排空所有已准入微秒级读者，取 `t = (pendingTerminal != null) ? pendingTerminal : stopController.terminal()`，置 `state = TERMINAL_FROZEN`，刷出待发节流桶，定稿唯一 `SERVICE_STOP_SUMMARY` 并入队。随后置 `terminalFinalized = true`，通知 `dispatcher.onTerminalFrozen()` 并释放 `writeLock()`。
   4. **写者交接零遗漏单消费者关闭与统一关闭顺序（`lifecycleDrainWip` + `volatile` Dekker 协议，解决 R5-P1-01 & R6-P1-01 & M20）**：
      - `metricsControlThread` 完成终态定稿并释放 `writeLock()` 后，**先**写入 `volatile controlExited = true; volatile controlThread = null;`，**随后**无条件调用单消费者 `drainCloseAsSingleConsumer()` 并退出线程（进入 `FAILED_RETAINED` 后不留常驻线程）。
      - 正常 `close()` 清理或 5 秒后台 `recoverRetainedResources()` 调用 `onResourcesClosed()`：**只做** `volatile resourcesCloseRequested = true;` + `LockSupport.unpark(ct)`（若仍在循环）+ 检查 `if (this.controlExited) drainCloseAsSingleConsumer();`。**提前到达的 `onResourcesClosed()` 严禁直接关闭 Sink 或释放引用**，仅保留请求由定稿后的单消费者统一按序关闭！
-     - `drainCloseAsSingleConsumer()` 采用无锁 `AtomicInteger lifecycleDrainWip` 单消费者循环（`getAndIncrement() == 0` 胜出者 `do { if ((!started || terminalFinalized) && resourcesCloseRequested && !resourcesClosed) { writeLock -> performResourceCloseLocked(); } missed = addAndGet(-missed); } while (missed != 0);`）。**全部实际资源关闭动作**（注销残余 `TableMetricScope`、触发各外部 Sink 立即唤醒与最终关闭对账屏障并 `sink.close()`、断开对 `PaimonService`/Collector/原生 Gauge 的强引用）均统一且仅由 `performResourceCloseLocked()` 在 `terminalFinalized == true`（或构造未启动回滚）之后执行一次。依据 JLS §17.4.5 `volatile` 全序（独立模型核验单次关闭 275 状态 / 两次并发关闭 1,863 状态均 0 违例），必精确收敛至 `finalizeCount == 1 && closeCount == 1 && resourcesClosed == true && wip == 0`。
+     - `drainCloseAsSingleConsumer()` 采用无锁 `AtomicInteger lifecycleDrainWip` 单消费者循环（`getAndIncrement() == 0` 胜出者 `do { if ((!started || terminalFinalized) && resourcesCloseRequested && !resourcesClosed) { writeLock -> performResourceCloseLocked(); } missed = addAndGet(-missed); } while (missed != 0);`）。**注册表与外部 Sink 的关闭动作**（注销残余 `TableMetricScope`、触发各外部 Sink 立即唤醒与最终关闭对账屏障并 `sink.close()`、断开对 `PaimonService`/Collector/原生 Gauge 的强引用）均统一且仅由 `performResourceCloseLocked()` 在 `terminalFinalized == true`（或构造未启动回滚）之后执行一次。依据 JLS §17.4.5 `volatile` 全序（独立模型核验单次关闭 275 状态 / 两次并发关闭 1,863 状态均 0 违例），必精确收敛至 `finalizeCount == 1 && closeCount == 1 && resourcesClosed == true && wip == 0`。
 
 ### 4.3 全通道非阻塞分发、原子优先级与全场景自愈对账（解决 P0-01 / R2-P1-03 / R3-P1-02 / R4-P1-05 & M22/M23）
 - **引擎 SLF4J 通道**：容量 `1024`，满丢弃计 `droppedEngineEvents`。
@@ -123,10 +123,10 @@
 - **外部/V2 Sink 单一 FIFO 邮箱 + 溢出/异常统一自愈对账（M23）**：每个附加 Sink 独占 1 个 FIFO 邮箱（容量 `1024`），每条 `REGISTER`/`CLOSE` 命令携带注册表单调 `registryVersion`：
   1. **两种触发统一进入对账态**：无论是（a）生命周期命令因邮箱满**溢出**，还是（b）正常出队执行 `sink.onMetricRegistered(...)` / `sink.onMetricGroupClosed(...)` **抛出非致命异常**（R4-P1-05），均计入对应计数器（`lifecycleDispatchOverflows` / `sinkFailures`），并在 `mailboxLock` 内**清空邮箱中全部陈旧生命周期命令**（防止旧 `REGISTER` 晚于对账被消费而复活已关闭 Scope）、递增 `reconcileEpoch`、置 `needsReconcile = true`；
   2. **独立退避重试唤醒**：当 `needsReconcile == true` 时，即使邮箱此后空闲无新事件到达，Sink 工作线程也不永久退出，而是在 `mailboxLock` 条件变量上按有界指数退避（默认 `100ms → 200ms → 500ms → 1s → max 5s`，测试可注入退避策略）自主唤醒重试：锁外从 `PaimonMetricsRegistry#snapshotActiveMetrics()` 读取带 `snapshotVersion` 的权威活跃快照并调用 `sink.onReconcile(snapshotVersion, live)`；成功且 `reconcileEpoch` 未变则清 `needsReconcile`、重置退避并推进 `lastReconciledVersion = snapshotVersion`（丢弃 `<= lastReconciledVersion` 旧命令）；抛错则计 `sinkFailures` 保持 `needsReconcile = true` 继续退避重试；
-  3. **关闭立即唤醒与最终对账屏障（统一由 `performResourceCloseLocked()` 触发）**：在 `terminalFinalized == true`（或未启动回滚）之后，由单消费者关闭执行路径 `performResourceCloseLocked()` 统一注销残余 `TableMetricScope`、立即发信号打断各 Sink 退避等待并触发最终关闭对账屏障（对应权威已清空活跃集）、调用 `sink.close()` 并释放强引用，确保收敛归零且绝不早于终态定稿。
+  3. **关闭立即唤醒与最终对账屏障（统一由 `performResourceCloseLocked()` 触发）**：在 `terminalFinalized == true`（或未启动回滚）之后，由单消费者关闭执行路径 `performResourceCloseLocked()` 统一注销残余 `TableMetricScope`、立即唤醒各 Sink 并在队列排空后对账最终空快照。最终对账最多尝试 3 次，成功或用尽预算后调用一次 `sink.close()`。对账与关闭的每次非致命异常均计入 `sinkFailures`。即使最终对账未成功，也释放引用并关闭线程池。
 - **ClassLoader 友好线程边界（区分控制线程与分发线程，解决 R6-P1-01）**：
   - **专用控制线程（`metricsControlThread`）**：在专用根 `ThreadGroup` 下显式调用 `thread.setContextClassLoader(null)` 的单一 `daemon` 线程（**不采用** `keepAlive=60s` 空闲池退出，避免运行期空闲退出），仅在 `TERMINAL_FROZEN` 完成定稿并执行 `drainCloseAsSingleConsumer()` 后退出 `run()`；
-  - **异步分发通道（SLF4J / TapLog / per-Sink 邮箱）**：在专用根 `ThreadGroup` 下显式 `thread.setContextClassLoader(null)`（不复用保留调用方 TCCL 的 `PaimonBackgroundThreads` 构造器），配置 `core=0, max=1, keepAlive=60s` 空闲退出；正常及暂时阻塞后端恢复后可回收，永久死锁外部后端下严格有界为每通道最多 1 条共享线程。
+  - **异步分发通道（SLF4J / TapLog / per-Sink 邮箱）**：使用专用根 `ThreadGroup` 下的 daemon 线程并显式清空 TCCL。每个通道有一个可空闲退出的 worker（`core=0, max=1, keepAlive=60s`）和一个预启动的 launcher。运行期 launcher 不超时，避免业务线程创建线程。终态汇总入队后，两个日志通道排空并关闭。外部 Sink 的 launcher 启用 60 秒空闲超时，即使 `FAILED_RETAINED` 长期未恢复也可退出。每个外部 Sink 在初始化时预建一个未启动的关闭线程。终态冻结后收到关闭请求时，若已有 worker 正在排空邮箱，由它完成最终对账和关闭，否则由关闭线程接管，无需重启 launcher。
 
 ### 4.4 项目目录结构（Project Structure）
 目录布局延续 `io.tapdata.connector.paimon.metrics` 包（完整文件清单见 [`plan.md §4`](../../../tasks/write-metrics-monitoring/plan.md) 与 [`tasks.md`](../../../tasks/write-metrics-monitoring/tasks.md)），核心新增/改造边界为：`PaimonConfig`、`spec.json`、`PaimonMicroBatchCoordinator`（只读 `peekMetricsSnapshot`）、`PaimonStopController`（唯一 `onTerminal` 钩子）、`PaimonService`、`PaimonTableWriteContextFactory`、`PaimonTableWriteContext`、`AbstractPaimonBucketWriterStrategy` 及全部 5 个具体策略（统一 `emitToNativeWriter` `emittedRows` 计数）、`PaimonCompactionLifecycle`、`PaimonCompactionExecutor`。
@@ -161,7 +161,7 @@
   3. **Commit 合并落地联动**：见场景 B。
 
 #### 场景 D：阶段里程碑汇总（双通道：SLF4J + 任务 `Log`）
-1. **`initial_sync_summary`**：单表 `afterInitialSync()` 确认后基于 `InitialSyncStats` 输出（空表合法输出 `totalRecords=0, elapsedMs >= 0, avgTps=0.0`）。
+1. **`initial_sync_summary`**：首批非空全量写入在处理第一条记录前开始计时，计入本批写入期间完成的 Compaction 次数和输入输出字节数。单表 `afterInitialSync()` 确认后基于 `InitialSyncStats` 输出（空表合法输出 `totalRecords=0, elapsedMs >= 0, avgTps=0.0`）。
 2. **`service_stop_summary`**：`PaimonStopController` 发布不可变 `Terminal` 后由全无锁 `onTerminalFreezeRequested` 唤醒专用单消费者 `metricsControlThread` 排空已准入读者并基于 `ServiceLifetimeStats` 唯一定稿一次（含 `totalTablesOpened`、全部累计与全套诊断计数器，详见 `data-model.md §4.2`），本地保存快照并高优先级投递。
 
 #### 场景 E：异常/退化告警（`DEGRADATION_ALERT`，10 类，双通道 + 原子 300s 冷却）与非提交诊断（`DIAGNOSTIC_FAILURE`）
@@ -172,7 +172,7 @@
   2. `BUFFER_HIGH_WATERMARK` (`WARN`)：`bufferTotalBytes > 0` 且使用率 `>= 85%`，需 2 次 `sampleSequence` 递增、未过期且间隔 `>= gaugeRefreshMinIntervalMs` 的独立采样（M16），或单次有效采样伴随 `preemptDelta > 0`。
   3. `COMMIT_RETRY` (`WARN`)：`(kernelRetryProven && kernelRetryCount > 0) || connectorRetryCount > 0`（M01 零误报；`kernelRetryCount`/`attempts`/`snapshots` 仅 `nativeConfirmed && kernelReportFresh` 时输出）。
   4. `SLOW_COMMIT` (`WARN`)：`connectorDurationMs >= 10_000 ms`（`kernelDurationMs`/`attempts`/`filesAdded`/`deltaRecordsAppended` 仅 `nativeConfirmed && kernelReportFresh` 时输出）。
-  5. `COMMIT_FAILED` (`ERROR`)：仅 `failureStage` ∈ `{PREPARE, COMMIT, CONFIRM, STATE_SAVE}`（首次不抑制；`STATE_SAVE` 时保留原生确认与文件/重试证据，M04）。
+  5. `COMMIT_FAILED` (`ERROR`)：仅 `failureStage` ∈ `{PREPARE, COMMIT, CONFIRM, STATE_SAVE}`（首次不抑制，`STATE_SAVE` 时保留原生确认与文件/重试证据，M04）。重试失败时，`errorType` 取最后失败阶段的异常类型。STOP 使用业务抛出的首个异常对象去重。
   6. `LEVEL0_BACKLOG` (`WARN`)：仅 `level0Supported == true`，新鲜有效采样 `maxLevel0Files >= Math.max(20, capabilities.compactionTrigger)` 且连续 2 次时间间隔 `>= gaugeRefreshMinIntervalMs` 采样满足。
   7. `COMPACTION_QUEUE_BACKLOG` (`WARN`)：Connector `waitingTasks >= 8` 且连续 2 个独立 `30s` 检查周期未下降（下降即重置基线）。
   8. `SLOW_COMPACTION` (`WARN`)：单任务运行或完成耗时 `>= 60_000 ms`，按 `taskId` 去重（仅 `phase=completed` 附 `beforeFiles`/`beforeBytes`）。
@@ -187,6 +187,8 @@
 节点级配置（`spec.json` `configOptions.node.properties`，`x-index: 160 / 165`），三语 `en_US`/`zh_CN`/`zh_TW` 完整；在 `load()`、`validate()`、`PaimonMetricsConfig.from()` 一致校验：
 - `enableMetrics`（默认 `true`，仅接受 `null` / `Boolean` / `"true"` / `"false"` 忽略大小写；允许表级同值、拒绝不同值或非法值）；
 - `metricsReportIntervalSeconds`（默认 `180`，`[10, 86400]` `BigDecimal#intValueExact()`，即使 `enableMetrics=false` 亦校验；允许表级同值、拒绝不同值或非法值）。
+
+当 `nodeConfig` 为 `null` 或空 Map 时，`onStart` 仍校验这两个表级监控键，保留原有业务配置的绑定条件。关闭监控时，工厂创建的桶策略跳过行计数，Offset Callback 和 Compaction 跳过监控计时，Compaction 跳过观察者调用。
 
 ---
 

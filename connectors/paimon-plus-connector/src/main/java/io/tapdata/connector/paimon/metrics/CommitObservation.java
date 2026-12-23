@@ -82,7 +82,7 @@ final class CommitObservation {
         final long start;
         long before, after, seq, identifier = -1;
         CommitMetricSnapshot snapshot;
-        Throwable publicationFailure;
+        Throwable latestFailure;
         int calls, retries;
         boolean index;
         NativeCommitStatus status = NativeCommitStatus.UNKNOWN_OR_FAILED;
@@ -104,7 +104,7 @@ final class CommitObservation {
             status = NativeCommitStatus.UNKNOWN_OR_FAILED;
             save = StateSaveStatus.NOT_ATTEMPTED;
             snapshot = null;
-            publicationFailure = null;
+            latestFailure = null;
             index =
                     MetricsGuard.get(
                             table.coordinator.stats.metricsInternalErrors,

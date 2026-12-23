@@ -158,7 +158,8 @@
 | `kernelRetryProven` | `boolean` | 派生：`nativeConfirmed && kernelReportFresh && kernelSnapshot != null` | 严格区分“证实零内核重试”与“证据缺失无法确认”（R4-P1-03） |
 | `compactionPayloadProven` | `boolean` | 派生：`nativeConfirmed && kernelReportFresh && (compactIndexFilesPresent || (kernelSnapshot != null && (kernelSnapshot.filesCommitCompacted > 0 || kernelSnapshot.changelogFilesCommitCompacted > 0 || kernelSnapshot.compactionInputBytes > 0 || kernelSnapshot.compactionOutputBytes > 0 || kernelSnapshot.deltaRecordsCompacted > 0 || kernelSnapshot.changelogRecordsCommitCompacted > 0)))` | 保留 `STATE_SAVE_FAILED` 原生证据；覆盖数据/Changelog/Index-only Compact；排除失败尝试与未证实恢复 |
 | `kernelRetryCount` | `long` | 派生：`kernelRetryProven ? Math.max(0L, kernelSnapshot.attempts - kernelSnapshot.generatedSnapshots) : -1L` | `>= 0` 仅当 `kernelRetryProven == true`；`-1L` 表示证据缺失（输出事件/告警时省略该字段，绝不以 `0` 冒充已证实零重试） |
-| `failureStage` | `FailureStage` | 仅失败时非空 | 提交失败限定 `PREPARE|COMMIT|CONFIRM|STATE_SAVE` |
+| `failureStage` | `FailureStage` | 仅失败时非空 | 提交失败限定 `PREPARE`、`COMMIT`、`CONFIRM`、`STATE_SAVE` |
+| `errorType` | `String` | 失败时用于告警 | 对应最后失败阶段的异常类简单名。重试时每次原生调用重新建立归因，缺少 pending 的附加诊断不覆盖保存失败。 |
 
 ### Entity: `FinalCompactionDecision`
 由 `PaimonTableWriteContext#closeForStop` 权威产生，解决 P1-03 / R3-P1-01 / R4-P1-01 & M11：
@@ -218,7 +219,7 @@
 
 ### Entity: `AccountingScopes`（4 作用域账本）
 - **`WindowStats`**（Level 3 短锁原子轮换）：`windowStartedNanos`, `ins`, `upd`, `del`, `emittedRows`, `batchCount`, `windowBatchLatencies`（容量 `256` 蓄水池用于窗口 P95/Max）, `bufferPreemptDelta`, `commitsInWindow`, `compactionsInWindow`, `sawInitial`, `sawCdc`。
-- **`InitialSyncStats`**（全量独立累计）：`started`, `startedAtNanos`, `ins`, `upd`, `del`, `emittedRows`, `compactionsCompleted`, `taskCompactionInputBytes`, `taskCompactionOutputBytes`, `bufferPreemptTotal`。
+- **`InitialSyncStats`**（首批非空全量写入在处理第一条记录前启动，累计至 `afterInitialSync` 确认）：`started`, `startedAtNanos`, `ins`, `upd`, `del`, `emittedRows`, `compactionsCompleted`, `taskCompactionInputBytes`, `taskCompactionOutputBytes`, `bufferPreemptTotal`。
 - **`TableGenerationStats`**（单表代次累计）：`hasValidPreemptBaseline`, `lastValidPreemptBaseline`, `lastConfirmedFileCommitId`（按 `(generationId, identifier)` 防文件复算）, `commitsConfirmed`, `commitRetries`, `commitFailures`, `stateSaveFailures`, `compactionsCompleted`, `compactionFailures`, `taskCompactionInputBytes`, `taskCompactionOutputBytes`。
 - **`ServiceLifetimeStats`**（服务级原子累计，独立于表移除）：`startedAtNanos`, `totalTablesOpened`, `totalRecords`, `totalEmittedRows`, `totalCommits`, `commitRetries`, `commitFailures`, `stateSaveFailures`, `compactionsCompleted`, `compactionFailures`, `compactionDiscardedTables`, `taskCompactionInputBytes`, `taskCompactionOutputBytes`, `bufferPreemptTotal`, `offsetCallbacksInvoked`, `offsetCallbacksSucceeded`, `offsetCallbacksFailed`, `offsetCallbackPublishFailed`, `alertsTotal`, `alertsSuppressedTotal`, `droppedEngineEvents`, `droppedTaskLogs`, `sinkDroppedEvents`, `sinkFailures`, `lifecycleDispatchOverflows`, `alertStateEvictions`, `tableSeriesBudgetOverflows`, `metricsInternalErrors`。
 
@@ -276,7 +277,7 @@
 ## 5. Lifecycle State Machines
 
 ### 5.1 Coordinator & Lock-Free Single-Consumer Terminal Freeze State Machine
-跨线程协调字段全部具备 JLS §17.4.5 强可见性：`volatile pendingTerminal`、`volatile freezeRequested`、`volatile resourcesCloseRequested`、`volatile terminalFinalized`、`volatile resourcesClosed`、`volatile controlThread`、`volatile controlExited`、`AtomicInteger lifecycleDrainWip`。`metricsControlThread` 每次 `parkNanos` 返回均须先重检 `freezeRequested || stopController.isFinished()`，非终态中断须清除中断标志后继续正常截止点循环（防空转），新产生的更早截止点（10s Commit / 30s Compaction / 30s 排队 / 30s 在途）经无锁 `LockSupport.unpark(controlThread)` 立即重算等待时间；仅终态谓词成立才退出循环定稿；全部实际资源关闭、最终 Sink 对账与引用释放统一在定稿后的 `performResourceCloseLocked()` 中执行。
+跨线程协调字段全部具备 JLS §17.4.5 强可见性：`volatile pendingTerminal`、`volatile freezeRequested`、`volatile resourcesCloseRequested`、`volatile terminalFinalized`、`volatile resourcesClosed`、`volatile controlThread`、`volatile controlExited`、`AtomicInteger lifecycleDrainWip`。`metricsControlThread` 每次 `parkNanos` 返回均须先重检 `freezeRequested || stopController.isFinished()`，非终态中断须清除中断标志后继续正常截止点循环（防空转），新产生的更早截止点（10s Commit / 30s Compaction / 30s 排队 / 30s 在途）经无锁 `LockSupport.unpark(controlThread)` 立即重算等待时间；仅终态谓词成立才退出循环定稿；定稿后立即通知日志通道排空关闭，并允许外部 Sink 的 launcher 空闲退出。注册表关闭、外部 Sink 最终对账与引用释放统一由 `performResourceCloseLocked()` 触发。
 
 ```mermaid
 stateDiagram-v2
