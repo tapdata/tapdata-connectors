@@ -65,3 +65,11 @@ SELECT host，user，Grant_ priv，Super_ priv FROM Doris.user where user='usern
 UPDATE Doris.user SET Grant_ priv='Y' WHERE user='username'；
 FLUSH PRIVILEGES；
 ```
+
+## 同欄位更新僅保留每個主鍵的最後一筆
+
+預設關閉。僅在 JSON 部分更新、實體主鍵驗證通過且整個視窗均為相同欄位的 UPDATE 時，每個主鍵只傳送最後一筆。中間值不會送到 Doris 驗證。
+
+需要逐筆驗證或觀察中間值、使用邏輯刪除、依賴寫入副作用或有其他並行寫入時，請保持關閉。視窗內出現 INSERT、DELETE、主鍵變更或目標欄位集合不一致時，沿用原寫入計畫。明確指定 NULL 會覆蓋舊值，未傳送的欄位保留原值。
+
+寫入標準 JS 標記欄位 `is_delete` 或目標表包含 `ON UPDATE` 時也沿用原計畫。其他自訂邏輯刪除標記無法可靠識別。

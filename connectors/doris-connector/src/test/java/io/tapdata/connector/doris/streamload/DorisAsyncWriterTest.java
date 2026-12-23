@@ -309,6 +309,123 @@ class DorisAsyncWriterTest {
     }
 
     @Test
+    void keepsOnlyLastProjectedUpdateInLastOccurrenceOrderAcrossCalls() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("keepLastSameColumnUpdate", true));
+            when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+            sizes.clear();
+            jsonBatches.clear();
+            TapUpdateRecordEvent first = update(1, "note");
+            first.getAfter().put("note", "old");
+            TapUpdateRecordEvent second = update(2, "note");
+            second.getAfter().put("note", "keep");
+            TapUpdateRecordEvent last = update(1L, "note");
+            last.getAfter().put("unmapped", "ignore");
+            submit(table, first, second);
+            submit(table, last);
+            writer.control(position(3));
+            writer.drain();
+            assertEquals(Collections.singletonList(2), sizes);
+            JsonNode batch = jsonBatches.get(0);
+            assertEquals(Arrays.asList("2", "1"), batch.findValuesAsText("id"));
+            assertEquals("keep", batch.get(0).get("note").asText());
+            assertTrue(batch.get(1).get("note").isNull());
+            assertFalse(batch.get(1).has("unmapped"));
+            assertEquals(3L, confirmed.remove().longValue());
+            assertTrue(confirmed.isEmpty());
+            verify(jdbc, times(1)).showCreateTable("orders");
+            verifyWindowCounts(3, 1, 1, 0, 0, 0);
+            clearInvocations(log);
+        }
+    }
+
+    @Test
+    void keepsAllRowsWhenPhysicalKeyOrUpdateSemanticsAreUncertain() throws Throwable {
+        configure(new DataMap().kv("keepLastSameColumnUpdate", true));
+        when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL, BIGINT_DDL + " ON UPDATE CURRENT_TIMESTAMP",
+                BIGINT_DDL).thenThrow(new java.sql.SQLException("DDL unavailable"));
+        TapTable target = table("orders").add(new TapField("is_delete", "string"));
+        for (String column : Arrays.asList("note", "note", "is_delete", "note")) {
+            sizes.clear();
+            submit(target, update(1, column), update(1, column));
+            writer.drain();
+            assertEquals(2, sizes.stream().mapToInt(Integer::intValue).sum());
+        }
+    }
+
+    @Test
+    void splitsRetainedCompositeKeysOnlyAfterTheServerRejectsAnOversizedRequest() throws Throwable {
+        configure(new DataMap().kv("keepLastSameColumnUpdate", true));
+        TapTable target = table("orders").add(new TapField("tenant", "int").primaryKeyPos(2));
+        String ddl = BIGINT_DDL.replace("  `note`", "  `tenant` INT NOT NULL,\n  `note`")
+                .replace("KEY(`id`)", "KEY(`id`, `tenant`)");
+        when(jdbc.showCreateTable("orders")).thenReturn(ddl);
+        beLimit = 128;
+        for (int tenant : new int[]{1, 2, 1}) {
+            TapUpdateRecordEvent event = update(1, "note");
+            event.getAfter().put("tenant", tenant);
+            event.getAfter().put("note", String.join("", Collections.nCopies(40, "x")));
+            event.before(new LinkedHashMap<>(event.getAfter()));
+            submit(target, event);
+        }
+        writer.control(position(3));
+        writer.drain();
+        assertEquals(Arrays.asList(2, 1, 1), sizes);
+        assertEquals(2, jsonBatches.get(1).get(0).get("tenant").asInt());
+        assertEquals(1, jsonBatches.get(2).get(0).get("tenant").asInt());
+        assertEquals(3L, confirmed.remove().longValue());
+        assertTrue(confirmed.isEmpty());
+    }
+
+    @Test
+    void rejectedLastUpdateNeverConfirmsTheOriginalWindow() throws Throwable {
+        configure(new DataMap().kv("keepLastSameColumnUpdate", true));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        reject = true;
+        submit(table, update(1, "note"), update(1, "note"));
+        writer.control(position(2));
+        assertThrows(DorisRuntimeException.class, writer::drain);
+        assertEquals(Collections.singletonList(1), sizes);
+        assertTrue(confirmed.isEmpty());
+    }
+
+    @Test
+    void neverCollapsesMixedWindowsEvenWhenRowsHaveIdenticalColumns() throws Throwable {
+        configure(new DataMap().kv("keepLastSameColumnUpdate", true));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapTable target = table("orders").add(new TapField("state", "string"));
+        Map<String, Object> image = new LinkedHashMap<>();
+        image.put("id", 1);
+        image.put("note", "old");
+        for (TapRecordEvent other : Arrays.asList(row(1, "insert"), delete(image), update(1, "state"))) {
+            sizes.clear();
+            submit(target, update(1, "note"), update(1, "note"), other, update(1, "note"));
+            writer.drain();
+            assertEquals(Arrays.asList(1, 1, 1, 1), sizes);
+        }
+    }
+
+    @Test
+    void unsafeKeyAnywhereDisablesLastUpdateForTheEntireWindow() throws Throwable {
+        configure(new DataMap().kv("keepLastSameColumnUpdate", true));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapUpdateRecordEvent changed = update(3, "note");
+        changed.before(Collections.singletonMap("id", 2));
+        submit(table, update(1, "note"), update(1L, "note"), changed, update(1, "note"));
+        writer.drain();
+        assertEquals(4, sizes.stream().mapToInt(Integer::intValue).sum());
+    }
+
+    @Test
+    void explicitFalsePreservesEveryUpdate() throws Throwable {
+        configure(new DataMap().kv("keepLastSameColumnUpdate", false));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        submit(table, update(1, "note"), update(1, "note"));
+        writer.drain();
+        assertEquals(Arrays.asList(1, 1), sizes);
+    }
+
+    @Test
     void ignoresOnlyUnserializedFieldsWhenSplittingLoads() throws Throwable {
         TapUpdateRecordEvent extra = update(2, "note");
         extra.getAfter().put("aux", "unmapped");
@@ -400,8 +517,14 @@ class DorisAsyncWriterTest {
 
     @Test
     void plansHotKeysAcrossCallsWithoutDroppingOrReorderingUpdates() throws Throwable {
+        checkHotKeysAcrossCalls(false);
+        checkHotKeysAcrossCalls(true);
+    }
+
+    private void checkHotKeysAcrossCalls(boolean keepLast) throws Throwable {
         for (String mode : Arrays.asList("disk", "memory")) {
-            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushTimeoutSeconds", 300));
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushTimeoutSeconds", 300)
+                    .kv("keepLastSameColumnUpdate", keepLast));
             when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL);
             sizes.clear();
             jsonBatches.clear();

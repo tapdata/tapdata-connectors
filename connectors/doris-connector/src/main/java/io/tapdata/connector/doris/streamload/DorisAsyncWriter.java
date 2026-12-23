@@ -6,6 +6,7 @@ import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
+import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.WriteListResult;
@@ -75,6 +76,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
         int tableChanges;
         int columnChanges;
         int capacitySplits;
+        boolean updatesOnly = true;
 
         Window(String id) {
             this.id = id;
@@ -97,6 +99,8 @@ public final class DorisAsyncWriter implements AutoCloseable {
         }
 
         void add(DorisWriteSchema schema, TapRecordEvent event, Set<String> columns, byte[] data) {
+            // INSERT and UPDATE are indistinguishable after serialization.
+            updatesOnly &= event instanceof TapUpdateRecordEvent;
             DorisBatch part = partsForTable.isEmpty() ? null : partsForTable.get(partsForTable.size() - 1);
             if (part != null) {
                 // Count all matching predicates. One boundary can have more than one cause.
@@ -306,10 +310,16 @@ public final class DorisAsyncWriter implements AutoCloseable {
             context.configContext();
             check();
             DorisAsyncBatchPlanner planner = new DorisAsyncBatchPlanner();
-            List<DorisBatch> requests = planner.plan(window.partsForTable, jdbc, serializer);
+            List<DorisBatch> requests = planner.plan(window.partsForTable, jdbc, serializer,
+                    batch.keepLastSameColumnUpdate && window.updatesOnly);
             int before = window.partsForTable.size();
             int bound = planner.lowerBoundLoads;
             window.partsForTable.clear();
+            if (batch.keepLastSameColumnUpdate && window.rows > 1) {
+                context.getLog().info("[DorisAsyncWriter] table={} inputRows={} collapsedRows={} retainedRows={} keepLastReason={}",
+                        window.id, window.rows, planner.collapsedRows, window.rows - planner.collapsedRows,
+                        window.updatesOnly ? planner.keepLastReason : "mixed-events");
+            }
             context.getLog().info("[DorisAsyncWriter] table={} partsBeforeCompact={} partsAfterCompact={} "
                             + "repeatedKeyRows={} unsafeRows={} unverifiedRows={} greedyLoads={} savedLoads={} "
                             + "distinctKeys={} maxEventsPerKey={} maxEventsPerKeyAndColumns={} lowerBoundLoads={}",

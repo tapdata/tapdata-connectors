@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
@@ -52,10 +53,14 @@ final class DorisAsyncBatchPlanner {
     int lowerBoundLoads = -1;
     int savedRequests;
     int repeatedKeys;
+    int collapsedRows;
+    String keepLastReason = "not-applicable";
     int unsafeRows;
     int unverifiedRows;
 
-    List<DorisBatch> plan(List<DorisBatch> parts, DorisJdbcContext jdbc, MessageSerializer serializer) {
+    List<DorisBatch> plan(List<DorisBatch> parts, DorisJdbcContext jdbc, MessageSerializer serializer,
+                          boolean keepLastUpdate) {
+        if (keepLastUpdate && parts.size() > 1) keepLastReason = "multiple-parts";
         if (parts.size() == 1 && parts.get(0).rows() == 1 && parts.get(0).keys() != null
                 && parts.get(0).keys().get(0) != null) {
             // One row needs one request without any additional metadata query.
@@ -66,30 +71,36 @@ final class DorisAsyncBatchPlanner {
             int end = start + 1;
             DorisWriteSchema schema = parts.get(start).schema;
             while (end < parts.size() && schema.equals(parts.get(end).schema)) end++;
-            planSchema(parts.subList(start, end), jdbc, serializer, start == 0 && end == parts.size());
+            planSchema(parts.subList(start, end), jdbc, serializer, start == 0 && end == parts.size(),
+                    keepLastUpdate && parts.size() == 1);
             start = end;
         }
         return requests;
     }
 
     private void planSchema(List<DorisBatch> parts, DorisJdbcContext jdbc, MessageSerializer serializer,
-                            boolean singleSchema) {
+                            boolean singleSchema, boolean keepLastUpdate) {
         DorisBatch first = parts.get(0);
         if (first.keys() == null || (parts.size() == 1 && first.rows() == 1)) {
             requests.addAll(parts);
             return;
         }
-        int[] widths;
+        String ddl;
         try {
-            widths = DorisRowKey.verify(jdbc.showCreateTable(first.schema.tableId), first.schema);
+            ddl = jdbc.showCreateTable(first.schema.tableId);
         } catch (SQLException unavailable) {
-            widths = null;
+            ddl = null;
         }
+        int[] widths = DorisRowKey.verify(ddl, first.schema);
         if (widths == null) {
+            if (keepLastUpdate) keepLastReason = "unverified-key";
             for (DorisBatch part : parts) unverifiedRows += part.rows();
             requests.addAll(parts);
             return;
         }
+
+        // One original part guarantees the same schema and projected columns for the whole window.
+        if (keepLastUpdate && planLastUpdates(first, ddl, widths, serializer)) return;
 
         int startPart = 0;
         int startRow = 0;
@@ -149,6 +160,46 @@ final class DorisAsyncBatchPlanner {
         int end = parts.size() - 1;
         if (singleSchema && unsafeRows == 0) summarize();
         finishRun(parts, startPart, startRow, end, parts.get(end).rows(), startRequest, serializer);
+    }
+
+    private boolean planLastUpdates(DorisBatch part, String ddl, int[] widths, MessageSerializer serializer) {
+        // Conservatively exclude the standard JS soft-delete marker and automatic timestamp updates.
+        if (part.columns.stream().anyMatch("is_delete"::equalsIgnoreCase)
+                || ddl.toLowerCase(Locale.ROOT).contains("on update")) {
+            keepLastReason = "update-side-effects";
+            return false;
+        }
+        // Check the entire window before discarding anything. A single unsafe key restores
+        // the original plan, including updates preceding the unsafe row.
+        for (Object key : part.keys()) {
+            if (!DorisRowKey.valid(key, widths)) {
+                keepLastReason = "unsafe-key";
+                return false;
+            }
+        }
+        for (Object key : part.keys()) {
+            KeyState state = last.computeIfAbsent(key, ignored -> new KeyState());
+            maxEventsPerKey = Math.max(maxEventsPerKey, ++state.count);
+        }
+        distinctKeys = last.size();
+        collapsedRows = part.rows() - distinctKeys;
+        repeatedKeys = collapsedRows;
+        keepLastReason = collapsedRows == 0 ? "unique-keys" : "collapsed";
+        maxEventsPerKeyAndColumns = "[" + maxEventsPerKey + "]";
+        lowerBoundLoads = 1;
+        if (collapsedRows == 0) {
+            requests.add(part);
+        } else {
+            // Scan in source order. Only the last occurrence reaches zero. The subset fits
+            // the original part and reuses its serialized rows or sealed disk slices.
+            DorisBatch retained = part.emptyJson(serializer);
+            for (int i = 0; i < part.rows(); i++) {
+                if (--last.get(part.keys().get(i)).count == 0) retained.copyRow(part, i);
+            }
+            requests.add(retained);
+        }
+        last.clear();
+        return true;
     }
 
     // Count when planning, never on admission or retries. Use a key's existing count
