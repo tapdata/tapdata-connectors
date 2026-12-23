@@ -247,6 +247,11 @@ public class DorisConnectorIT extends ConnectorIT {
         }
 
         Target(DataMap connection, String address, Consumer<Object> callback, String cacheMode, int minuteLimit) throws Throwable {
+            this(connection, address, callback, cacheMode, minuteLimit, false);
+        }
+
+        Target(DataMap connection, String address, Consumer<Object> callback, String cacheMode, int minuteLimit,
+               boolean keepLast) throws Throwable {
             DataMap config = DataMap.create();
             config.putAll(connection);
             config.put("dorisHttp", address);
@@ -255,6 +260,7 @@ public class DorisConnectorIT extends ConnectorIT {
             session.getNodeContext().getNodeConfig().put("flushTimeoutSeconds", 3);
             session.getNodeContext().getNodeConfig().put("flushSizeMB", 1);
             session.getNodeContext().getNodeConfig().put("minuteLimitMB", minuteLimit);
+            if (keepLast) session.getNodeContext().getNodeConfig().put("keepLastSameColumnUpdate", true);
             if (cacheMode != null) session.getNodeContext().getNodeConfig().put("asyncCacheMode", cacheMode);
             session.getConnector().init(session.getNodeContext());
         }
@@ -630,12 +636,17 @@ public class DorisConnectorIT extends ConnectorIT {
     @Test
     @UnderTest(value = "writeRecord", requiresVerifier = true)
     void should_batch_deletes_and_reinsert_only_after_the_delete_is_visible() throws Throwable {
+        checkDeleteAndReinsert(false);
+        checkDeleteAndReinsert(true);
+    }
+
+    private void checkDeleteAndReinsert(boolean keepLast) throws Throwable {
         for (String mode : Arrays.asList("disk", "memory")) {
-            TapTable table = seeded("del_" + mode, true, false);
+            TapTable table = seeded("del_" + mode + keepLast, true, false);
             BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
             String endpoint = context.getConfig().getString("dorisHttp");
             try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId(), 4).captureAttempts();
-                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
+                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode, 0, keepLast)) {
                 int position = 0;
                 for (int i = 1; i <= 24; i++) {
                     String key = "k-" + i;
@@ -765,12 +776,81 @@ public class DorisConnectorIT extends ConnectorIT {
 
     @Test
     @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_plan_hot_keys_preserving_nulls_omissions_and_offsets() throws Throwable {
+    void should_keep_last_same_column_update_only_when_enabled() throws Throwable {
         for (String mode : Arrays.asList("disk", "memory")) {
-            TapTable table = seeded("hot_" + mode, true, false);
+            checkSameColumnUpdates(mode, 1, false);
+            for (int keys : new int[]{1, 10, 101}) checkSameColumnUpdates(mode, keys, true);
+        }
+    }
+
+    private void checkSameColumnUpdates(String mode, int keys, boolean keepLast) throws Throwable {
+        TapTable table = seeded("same_" + mode + keys + keepLast);
+        if (keys > 10) {
+            StringJoiner rows = new StringJoiner(",");
+            for (int i = 11; i <= keys; i++) rows.add("(" + i + ",'a','b','keep-" + i + "')");
+            try (Statement s = sql.createStatement()) {
+                s.execute("INSERT INTO " + table.getId() + " VALUES " + rows);
+            }
+        }
+        int count = keepLast ? 1000 : 3;
+        List<TapRecordEvent> events = new ArrayList<>();
+        Map<Integer, String> expected = new LinkedHashMap<>();
+        for (int i = 0; i < count; i++) {
+            int id = keys == 101 ? (i % 10 == 9 ? 2 + i / 10 : 1) : 1 + i % keys;
+            String value = i == count - 1 ? null : "v-" + i;
+            expected.put(id, value);
+            TapRecordEvent event = update(id, "c1", value);
+            tag(event, i + 1);
+            events.add(event);
+        }
+        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+        String endpoint = context.getConfig().getString("dorisHttp");
+        try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId(), 1).captureAttempts();
+             Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode, 0, keepLast)) {
+            target.write(table, events.subList(0, count / 2));
+            target.write(table, events.subList(count / 2, count));
+            target.control(count);
+            try {
+                assertTrue(gate.awaitBlocked());
+                assertTrue(offsets.isEmpty());
+            } finally {
+                gate.release();
+            }
+            assertOffset(offsets, count);
+            assertEquals(keepLast ? 1 : count, gate.requests(table.getId()));
+            ObjectMapper mapper = new ObjectMapper();
+            assertEquals(keys, mapper.readTree(gate.body(0)).size());
+            if (!keepLast) {
+                assertEquals("v-0", mapper.readTree(gate.body(0)).get(0).get("c1").asText());
+                assertEquals("v-1", mapper.readTree(gate.body(1)).get(0).get("c1").asText());
+            }
+            try (Statement s = sql.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT id,c1,c2,keep_v FROM " + table.getId() + " ORDER BY id")) {
+                for (int id = 1; id <= Math.max(10, keys); id++) {
+                    assertTrue(rs.next());
+                    assertEquals(id, rs.getInt(1));
+                    assertEquals(expected.getOrDefault(id, "a"), rs.getString(2));
+                    assertEquals("b", rs.getString(3));
+                    assertEquals("keep-" + id, rs.getString(4));
+                }
+                assertFalse(rs.next());
+            }
+        }
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_plan_hot_keys_preserving_nulls_omissions_and_offsets() throws Throwable {
+        checkHotKeys(false);
+        checkHotKeys(true);
+    }
+
+    private void checkHotKeys(boolean keepLast) throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            TapTable table = seeded("hot_" + mode + keepLast, true, false);
             BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
             try (StreamLoadGate gate = gate(null);
-                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
+                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode, 0, keepLast)) {
                 int position = 0;
                 for (int i = 1; i <= 10; i++) {
                     String id = String.valueOf(i);
