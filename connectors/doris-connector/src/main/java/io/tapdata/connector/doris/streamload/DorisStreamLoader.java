@@ -237,7 +237,8 @@ public class DorisStreamLoader {
         if (statusCode != 200 || response.getEntity() == null) {
             throw new DorisRetryableException("Stream load error: " + response.getStatusLine().toString());
         }
-        JsonNode body = OBJECT_MAPPER.readTree(EntityUtils.toString(response.getEntity()));
+        String loadResult = EntityUtils.toString(response.getEntity());
+        JsonNode body = OBJECT_MAPPER.readTree(loadResult);
         if (body == null || !body.isObject()) throw new StreamLoadException("Missing Stream Load result");
         RespContent result = OBJECT_MAPPER.treeToValue(body, RespContent.class);
         if (!"Success".equals(result.getStatus())) {
@@ -253,13 +254,13 @@ public class DorisStreamLoader {
             String message = String.valueOf(result.getMessage()).toLowerCase(Locale.ROOT);
             if ("Publish Timeout".equals(result.getStatus()) || result.getStatus() == null
                     || message.contains("too many filtered rows") || message.contains("access denied")) {
-                throw new StreamLoadException("Stream load not confirmed: " + result.getStatus() + " " + result.getMessage());
+                throw new StreamLoadException("Stream load not confirmed: " + loadResult);
             }
-            throw new DorisRetryableException(result.getMessage());
+            throw new DorisRetryableException(loadResult);
         }
         if (!matches(body, "NumberTotalRows", rows) || !matches(body, "NumberLoadedRows", rows)
                 || !matches(body, "NumberFilteredRows", 0) || !matches(body, "NumberUnselectedRows", 0)) {
-            throw new StreamLoadException("Doris did not confirm all " + rows + " rows");
+            throw new StreamLoadException("Doris did not confirm all " + rows + " rows: " + loadResult);
         }
         return result;
     }
