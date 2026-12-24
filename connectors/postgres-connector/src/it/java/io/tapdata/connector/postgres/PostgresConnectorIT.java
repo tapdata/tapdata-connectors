@@ -820,6 +820,19 @@ public class PostgresConnectorIT extends TpccConnectorIT {
                 assertEvidence(registry.getCdcEventCapabilitiesFunction().probe(cold, request).getTableOverrides().get(b),
                         CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
                 verifyProbeStream(sql, config, a, b, false, false, saved);
+
+                // A fresh request uses the new shape. A scalar text member can be removed by
+                // the reader's unavailable-value conversion even with FULL identity.
+                sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY FULL");
+                sql.execute("ALTER TABLE " + qualified(b) + " DROP COLUMN label, DROP COLUMN payload, ADD COLUMN items text[]");
+                result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+                Assertions.assertEquals(Set.of(b), result.getTableOverrides().keySet());
+                assertEvidence(result.getTableOverrides().get(b), CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
+                sql.execute("ALTER TABLE " + qualified(b) + " ADD COLUMN note varchar(80)");
+                result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
+                Assertions.assertTrue(result.getTableOverrides().isEmpty());
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
             }
         } finally {
             try (Connection db = openJdbc(); Statement sql = db.createStatement()) {

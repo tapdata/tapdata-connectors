@@ -43,12 +43,20 @@ final class MysqlCdcCapabilityProbe {
     // A writer can enable PARTIAL_JSON independently. Both readers skip those UPDATEs.
     private static final String TABLE_SQL = "SELECT t.TABLE_NAME, VERSION() NOT LIKE '5.7.%' AND EXISTS ("
             + "SELECT 1 FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA "
-            + "AND c.TABLE_NAME = t.TABLE_NAME AND c.DATA_TYPE = 'json') "
+            + "AND c.TABLE_NAME = t.TABLE_NAME AND c.DATA_TYPE = 'json'), "
+            + "EXISTS (SELECT 1 FROM information_schema.TABLE_CONSTRAINTS k WHERE k.TABLE_SCHEMA=t.TABLE_SCHEMA "
+            + "AND k.TABLE_NAME=t.TABLE_NAME AND k.CONSTRAINT_TYPE='PRIMARY KEY') AND "
+            + "(SELECT MIN(c.COLUMN_KEY='PRI' AND c.DATA_TYPE IN ('int','bigint') "
+            + "AND c.COLUMN_TYPE NOT LIKE '%unsigned%' AND c.EXTRA IN ('','auto_increment')) "
+            + "FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME) "
             + "FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE() "
             + "AND t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB' AND t.TABLE_NAME IN ("
             + "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
     private static final Map<String, CdcEventCapability> UNKNOWN = events(CdcEventEmission.UNKNOWN);
     private static final Map<String, CdcEventCapability> SUPPORTED = events(CdcEventEmission.SUPPORTED);
+
+    private static final CdcEventCapability FULL = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
+    private static final Map<String, CdcEventCapability> FULL_KEY = Map.of(UPDATE, FULL, DELETE, FULL);
 
     private static final Map<String, CdcEventCapability> JSON_TABLE = Map.of(
             UPDATE, UNKNOWN.get(UPDATE), DELETE, SUPPORTED.get(DELETE));
@@ -87,11 +95,18 @@ final class MysqlCdcCapabilityProbe {
                 return uniform(UNKNOWN);
             }
             try (Connection db = driver.connect(url, credentials)) {
-                CdcEventEmission emission = serverEmission(db, fast, deadline);
+                CdcEventEmission emission = serverEmission(db, fast);
                 if (emission != CdcEventEmission.SUPPORTED) {
                     return uniform(events(emission));
                 }
-                return tableEvidence(db, request.getTableIds(), deadline);
+                if (System.nanoTime() >= deadline) {
+                    return uniform(UNKNOWN);
+                }
+                Grant grant = replicationGrant(db);
+                if (grant == Grant.NONE) {
+                    return uniform(UNKNOWN);
+                }
+                return tableEvidence(db, request.getTableIds(), deadline, grant == Grant.READ_ALL && fresh(request));
             }
         } catch (SQLException unavailable) {
             return uniform(UNKNOWN);
@@ -154,7 +169,13 @@ final class MysqlCdcCapabilityProbe {
                 && !version.contains("MariaDB");
     }
 
-    private static CdcEventEmission serverEmission(Connection db, boolean fast, long deadline) throws SQLException {
+    private static boolean fresh(CdcEventCapabilitiesRequest request) {
+        CdcStartPosition start = request.getStartPosition();
+        return start.getKind() == CdcStartPositionKind.LATEST && start.getReaderOffset() == null
+                && start.getTimestampEpochMillis() == null && Set.of("batchSize").containsAll(request.getReadOptions().keySet());
+    }
+
+    private static CdcEventEmission serverEmission(Connection db, boolean fast) throws SQLException {
         try (Statement statement = db.createStatement(); ResultSet server = statement.executeQuery(SERVER_SQL)) {
             if (!server.next() || !knownServer(server.getString(1)) || !GTID_MODES.contains(server.getString(5))) {
                 return CdcEventEmission.UNKNOWN;
@@ -170,9 +191,13 @@ final class MysqlCdcCapabilityProbe {
                 return CdcEventEmission.UNKNOWN;
             }
         }
-        if (System.nanoTime() >= deadline) {
-            return CdcEventEmission.UNKNOWN;
-        }
+        return CdcEventEmission.SUPPORTED;
+    }
+
+    private enum Grant { NONE, REPLICATION, READ_ALL }
+
+    // Column-level grants can hide a non-key column from information_schema.COLUMNS.
+    private static Grant replicationGrant(Connection db) throws SQLException {
         try (Statement statement = db.createStatement(); ResultSet grants = statement.executeQuery("SHOW GRANTS")) {
             while (grants.next()) {
                 String grant = grants.getString(1);
@@ -183,14 +208,15 @@ final class MysqlCdcCapabilityProbe {
                 String privileges = grant.substring(0, global);
                 if (privileges.equals("GRANT ALL PRIVILEGES") || (privileges.contains("REPLICATION SLAVE")
                         && (privileges.contains("REPLICATION CLIENT") || privileges.contains("SUPER")))) {
-                    return CdcEventEmission.SUPPORTED;
+                    return privileges.equals("GRANT ALL PRIVILEGES") || privileges.startsWith("GRANT SELECT,")
+                            ? Grant.READ_ALL : Grant.REPLICATION;
                 }
             }
         }
-        return CdcEventEmission.UNKNOWN;
+        return Grant.NONE;
     }
 
-    private static CdcEventCapabilitiesResult tableEvidence(Connection db, List<String> ids, long deadline) {
+    private static CdcEventCapabilitiesResult tableEvidence(Connection db, List<String> ids, long deadline, boolean fresh) {
         List<String> tables = new ArrayList<>(new LinkedHashSet<>(ids));
         Map<String, Map<String, CdcEventCapability>> evidence = new LinkedHashMap<>();
         tables.forEach(id -> evidence.put(id, UNKNOWN));
@@ -203,7 +229,7 @@ final class MysqlCdcCapabilityProbe {
                 for (int j = batch.size(); j < BATCH_SIZE; j++) {
                     statement.setNull(j + 1, Types.VARCHAR);
                 }
-                readBatch(statement, batch, evidence);
+                readBatch(statement, batch, evidence, fresh);
             } catch (SQLException unavailable) {
                 // Keep the unknown entries for this batch and the evidence from completed batches.
             }
@@ -211,18 +237,22 @@ final class MysqlCdcCapabilityProbe {
         Map<String, CdcEventCapability> defaults = evidence.containsValue(JSON_TABLE) ? JSON_TABLE : UNKNOWN;
         if (evidence.containsValue(SUPPORTED)) {
             defaults = SUPPORTED;
+        } else if (evidence.containsValue(FULL_KEY)) {
+            defaults = FULL_KEY;
         }
         evidence.values().removeIf(defaults::equals);
         return new CdcEventCapabilitiesResult(SCHEMA_VERSION, defaults, evidence);
     }
 
     private static void readBatch(PreparedStatement statement, List<String> batch,
-                                  Map<String, Map<String, CdcEventCapability>> evidence) throws SQLException {
+                                  Map<String, Map<String, CdcEventCapability>> evidence, boolean fresh) throws SQLException {
         try (ResultSet result = statement.executeQuery()) {
             while (result.next()) {
                 String table = result.getString(1);
                 if (batch.contains(table)) {
-                    evidence.put(table, result.getBoolean(2) ? JSON_TABLE : SUPPORTED);
+                    // A MINIMAL writer still logs the entire primary key. Only promote rows made entirely of it.
+                    Map<String, CdcEventCapability> image = fresh && result.getBoolean(3) ? FULL_KEY : SUPPORTED;
+                    evidence.put(table, result.getBoolean(2) ? JSON_TABLE : image);
                 }
             }
         }
@@ -233,8 +263,6 @@ final class MysqlCdcCapabilityProbe {
     }
 
     private static Map<String, CdcEventCapability> events(CdcEventEmission emission) {
-        // Writers can override the row image per session. Current keys and settings cannot bound historical
-        // or future DDL, so neither reader can guarantee the old columns across the requested range.
         CdcEventCapability evidence = new CdcEventCapability(emission, CdcBeforeImage.UNKNOWN);
         return Map.of(UPDATE, evidence, DELETE, evidence);
     }

@@ -35,6 +35,7 @@ final class PostgresCdcCapabilityProbe {
     private static final CdcEventCapability UNKNOWN = new CdcEventCapability(CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
     private static final CdcEventCapability OFF = new CdcEventCapability(CdcEventEmission.UNSUPPORTED, CdcBeforeImage.UNKNOWN);
     private static final CdcEventCapability ON = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+    private static final CdcEventCapability FULL = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
     private static final CdcEventCapability KEY = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.PARTIAL);
     private static final CdcEventCapability POSSIBLE_KEY = new CdcEventCapability(CdcEventEmission.UNKNOWN, CdcBeforeImage.PARTIAL);
     private static final Map<String, CdcEventCapability> UNRESOLVED = Map.of(UPDATE, UNKNOWN, DELETE, UNKNOWN);
@@ -164,10 +165,17 @@ final class PostgresCdcCapabilityProbe {
                 + "WHERE pn.pnpubid=p.oid AND pn.pnnspid=n.oid)";
         String publication = "p.pubupdate, p.pubdelete, " + membership
                 + "(p.puballtables OR r.prrelid IS NOT NULL" + schemaMember + ") AS member, ";
+        // Generated fields are absent from pgoutput. Scalar strings can collide with the
+        // reader's unavailable-value marker even when the source logged the entire row.
+        String generated = major >= 12 ? "a.attgenerated <> '' OR " : "";
+        String shape = "NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 "
+                + "AND NOT a.attisdropped AND (" + generated
+                + "a.atttypid NOT IN ('int4'::regtype,'int8'::regtype,'text[]'::regtype))) "
+                + "AS full_shape, ";
         String binding = "JOIN pg_replication_slots s ON s.slot_name=? AND NOT s.active AND NOT s.temporary "
                 + (major >= 13 ? "AND s.wal_status IN ('reserved','extended') " : "")
                 + (major >= 17 ? "AND s.invalidation_reason IS NULL AND NOT s.failover AND NOT s.synced " : "");
-        return "SELECT c.relname, c.relreplident, " + (pgOutput(config) ? publication : "")
+        return "SELECT c.relname, c.relreplident, " + (pgOutput(config) ? publication + shape : "")
                 + "k.indexrelid IS NOT NULL AS has_pk, EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=c.oid "
                 + "AND a.attnum>0 AND NOT a.attisdropped AND NOT a.attnum=ANY(k.indkey)) AS nonkey "
                 + "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -210,9 +218,11 @@ final class PostgresCdcCapabilityProbe {
         if ("n".equals(identity) || "i".equals(identity)) {
             return UNRESOLVED;
         }
-        // The reader uses the record key for non-FULL tables. A FULL flag alone does not prove
-        // all old fields survive projection, TOAST handling and conversion.
+        // The LATEST verdict describes new changes under the startup catalog, never earlier WAL.
         CdcEventCapability image = "d".equals(identity) && row.getBoolean("nonkey") ? KEY : ON;
+        if ("f".equals(identity) && !row.getBoolean("filtered") && row.getBoolean("full_shape")) {
+            image = FULL;
+        }
         if (row.getBoolean("projected") && image != KEY) {
             image = UNKNOWN;
         }
