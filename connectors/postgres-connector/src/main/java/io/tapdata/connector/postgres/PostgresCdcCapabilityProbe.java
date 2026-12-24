@@ -176,8 +176,8 @@ final class PostgresCdcCapabilityProbe {
                 + "WHERE n.nspname=? AND c.relname IN (" + String.join(",", Collections.nCopies(count, "?")) + ") "
                 + "AND c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relhassubclass "
                 + "AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT') "
-                + "AND NOT pg_is_in_recovery() AND current_setting('wal_level') "
-                + (physical(config) ? "IN ('logical','replica') " : "='logical' ")
+                // At replica WAL level even FULL identity cannot guarantee the physical reader has a usable tuple.
+                + "AND NOT pg_is_in_recovery() AND current_setting('wal_level')='logical' "
                 + "AND EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolreplication))";
     }
 
