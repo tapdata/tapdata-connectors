@@ -8,6 +8,9 @@
     "tags": ["Database"]
   },
   "configOptions": {
+    "capabilities": [
+      { "id": "flush_offset_callback" }
+    ],
     "connection": {
       "type": "object",
       "properties": {
@@ -532,6 +535,121 @@
               }
             }
           ]
+        },
+        "asyncCacheMode": {
+          "type": "string",
+          "title": "${asyncCacheMode}",
+          "default": "disk",
+          "x-index": 9,
+          "x-decorator": "FormItem",
+          "x-decorator-props": {
+            "tooltip": "${asyncCacheModeTip}"
+          },
+          "x-component": "Select",
+          "enum": [
+            {"label": "${asyncCacheMemory}", "value": "memory"},
+            {"label": "${asyncCacheDisk}", "value": "disk"}
+          ],
+          "x-reactions": {
+            "dependencies": ["$inputs", ".flushSizeMB"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? 'visible' : 'hidden'}}",
+                "disabled": "{{$deps[1] > 128 && $self.value !== 'memory'}}"
+              }
+            }
+          },
+          "apiServerKey": "node_asyncCacheMode"
+        },
+        "flushSizeMB": {
+          "required": false,
+          "type": "int",
+          "x-index": 10,
+          "title": "${flushSizeMB}",
+          "default": 100,
+          "minimum": 1,
+          "maximum": 2048,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 1,
+            "max": 2048,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${flushSizeMBTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs", ".asyncCacheMode"],
+            "fulfill": {
+              "schema": {
+                "x-component-props.max": "{{$deps[1] === 'memory' ? 128 : 2048}}"
+              },
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_flushSizeMB"
+        },
+        "flushTimeoutSeconds": {
+          "required": false,
+          "type": "int",
+          "x-index": 11,
+          "title": "${flushTimeoutSeconds}",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 3600,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 1,
+            "max": 3600,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${flushTimeoutSecondsTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_flushTimeoutSeconds"
+        },
+        "minuteLimitMB": {
+          "required": false,
+          "type": "int",
+          "x-index": 12,
+          "title": "${minuteLimitMB}",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 10000,
+          "x-decorator": "FormItem",
+          "x-component": "InputNumber",
+          "x-component-props": {
+            "min": 0,
+            "max": 10000,
+            "step": 1,
+            "precision": 0
+          },
+          "x-decorator-props": {
+            "tooltip": "${minuteLimitMBTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length ? \"visible\":\"hidden\"}}"
+              }
+            }
+          },
+          "apiServerKey": "node_minuteLimitMB"
         }
       }
     }
@@ -558,6 +676,16 @@
       "writeByteBufferCapacity": "Write buffer capacity(KB)",
       "applyDefault": "Apply default value",
       "applyDefaultTooltip": "When the switch is turned on, the default value will be applied to the target. If there are unadapted functions or expressions, it may cause an error",
+      "asyncCacheMode": "Async cache mode",
+      "asyncCacheMemory": "Memory",
+      "asyncCacheDisk": "Local disk",
+      "asyncCacheModeTip": "Local disk (default) uses temporary files on the engine. Reduce the size to 128 MB or less before switching to memory.",
+      "flushSizeMB": "Flush Size (MB)",
+      "flushSizeMBTip": "Per table. Disk 1–2048 MB, memory 1–128 MB. Default 100 MB. 1 MB = 1024 KB.",
+      "flushTimeoutSeconds": "Flush Timeout (Seconds)",
+      "flushTimeoutSecondsTip": "Flush each table after 1–3600 seconds. Default 30 seconds.",
+      "minuteLimitMB": "Per-Minute Write Limit (MB)",
+      "minuteLimitMBTip": "Shared across tables. 0–10000 MB per minute. Default 0 disables the limit.",
       "writeFormat": "Write format",
       "doc": "docs/readme_en_US.md",
       "duplicateKey": "duplicateKey",
@@ -596,6 +724,16 @@
       "writeByteBufferCapacity": "写入缓冲区容量(KB)",
       "applyDefault": "应用默认值",
       "applyDefaultTooltip": "开关打开时会将默认值应用到目标，如果有未适配的函数或表达式，可能会导致报错",
+      "asyncCacheMode": "异步缓存模式",
+      "asyncCacheMemory": "内存",
+      "asyncCacheDisk": "本地磁盘",
+      "asyncCacheModeTip": "默认使用本地磁盘，缓存文件存放在引擎临时目录。切回内存前请先将刷新大小调至 128 MB 以内。",
+      "flushSizeMB": "刷新大小 (MB)",
+      "flushSizeMBTip": "每张表独立计算，默认 100 MB。本地磁盘 1–2048 MB，内存 1–128 MB。1 MB 按 1024 KB 计算。",
+      "flushTimeoutSeconds": "刷新超时 (秒)",
+      "flushTimeoutSecondsTip": "每张表从首条待写记录开始计时，范围 1–3600 秒，默认 30 秒。",
+      "minuteLimitMB": "每分钟写入限制 (MB)",
+      "minuteLimitMBTip": "所有表共享，范围 0–10000 MB，默认 0 表示不限速。达到限制后等待下一分钟。",
       "writeFormat": "写入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",
@@ -634,6 +772,16 @@
       "writeByteBufferCapacity": "寫入緩沖區容量(KB)",
       "applyDefault": "應用默認值",
       "applyDefaultTooltip": "開關打開時會將默認值應用到目標，如果有未適配的函數或表達式，可能會導致報錯",
+      "asyncCacheMode": "非同步快取模式",
+      "asyncCacheMemory": "記憶體",
+      "asyncCacheDisk": "本機磁碟",
+      "asyncCacheModeTip": "預設使用本機磁碟，快取檔案存放在引擎暫存目錄。切回記憶體前請先將刷新大小調至 128 MB 以內。",
+      "flushSizeMB": "刷新大小 (MB)",
+      "flushSizeMBTip": "每張表獨立計算，預設 100 MB。本機磁碟 1–2048 MB，記憶體 1–128 MB。1 MB 按 1024 KB 計算。",
+      "flushTimeoutSeconds": "刷新超時 (秒)",
+      "flushTimeoutSecondsTip": "每張表從首條待寫記錄開始計時，範圍 1–3600 秒，預設 30 秒。",
+      "minuteLimitMB": "每分鐘寫入限制 (MB)",
+      "minuteLimitMBTip": "所有表共用，範圍 0–10000 MB，預設 0 表示不限速。達到限制後等待下一分鐘。",
       "writeFormat": "寫入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",

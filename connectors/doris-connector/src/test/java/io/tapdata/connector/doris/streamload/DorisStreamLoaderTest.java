@@ -18,13 +18,14 @@ public class DorisStreamLoaderTest {
     class NeedFlushTest {
 
         DorisStreamLoader dorisStreamLoader;
-        RecordStream recordStream;
+        DorisBatch recordStream;
 
         @BeforeEach
         void setup() {
             dorisStreamLoader = mock(DorisStreamLoader.class);
             doCallRealMethod().when(dorisStreamLoader).needFlush(any(), anyInt(), anyBoolean());
-            recordStream = mock(RecordStream.class);
+            ReflectionTestUtils.setField(dorisStreamLoader, "call", new DorisWriteStats.Call());
+            recordStream = mock(DorisBatch.class);
         }
 
         @Test
