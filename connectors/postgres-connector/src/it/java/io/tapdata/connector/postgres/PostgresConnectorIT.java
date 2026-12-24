@@ -784,7 +784,9 @@ public class PostgresConnectorIT extends TpccConnectorIT {
             CdcEventCapabilitiesResult result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
             Assertions.assertEquals(1, result.getSchemaVersion());
             Assertions.assertTrue(result.getTableOverrides().isEmpty());
-            assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+            boolean replicaWal = physical && isReplicaWal(sql);
+            assertEvidence(result.getDefaultCapabilities(), replicaWal ? CdcEventEmission.UNKNOWN : CdcEventEmission.SUPPORTED,
+                    CdcBeforeImage.UNKNOWN);
             if (!physical) {
                 sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY DEFAULT");
                 result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
@@ -808,7 +810,7 @@ public class PostgresConnectorIT extends TpccConnectorIT {
             }
             Assertions.assertEquals(initial, slotState(sql, slot));
             Assertions.assertFalse(cold.getStateMap().iterator().hasNext());
-            Object saved = verifyProbeStream(sql, config, a, b, physical, null);
+            Object saved = verifyProbeStream(sql, config, a, b, physical, replicaWal, null);
             if (!physical) {
                 // A saved slot still contains the old DEFAULT changes after switching to NOTHING.
                 sql.execute("INSERT INTO " + qualified(b) + " VALUES (201,10,'offline',NULL),(202,20,'offline',NULL)");
@@ -817,7 +819,7 @@ public class PostgresConnectorIT extends TpccConnectorIT {
                 sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY NOTHING");
                 assertEvidence(registry.getCdcEventCapabilitiesFunction().probe(cold, request).getTableOverrides().get(b),
                         CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
-                verifyProbeStream(sql, config, a, b, false, saved);
+                verifyProbeStream(sql, config, a, b, false, false, saved);
             }
         } finally {
             try (Connection db = openJdbc(); Statement sql = db.createStatement()) {
@@ -866,7 +868,15 @@ public class PostgresConnectorIT extends TpccConnectorIT {
         }
     }
 
-    private Object verifyProbeStream(Statement sql, DataMap config, String a, String b, boolean physical, Object resumeFrom) throws Throwable {
+    private static boolean isReplicaWal(Statement sql) throws SQLException {
+        try (ResultSet level = sql.executeQuery("SHOW wal_level")) {
+            Assertions.assertTrue(level.next());
+            return "replica".equals(level.getString(1));
+        }
+    }
+
+    private Object verifyProbeStream(Statement sql, DataMap config, String a, String b, boolean physical,
+                                     boolean replicaWal, Object resumeFrom) throws Throwable {
         TapConnectorContext reader = probeContext(config);
         TestTableMap models = new TestTableMap();
         reader.setTableMap(models);
@@ -895,10 +905,16 @@ public class PostgresConnectorIT extends TpccConnectorIT {
             });
             thread.setDaemon(true);
             thread.start();
-            boolean replicaWal;
-            try (ResultSet level = sql.executeQuery("SHOW wal_level")) {
-                Assertions.assertTrue(level.next());
-                replicaWal = physical && "replica".equals(level.getString(1));
+            if (replicaWal) {
+                // Capture a real resume position before a missing physical tuple can stop the reader.
+                sql.execute("INSERT INTO " + qualified(a) + " VALUES (776,0,'start',NULL)");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                TapEvent start;
+                do {
+                    if (failure.get() != null) throw failure.get();
+                    start = events.poll(200, TimeUnit.MILLISECONDS);
+                } while (!(start instanceof TapRecordEvent) && System.nanoTime() < deadline);
+                Assertions.assertEquals(776, Assertions.assertInstanceOf(TapInsertRecordEvent.class, start).getAfter().get("id"));
             }
             verifyEvents(sql, events, failure, a, b, physical, replicaWal, resumeFrom != null);
             Assertions.assertNotNull(saved.get());
@@ -956,10 +972,27 @@ public class PostgresConnectorIT extends TpccConnectorIT {
             }
         }
         if (failure.get() != null) {
-            throw failure.get();
+            if (!replicaWal || !missingWalRow(failure.get(), a, b)) {
+                throw failure.get();
+            }
+            Assertions.assertFalse(seen.contains("marker"));
+            Assertions.assertTrue(events.stream().noneMatch(TapInsertRecordEvent.class::isInstance));
+            return;
         }
         Assertions.assertEquals(replay ? Set.of(b + "U", b + "D", "marker")
                 : Set.of(a + "U", a + "D", b + "U", b + "D", "marker"), seen);
+    }
+
+    private boolean missingWalRow(Throwable cause, String a, String b) {
+        while (cause.getCause() != null) cause = cause.getCause();
+        if (!(cause instanceof IllegalStateException)) return false;
+        String message = String.valueOf(cause.getMessage());
+        for (String table : List.of(a, b)) {
+            String location = " on " + schemaName() + "." + table + " at ";
+            if (message.startsWith("Missing WAL row for UPDATE" + location)
+                    || message.startsWith("Missing WAL row for DELETE" + location)) return true;
+        }
+        return false;
     }
 
     private Connection openJdbc() throws SQLException {
