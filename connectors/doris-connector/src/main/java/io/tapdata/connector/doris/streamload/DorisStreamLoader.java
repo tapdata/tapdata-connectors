@@ -2,6 +2,7 @@ package io.tapdata.connector.doris.streamload;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.tapdata.connector.doris.DorisExceptionCollector;
 import io.tapdata.connector.doris.DorisJdbcContext;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.streamload.exception.DorisRetryableException;
@@ -15,7 +16,9 @@ import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.Log;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.exception.TapPdkRetryableEx;
 import io.tapdata.pdk.apis.entity.WriteListResult;
+import org.apache.http.client.HttpResponseException;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpPut;
 import org.apache.http.client.protocol.HttpClientContext;
@@ -236,7 +239,8 @@ public class DorisStreamLoader {
     static RespContent validateImport(CloseableHttpResponse response, int rows) throws Exception {
         final int statusCode = response.getStatusLine().getStatusCode();
         if (statusCode != 200 || response.getEntity() == null) {
-            throw new DorisRetryableException("Stream load error: " + response.getStatusLine().toString());
+            throw new DorisRetryableException("Stream load error: " + response.getStatusLine(),
+                    new HttpResponseException(statusCode, response.getStatusLine().getReasonPhrase()));
         }
         String loadResult = EntityUtils.toString(response.getEntity());
         JsonNode body = OBJECT_MAPPER.readTree(loadResult);
@@ -383,6 +387,9 @@ public class DorisStreamLoader {
             this.recordStream = batch;
             checkRunning();
             put(schema, columns);
+        } catch (StreamLoadException | DorisRetryableException e) {
+            if (DorisExceptionCollector.isTransientStreamLoadFailure(e)) throw new TapPdkRetryableEx("doris", e);
+            throw e;
         } finally {
             recordStream = original;
         }

@@ -9,6 +9,7 @@ import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.exception.TapPdkRetryableEx;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 
@@ -234,7 +235,12 @@ public final class DorisAsyncWriter implements AutoCloseable {
 
     // A table's DML offset can overtake an earlier table that hasn't reached writeRecord yet.
     public synchronized void control(HeartbeatEvent event) {
-        check();
+        try {
+            check();
+        } catch (TapPdkRetryableEx e) {
+            // Only write and drain can report this failure to PDK. Never advance the offset here.
+            return;
+        }
         Object offset = event.getInfo("streamOffset");
         Object sourceTime = event.getInfo("sourceTime");
         Object ids = event.getInfo("nodeIds");
@@ -369,13 +375,20 @@ public final class DorisAsyncWriter implements AutoCloseable {
     }
 
     private void fail(Throwable error) {
+        if (error instanceof CompletionException && error.getCause() instanceof TapPdkRetryableEx) {
+            error = error.getCause();
+        }
         synchronized (confirmation) {
             if (closed || failure != null) return;
             failure = error;
         }
         // Publish failure before waiting for the admission lock: drain may be waiting for this worker.
         releaseWindows();
-        context.getLog().error("Doris asynchronous Stream Load failed", error);
+        if (error instanceof TapPdkRetryableEx) {
+            context.getLog().warn("Doris asynchronous Stream Load failed, deferring to PDK", error);
+        } else {
+            context.getLog().error("Doris asynchronous Stream Load failed", error);
+        }
     }
 
     private synchronized void releaseWindows() {
@@ -422,7 +435,8 @@ public final class DorisAsyncWriter implements AutoCloseable {
         if (failure != null) throw uploadFailure("Previous Doris write failed", failure);
     }
 
-    private static DorisRuntimeException uploadFailure(String message, Throwable cause) {
+    private static RuntimeException uploadFailure(String message, Throwable cause) {
+        if (cause instanceof TapPdkRetryableEx) return (TapPdkRetryableEx) cause;
         // A checkpoint may observe the upload failure through CompletableFuture.allOf first.
         Throwable original = cause instanceof CompletionException ? cause.getCause() : cause;
         if (original instanceof DorisTabletVersionLimitException) return (DorisTabletVersionLimitException) original;

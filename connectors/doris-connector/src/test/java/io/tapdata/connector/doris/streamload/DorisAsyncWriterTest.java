@@ -23,12 +23,17 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapDateTime;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.exception.TapCodeException;
+import io.tapdata.exception.TapPdkRetryableEx;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.PDKMethod;
+import io.tapdata.pdk.apis.functions.connection.RetryOptions;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.pdk.core.entity.params.PDKMethodInvoker;
 import io.tapdata.pdk.core.utils.RetryUtils;
+import org.apache.http.client.config.RequestConfig;
+import org.apache.http.impl.client.CloseableHttpClient;
+import org.apache.http.impl.client.HttpClients;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,6 +43,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -59,6 +65,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.util.ReflectionTestUtils.getField;
+import static org.springframework.test.util.ReflectionTestUtils.setField;
 
 @Timeout(35)
 class DorisAsyncWriterTest {
@@ -84,6 +91,8 @@ class DorisAsyncWriterTest {
     private volatile boolean block;
     private volatile boolean reject;
     private volatile String secondResponse;
+    private volatile String failureResponse;
+    private volatile int status = 200;
     private volatile long beLimit;
     private volatile boolean ambiguous;
     private final List<Integer> loaded = new CopyOnWriteArrayList<>();
@@ -161,8 +170,9 @@ class DorisAsyncWriterTest {
                     data.forEach(item -> loaded.add(item.path("id").asInt()));
                 }
             }
+            if (failureResponse != null) result = failureResponse;
             byte[] bytes = result.getBytes(StandardCharsets.UTF_8);
-            request.sendResponseHeaders(200, bytes.length);
+            request.sendResponseHeaders(status, bytes.length);
             request.getResponseBody().write(bytes);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -191,6 +201,70 @@ class DorisAsyncWriterTest {
 
     private void submit(TapTable target, TapRecordEvent... rows) throws Throwable {
         assertTrue(writer.accept(Arrays.asList(rows), target, result -> assertNotNull(result)));
+    }
+
+    private RetryOptions retryOptions(Throwable failure) throws Throwable {
+        ConnectorFunctions functions = new ConnectorFunctions();
+        new DorisConnector().registerCapabilities(functions, new TapCodecsRegistry());
+        return functions.getErrorHandleFunction().needRetry(mock(TapConnectorContext.class),
+                PDKMethod.TARGET_WRITE_RECORD, failure);
+    }
+
+    @Test
+    void readTimeoutAfterBodyIsMarkedWithoutResending() throws Throwable {
+        block = true;
+        try (CloseableHttpClient client = HttpClients.custom().disableAutomaticRetries()
+                .setDefaultRequestConfig(RequestConfig.custom().setSocketTimeout(500).build()).build()) {
+            setField(writer, "uploader", ThreadLocal.withInitial(() -> new DorisStreamLoader(jdbc, client, log)));
+            submit(table, row(1, "first"));
+            writer.control(position(1));
+            TapPdkRetryableEx failure = assertThrows(TapPdkRetryableEx.class, writer::drain);
+            assertTrue(failure.getCause().getCause() instanceof SocketTimeoutException);
+            assertTrue(retryOptions(failure).isNeedRetry());
+            assertEquals(Collections.singletonList(1), sizes);
+            assertTrue(confirmed.isEmpty());
+            verify(log, never()).error(anyString(), any(Throwable.class));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void timerRpcFailureIsReportedToPdkWithoutAnIndependentRetry() throws Throwable {
+        configure(new DataMap().kv("flushTimeoutSeconds", 1));
+        failureResponse = "{\"Status\":\"Fail\",\"Message\":\"[THRIFT_RPC_ERROR]failed to call frontend service, "
+                + "reason: No more data to read.\"}";
+        submit(table, row(1, "first"));
+        writer.control(position(1));
+        verify(log, timeout(5000)).warn(contains("PDK"), any(Throwable.class));
+        writer.control(position(2));
+        TapPdkRetryableEx failure = assertThrows(TapPdkRetryableEx.class, () -> submit(table, row(2, "next")));
+        assertTrue(failure.getCause().getMessage().contains("THRIFT_RPC_ERROR"));
+        RetryOptions options = retryOptions(failure);
+        assertTrue(options.isNeedRetry());
+        assertNull(options.getBeforeRetryMethod());
+        assertThrows(TapPdkRetryableEx.class, writer::drain);
+        assertEquals(Collections.singletonList(1), sizes);
+        assertTrue(confirmed.isEmpty());
+        verify(log, never()).error(anyString(), any(Throwable.class));
+    }
+
+    @Test
+    void drainPropagatesTemporaryHttpFailuresWithoutRetryingPermanentErrors() throws Throwable {
+        for (int code : new int[]{408, 429, 502, 503, 504, 400, 401, 403, 404, 500}) {
+            configure(new DataMap());
+            sizes.clear();
+            status = code;
+            submit(table, row(1, "test"));
+            writer.control(position(1));
+            if (Arrays.asList(408, 429, 502, 503, 504).contains(code)) {
+                assertTrue(retryOptions(assertThrows(TapPdkRetryableEx.class, writer::drain)).isNeedRetry());
+            } else {
+                assertFalse(retryOptions(assertThrows(DorisRuntimeException.class, writer::drain)).isNeedRetry());
+            }
+            assertEquals(Collections.singletonList(1), sizes);
+            assertTrue(confirmed.isEmpty());
+        }
     }
 
     @Test
