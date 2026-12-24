@@ -820,6 +820,36 @@ public class PostgresConnectorIT extends TpccConnectorIT {
                 assertEvidence(registry.getCdcEventCapabilitiesFunction().probe(cold, request).getTableOverrides().get(b),
                         CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
                 verifyProbeStream(sql, config, a, b, false, false, saved);
+
+                // A fresh request uses the new shape. A scalar text member can be removed by
+                // the reader's unavailable-value conversion even with FULL identity.
+                sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY FULL");
+                sql.execute("ALTER TABLE " + qualified(b) + " DROP COLUMN label, DROP COLUMN payload, ADD COLUMN items text[]");
+                sql.execute("ALTER TABLE " + qualified(b) + " ADD CONSTRAINT one_dimension CHECK (array_ndims(items) = 1) NOT VALID");
+                result = probeFreshSlot(sql, slot, registry, cold, request);
+                Assertions.assertTrue(result.getTableOverrides().isEmpty());
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+                sql.execute("ALTER TABLE " + qualified(b) + " VALIDATE CONSTRAINT one_dimension");
+                result = probeFreshSlot(sql, slot, registry, cold, request);
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+                Assertions.assertEquals(Set.of(b), result.getTableOverrides().keySet());
+                assertEvidence(result.getTableOverrides().get(b), CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
+                // The same slot can deliver DEFAULT changes even though the catalog now says FULL.
+                sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY DEFAULT");
+                sql.execute("INSERT INTO " + qualified(b) + " VALUES (301,10,ARRAY['x']), (302,20,ARRAY['y'])");
+                sql.execute("UPDATE " + qualified(b) + " SET score=11 WHERE id=301");
+                sql.execute("DELETE FROM " + qualified(b) + " WHERE id=302");
+                sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY FULL");
+                String pending = slotState(sql, slot);
+                result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
+                Assertions.assertEquals(pending, slotState(sql, slot));
+                Assertions.assertTrue(result.getTableOverrides().isEmpty());
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+
+                sql.execute("ALTER TABLE " + qualified(b) + " ADD COLUMN note varchar(80)");
+                result = probeFreshSlot(sql, slot, registry, cold, request);
+                Assertions.assertTrue(result.getTableOverrides().isEmpty());
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
             }
         } finally {
             try (Connection db = openJdbc(); Statement sql = db.createStatement()) {
@@ -837,6 +867,24 @@ public class PostgresConnectorIT extends TpccConnectorIT {
                 config, DataMap.create().kv("splitUpdatePk", false), new TapLog());
         input.setStateMap(new TestStateMap());
         return input;
+    }
+
+    private static CdcEventCapabilitiesResult probeFreshSlot(Statement sql, String slot, ConnectorFunctions registry,
+                                                              TapConnectorContext context, CdcEventCapabilitiesRequest request) throws Throwable {
+        // DDL itself generates WAL. Isolate the schema checks from it and from concurrent writes.
+        for (int attempt = 0; attempt < 3; attempt++) {
+            sql.execute("SELECT pg_drop_replication_slot('" + slot + "')");
+            sql.execute("SELECT pg_create_logical_replication_slot('" + slot + "','pgoutput')");
+            CdcEventCapabilitiesResult result = registry.getCdcEventCapabilitiesFunction().probe(context, request);
+            try (ResultSet rs = sql.executeQuery("SELECT confirmed_flush_lsn = pg_current_wal_insert_lsn() "
+                    + "FROM pg_replication_slots WHERE slot_name='" + slot + "'")) {
+                Assertions.assertTrue(rs.next());
+                if (rs.getBoolean(1)) {
+                    return result;
+                }
+            }
+        }
+        throw new AssertionError("WAL advanced during every fresh-slot probe");
     }
 
     private static String slotState(Statement sql, String slot) throws SQLException {

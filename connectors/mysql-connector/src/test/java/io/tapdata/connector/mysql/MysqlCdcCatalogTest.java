@@ -70,6 +70,26 @@ class MysqlCdcCatalogTest {
     }
 
     @Test
+    void freshKeyOnlyRowsRequireCompleteColumnVisibility() throws Exception {
+        when(grants.next()).thenReturn(true, true, true, true, false);
+        when(tables.next()).thenReturn(true, true, false, true, false, true, false, true, false);
+        when(tables.getString(1)).thenReturn("A", "B");
+        when(tables.getBoolean(3)).thenReturn(true, false);
+        when(grants.getString(1)).thenReturn("GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO reader");
+        CdcEventCapabilitiesResult result = probe(List.of("A", "B"), CURRENT);
+        for (String op : List.of("UPDATE", "DELETE")) {
+            assertEquals(CdcBeforeImage.FULL, result.getTableOverrides().get("A").get(op).getBefore());
+            assertEquals(CdcBeforeImage.UNKNOWN, result.getDefaultCapabilities().get(op).getBefore());
+        }
+        when(tables.getBoolean(3)).thenReturn(true);
+        when(tables.getString(1)).thenReturn("A");
+        expect(SUPPORTED, new CdcStartPosition(EARLIEST, null, null));
+        expect(SUPPORTED, new CdcStartPosition(TIMESTAMP, 0L, null));
+        when(grants.getString(1)).thenReturn("GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO reader");
+        expect(SUPPORTED, CURRENT);
+    }
+
+    @Test
     void catalogSeparatesJsonMissingAndOrdinaryTablesUsingExactIds() throws Exception {
         when(server.getString(1)).thenReturn("9.0.1");
         when(tables.next()).thenReturn(true, true, true, false);

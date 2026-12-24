@@ -323,6 +323,20 @@ public class MySQLConnectorIT extends TpccConnectorIT {
                 }
             }
             execute("DROP TABLE " + qualified(other));
+            execute("CREATE TABLE " + qualified(other) + " (tenant_id INT, order_no INT, PRIMARY KEY(tenant_id,order_no))");
+            CdcEventCapabilitiesResult keys = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertEvidence(keys.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            assertEquals(Set.of(other), keys.getTableOverrides().keySet());
+            for (String op : List.of("UPDATE", "DELETE")) {
+                CdcEventCapability event = keys.getTableOverrides().get(other).get(op);
+                assertEquals(CdcEventEmission.SUPPORTED, event.getEmission());
+                assertEquals(CdcBeforeImage.FULL, event.getBefore());
+            }
+            execute("ALTER TABLE " + qualified(other) + " ADD COLUMN label VARCHAR(50)");
+            CdcEventCapabilitiesResult changed = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertTrue(changed.getTableOverrides().isEmpty());
+            assertEvidence(changed.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            execute("DROP TABLE " + qualified(other));
             CdcEventCapabilitiesResult mixed = cold.getCdcEventCapabilitiesFunction().probe(input, request);
             assertEvidence(mixed.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
             assertEquals(Set.of(other), mixed.getTableOverrides().keySet());
