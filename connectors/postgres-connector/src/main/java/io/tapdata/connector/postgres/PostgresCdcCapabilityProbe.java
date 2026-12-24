@@ -164,6 +164,7 @@ final class PostgresCdcCapabilityProbe {
         String schemaMember = major < 15 ? "" : " OR EXISTS (SELECT FROM pg_publication_namespace pn "
                 + "WHERE pn.pnpubid=p.oid AND pn.pnnspid=n.oid)";
         String publication = "p.pubupdate, p.pubdelete, " + membership
+                + "s.confirmed_flush_lsn >= pg_current_wal_insert_lsn() AS slot_caught_up, "
                 + "(p.puballtables OR r.prrelid IS NOT NULL" + schemaMember + ") AS member, ";
         // Generated fields are absent from pgoutput. Scalar strings can collide with the
         // reader's unavailable-value marker even when the source logged the entire row.
@@ -224,9 +225,10 @@ final class PostgresCdcCapabilityProbe {
         if ("n".equals(identity) || "i".equals(identity)) {
             return UNRESOLVED;
         }
-        // The LATEST verdict describes new changes under the startup catalog, never earlier WAL.
         CdcEventCapability image = "d".equals(identity) && row.getBoolean("nonkey") ? KEY : ON;
-        if ("f".equals(identity) && !row.getBoolean("filtered") && row.getBoolean("full_shape")) {
+        // Pending WAL can contain partial old rows recorded before the switch to FULL.
+        if ("f".equals(identity) && !row.getBoolean("filtered") && row.getBoolean("full_shape")
+                && row.getBoolean("slot_caught_up")) {
             image = FULL;
         }
         if (row.getBoolean("projected") && image != KEY) {

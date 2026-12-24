@@ -69,9 +69,18 @@ class PostgresCdcCatalogTest {
     }
 
     @Test
+    void latestWithPendingWalCannotGuaranteeFullOldRows() throws SQLException {
+        when(rows.getString("relreplident")).thenReturn("f");
+        when(rows.getBoolean("full_shape")).thenReturn(true);
+        when(rows.getBoolean("slot_caught_up")).thenReturn(false);
+        expect(SUPPORTED, SUPPORTED, CdcBeforeImage.UNKNOWN);
+    }
+
+    @Test
     void fullIdentityRequiresAnUnfilteredUnprojectedPublicationAndMappedColumns() throws Exception {
         when(rows.getString("relreplident")).thenReturn("f");
         when(rows.getBoolean("full_shape")).thenReturn(true);
+        when(rows.getBoolean("slot_caught_up")).thenReturn(true);
         expect(SUPPORTED, SUPPORTED, CdcBeforeImage.FULL);
         when(rows.getBoolean("filtered")).thenReturn(true);
         expect(SUPPORTED, SUPPORTED, CdcBeforeImage.UNKNOWN);
