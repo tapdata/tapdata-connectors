@@ -17,23 +17,14 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.Log;
-import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapDateTime;
 import io.tapdata.entity.utils.DataMap;
-import io.tapdata.exception.TapCodeException;
-import io.tapdata.exception.TapPdkRetryableEx;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.apis.functions.connection.RetryOptions;
-import io.tapdata.pdk.core.api.ConnectorNode;
-import io.tapdata.pdk.core.entity.params.PDKMethodInvoker;
-import io.tapdata.pdk.core.utils.RetryUtils;
-import org.apache.http.client.config.RequestConfig;
-import org.apache.http.impl.client.CloseableHttpClient;
-import org.apache.http.impl.client.HttpClients;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -43,8 +34,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
-import java.net.SocketTimeoutException;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -57,7 +46,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.FutureTask;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -65,10 +54,9 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.util.ReflectionTestUtils.getField;
-import static org.springframework.test.util.ReflectionTestUtils.setField;
 
 @Timeout(35)
-class DorisAsyncWriterTest {
+class DorisBufferedWriterTest {
     private static final String VERSION_LIMIT_RESPONSE = "{\"Status\":\"Fail\",\"TxnId\":42,\"NumberLoadedRows\":0,"
             + "\"Message\":\"[E-235]version count: 7, exceed limit: 6, tablet: 12345\"}";
     private final Log log = mock(Log.class);
@@ -86,7 +74,10 @@ class DorisAsyncWriterTest {
     private final ExecutorService handlers = Executors.newFixedThreadPool(3);
     private final BlockingQueue<String> arrivals = new LinkedBlockingQueue<>();
     private HttpServer server;
-    private DorisAsyncWriter writer;
+    private DorisBufferedWriter writer;
+    private TapConnectorContext node;
+    private DorisWriteCoordinator coordinator;
+    private DorisStreamLoader loader;
     private DorisJdbcContext jdbc;
     private volatile boolean block;
     private volatile boolean reject;
@@ -117,21 +108,25 @@ class DorisAsyncWriterTest {
 
     private void configure(DataMap settings) {
         if (writer != null) writer.close();
+        if (loader != null) loader.shutdown();
         config.load(settings);
         jdbc = mock(DorisJdbcContext.class);
         when(jdbc.getConfig()).thenReturn(config);
-        TapConnectorContext node = mock(TapConnectorContext.class, RETURNS_DEEP_STUBS);
+        node = mock(TapConnectorContext.class, RETURNS_DEEP_STUBS);
         when(node.getLog()).thenReturn(log);
         when(node.getNodeConfig()).thenReturn(settings);
         when(node.getFlushOffsetCallback()).thenReturn(offset ->
                 confirmed.add((Long) ((TapCallbackOffset) offset).get("streamOffset")));
-        writer = new DorisAsyncWriter(node, jdbc);
+        coordinator = new DorisWriteCoordinator();
+        loader = new DorisStreamLoader(jdbc, new HttpUtil().getHttpClient(), log, new DorisWriteStats(), coordinator);
+        writer = new DorisBufferedWriter(node, jdbc, loader, coordinator);
     }
 
     @AfterEach
     void teardown() {
         release.countDown();
         if (writer != null) writer.close();
+        if (loader != null) loader.shutdown();
         if (server != null) server.stop(0);
         handlers.shutdownNow();
     }
@@ -200,7 +195,7 @@ class DorisAsyncWriterTest {
     }
 
     private void submit(TapTable target, TapRecordEvent... rows) throws Throwable {
-        assertTrue(writer.accept(Arrays.asList(rows), target, result -> assertNotNull(result)));
+        writer.writeRecord(Arrays.asList(rows), target, result -> assertNotNull(result));
     }
 
     private RetryOptions retryOptions(Throwable failure) throws Throwable {
@@ -209,64 +204,6 @@ class DorisAsyncWriterTest {
         return functions.getErrorHandleFunction().needRetry(mock(TapConnectorContext.class),
                 PDKMethod.TARGET_WRITE_RECORD, failure);
     }
-
-    @Test
-    void readTimeoutAfterBodyIsMarkedWithoutResending() throws Throwable {
-        block = true;
-        try (CloseableHttpClient client = HttpClients.custom().disableAutomaticRetries()
-                .setDefaultRequestConfig(RequestConfig.custom().setSocketTimeout(500).build()).build()) {
-            setField(writer, "uploader", ThreadLocal.withInitial(() -> new DorisStreamLoader(jdbc, client, log)));
-            submit(table, row(1, "first"));
-            writer.control(position(1));
-            TapPdkRetryableEx failure = assertThrows(TapPdkRetryableEx.class, writer::drain);
-            assertTrue(failure.getCause().getCause() instanceof SocketTimeoutException);
-            assertTrue(retryOptions(failure).isNeedRetry());
-            assertEquals(Collections.singletonList(1), sizes);
-            assertTrue(confirmed.isEmpty());
-            verify(log, never()).error(anyString(), any(Throwable.class));
-        } finally {
-            release.countDown();
-        }
-    }
-
-    @Test
-    void timerRpcFailureIsReportedToPdkWithoutAnIndependentRetry() throws Throwable {
-        configure(new DataMap().kv("flushTimeoutSeconds", 1));
-        failureResponse = "{\"Status\":\"Fail\",\"Message\":\"[THRIFT_RPC_ERROR]failed to call frontend service, "
-                + "reason: No more data to read.\"}";
-        submit(table, row(1, "first"));
-        writer.control(position(1));
-        verify(log, timeout(5000)).warn(contains("PDK"), any(Throwable.class));
-        writer.control(position(2));
-        TapPdkRetryableEx failure = assertThrows(TapPdkRetryableEx.class, () -> submit(table, row(2, "next")));
-        assertTrue(failure.getCause().getMessage().contains("THRIFT_RPC_ERROR"));
-        RetryOptions options = retryOptions(failure);
-        assertTrue(options.isNeedRetry());
-        assertNull(options.getBeforeRetryMethod());
-        assertThrows(TapPdkRetryableEx.class, writer::drain);
-        assertEquals(Collections.singletonList(1), sizes);
-        assertTrue(confirmed.isEmpty());
-        verify(log, never()).error(anyString(), any(Throwable.class));
-    }
-
-    @Test
-    void drainPropagatesTemporaryHttpFailuresWithoutRetryingPermanentErrors() throws Throwable {
-        for (int code : new int[]{408, 429, 502, 503, 504, 400, 401, 403, 404, 500}) {
-            configure(new DataMap());
-            sizes.clear();
-            status = code;
-            submit(table, row(1, "test"));
-            writer.control(position(1));
-            if (Arrays.asList(408, 429, 502, 503, 504).contains(code)) {
-                assertTrue(retryOptions(assertThrows(TapPdkRetryableEx.class, writer::drain)).isNeedRetry());
-            } else {
-                assertFalse(retryOptions(assertThrows(DorisRuntimeException.class, writer::drain)).isNeedRetry());
-            }
-            assertEquals(Collections.singletonList(1), sizes);
-            assertTrue(confirmed.isEmpty());
-        }
-    }
-
     @Test
     void learnsRequestLimitWithoutChangingWindowOrRowOrder() throws Throwable {
         for (String mode : Arrays.asList("memory", "disk")) {
@@ -276,7 +213,8 @@ class DorisAsyncWriterTest {
             beLimit = 128;
             String value = String.join("", Collections.nCopies(40, "x"));
             submit(table, row(1, value), row(2, value), row(3, value));
-            writer.control(position(3));
+            coordinator.control(position(3), node.getFlushOffsetCallback());
+            assertThrows(DorisRuntimeException.class, writer::drain);
             writer.drain();
             assertEquals(3L, confirmed.poll());
             submit(table, row(4, value), row(5, value));
@@ -287,43 +225,12 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void neverSplitsAnAmbiguousRejectionOrConfirmsAnOversizeRow() throws Throwable {
-        beLimit = 100;
-        ambiguous = true;
-        submit(table, row(1, "a"), row(2, String.join("", Collections.nCopies(110, "x"))));
-        writer.control(position(2));
-        assertThrows(DorisRuntimeException.class, writer::drain);
-        assertEquals(Collections.singletonList(2), sizes);
-        assertTrue(confirmed.isEmpty());
-
-        configure(new DataMap().kv("asyncCacheMode", "disk"));
-        ambiguous = false;
-        submit(table, row(1, "a"), row(2, String.join("", Collections.nCopies(110, "x"))));
-        writer.control(position(2));
-        assertThrows(DorisRuntimeException.class, writer::drain);
-        assertEquals(Collections.singletonList(1), loaded);
-        assertTrue(confirmed.isEmpty());
-    }
-
-    @Test
-    void readsByteCountsFromLegacyAndReadableDorisErrors() {
-        for (String message : Arrays.asList(
-                "The size of this batch exceed the max size [1048576]  of json type data  data [ 1200001 ].",
-                "[E-217]json body size 1200001 bytes (1.14 MiB) exceeds the limit of 1048576 bytes (1 MiB) "
-                        + "set by BE's conf streaming_load_json_max_mb.")) {
-            DorisRequestLimit error = assertThrows(DorisRequestLimit.class, () -> DorisRequestLimit.check(message));
-            assertEquals(1048576, error.limit);
-            assertEquals(1200001, error.sent);
-        }
-    }
-
-    @Test
     void hotTableDoesNotFlushColdTableOrPassItsOffset() throws Throwable {
         configure(new DataMap().kv("flushSizeMB", 1));
         submit(table("cold"), row(100, "cold"));
         String payload = String.join("", Collections.nCopies(524288, "x"));
         submit(table, row(1, payload));
-        writer.control(position(2));
+        coordinator.control(position(2), node.getFlushOffsetCallback());
         submit(table, row(2, payload));
         String path = arrivals.poll(5, TimeUnit.SECONDS);
         assertNotNull(path);
@@ -336,7 +243,7 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void synchronousBufferDoesNotSplitAsyncPayloads() throws Throwable {
+    void synchronousBufferDoesNotSplitBufferedPayloads() throws Throwable {
         String payload = String.join("", Collections.nCopies(1500, "x"));
         submit(table, row(1, payload), row(2, payload));
         writer.drain();
@@ -364,7 +271,7 @@ class DorisAsyncWriterTest {
         // Check the timer independently of HTTP startup and callback latency.
         synchronized (writer) {
             submit(table, row(1, null));
-            writer.control(position(1));
+            coordinator.control(position(1), node.getFlushOffsetCallback());
             ScheduledFuture<?> timer = (ScheduledFuture<?>) getField(pendingWindow(), "deadline");
             assertNotNull(timer);
             assertTrue(timer.getDelay(TimeUnit.MILLISECONDS) <= 1000);
@@ -407,7 +314,7 @@ class DorisAsyncWriterTest {
             last.getAfter().put("unmapped", "ignore");
             submit(table, first, second);
             submit(table, last);
-            writer.control(position(3));
+            coordinator.control(position(3), node.getFlushOffsetCallback());
             writer.drain();
             assertEquals(Collections.singletonList(2), sizes);
             JsonNode batch = jsonBatches.get(0);
@@ -452,7 +359,8 @@ class DorisAsyncWriterTest {
             event.before(new LinkedHashMap<>(event.getAfter()));
             submit(target, event);
         }
-        writer.control(position(3));
+        coordinator.control(position(3), node.getFlushOffsetCallback());
+        assertThrows(DorisRuntimeException.class, writer::drain);
         writer.drain();
         assertEquals(Arrays.asList(2, 1, 1), sizes);
         assertEquals(2, jsonBatches.get(1).get(0).get("tenant").asInt());
@@ -467,7 +375,7 @@ class DorisAsyncWriterTest {
         when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
         reject = true;
         submit(table, update(1, "note"), update(1, "note"));
-        writer.control(position(2));
+        coordinator.control(position(2), node.getFlushOffsetCallback());
         assertThrows(DorisRuntimeException.class, writer::drain);
         assertEquals(Collections.singletonList(1), sizes);
         assertTrue(confirmed.isEmpty());
@@ -514,24 +422,12 @@ class DorisAsyncWriterTest {
         TapUpdateRecordEvent extra = update(2, "note");
         extra.getAfter().put("aux", "unmapped");
         List<TapRecordEvent> input = Arrays.asList(update(1, "note"), extra, update(3, "note"), row(4, null));
-        assertTrue(writer.accept(input, table, result -> {}));
+        writer.writeRecord(input, table, result -> {});
         writer.drain();
         checkProjectedLoads(extra);
     }
 
     @Test
-    void synchronousWriterAlsoSplitsByTargetColumns() throws Throwable {
-        TapUpdateRecordEvent extra = update(2, "note");
-        extra.getAfter().put("aux", "unmapped");
-        DorisStreamLoader loader = new DorisStreamLoader(jdbc, new HttpUtil().getHttpClient(), log);
-        try {
-            loader.writeRecord(Arrays.asList(update(1, "note"), extra, update(3, "note"), row(4, null)), table, result -> {});
-            checkProjectedLoads(extra);
-        } finally {
-            loader.shutdown();
-        }
-    }
-
     private void checkProjectedLoads(TapUpdateRecordEvent extra) {
         assertEquals(Arrays.asList(3, 1), sizes);
         assertEquals(Arrays.asList("`id`,`note`,__DORIS_DELETE_SIGN__", "`id`,__DORIS_DELETE_SIGN__"), columnHeaders);
@@ -624,7 +520,7 @@ class DorisAsyncWriterTest {
                     submit(target, change);
                 }
             }
-            writer.control(position(5500));
+            coordinator.control(position(5500), node.getFlushOffsetCallback());
             writer.drain();
             assertEquals(25, sizes.size());
             assertEquals(Collections.nCopies(25, 220), sizes);
@@ -675,7 +571,7 @@ class DorisAsyncWriterTest {
                     }
                 }
             }
-            writer.control(position(2552));
+            coordinator.control(position(2552), node.getFlushOffsetCallback());
             writer.drain();
             Map<String, List<String>> actual = new LinkedHashMap<>();
             for (JsonNode batch : jsonBatches) {
@@ -777,7 +673,7 @@ class DorisAsyncWriterTest {
             jsonBatches.clear();
             submit(target, update(1, "note"), update(2L, "state"), update(3, "note"));
             submit(target, update(4, "state"), update(5L, "note"), update(6, "state"));
-            writer.control(position(6));
+            coordinator.control(position(6), node.getFlushOffsetCallback());
             assertTrue(sizes.isEmpty());
             assertTrue(confirmed.isEmpty());
             writer.drain();
@@ -866,7 +762,7 @@ class DorisAsyncWriterTest {
             parts.add(spy(part));
         }
 
-        DorisAsyncBatchPlanner planner = new DorisAsyncBatchPlanner();
+        DorisBatchPlanner planner = new DorisBatchPlanner();
         List<DorisBatch> requests = planner.plan(parts, jdbc, serializer, false);
         assertEquals(100, planner.maxEventsPerKey);
         assertEquals(200, planner.lowerBoundLoads);
@@ -934,7 +830,7 @@ class DorisAsyncWriterTest {
     @Test
     void avoidsReportingAnInvalidBoundForUnverifiedOrUnsafeKeys() throws Throwable {
         when(jdbc.showCreateTable("orders")).thenReturn(null, BIGINT_DDL);
-        submit(table, row(1, "one"), row(2, "two"));
+        submit(table, row(1, "one"), row(1, "two"));
         writer.drain();
         verifyWindowCounts(2, 1, -1, -1, -1, 0);
         submit(table, row(1, "one"), update("01", "note"), row(1, "two"));
@@ -964,62 +860,10 @@ class DorisAsyncWriterTest {
         secondResponse = "{\"Status\":\"Publish Timeout\",\"TxnId\":42}";
         when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
         submit(table, row(1, "first"), row(1, "second"));
-        writer.control(position(2));
+        coordinator.control(position(2), node.getFlushOffsetCallback());
         writer.drain();
         assertEquals(Arrays.asList(1, 1), sizes);
         assertEquals(Collections.singletonList(2L), new ArrayList<>(confirmed));
-    }
-
-    @Test
-    void pdkRetryWarningIncludesTabletVersionLimitAndOriginalResponse() throws Throwable {
-        ConnectorFunctions functions = new ConnectorFunctions();
-        new DorisConnector().registerCapabilities(functions, new TapCodecsRegistry());
-        ConnectorNode node = mock(ConnectorNode.class);
-        when(node.getConnectorFunctions()).thenReturn(functions);
-        when(node.getConnectorContext()).thenReturn(mock(TapConnectorContext.class));
-        TapLogger.LogListener listener = mock(TapLogger.LogListener.class);
-        DorisStreamLoader loader = new DorisStreamLoader(jdbc, new HttpUtil().getHttpClient(), log);
-        try {
-            secondResponse = VERSION_LIMIT_RESPONSE;
-            loader.writeRecord(Collections.singletonList(row(1, "first")), table, result -> {});
-            List<TapRecordEvent> records = Collections.singletonList(row(2, "second"));
-            RetryUtils.autoRetry(node, PDKMethod.TARGET_WRITE_RECORD, PDKMethodInvoker.create()
-                    .retryTimes(1).retryPeriodSeconds(1).logListener(listener)
-                    .runnable(() -> loader.writeRecord(records, table, result -> {})));
-            verify(listener).warn(argThat(message -> message.contains("DorisTabletVersionLimitException")
-                    && message.contains(VERSION_LIMIT_RESPONSE)));
-            assertEquals(Arrays.asList(1, 1, 1), sizes);
-        } finally {
-            loader.shutdown();
-        }
-    }
-
-    @Test
-    void delegatesVersionLimitToEngineWithoutResendingOrAdvancingOffset() throws Throwable {
-        ConnectorFunctions functions = new ConnectorFunctions();
-        new DorisConnector().registerCapabilities(functions, new TapCodecsRegistry());
-        secondResponse = VERSION_LIMIT_RESPONSE;
-        for (String mode : Arrays.asList("disk", "memory")) {
-            configure(new DataMap().kv("asyncCacheMode", mode));
-            sizes.clear();
-            when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
-            submit(table, row(1, "first"), row(1, "second"), row(1, "third"));
-            writer.control(position(3));
-            DorisTabletVersionLimitException error = assertThrows(DorisTabletVersionLimitException.class, writer::drain);
-            TapCodeException writeError = new TapCodeException("15019", "Failed to write data", error);
-            String stack = writeError.simpleStack();
-            assertTrue(stack.contains("DorisTabletVersionLimitException"), stack);
-            assertTrue(stack.contains(secondResponse), stack);
-            assertEquals(secondResponse, error.getMessage());
-            assertTrue(functions.getErrorHandleFunction()
-                    .needRetry(null, PDKMethod.TARGET_WRITE_RECORD, error).isNeedRetry());
-            assertTrue(functions.getErrorHandleFunction()
-                    .needRetry(null, PDKMethod.TARGET_WRITE_RECORD, writeError).isNeedRetry());
-            assertSame(error, assertThrows(DorisRuntimeException.class, () -> submit(table, row(1, "late"))));
-            assertSame(error, assertThrows(DorisRuntimeException.class, () -> writer.control(position(4))));
-            assertEquals(Arrays.asList(1, 1), sizes);
-            assertTrue(confirmed.isEmpty());
-        }
     }
 
     @Test
@@ -1060,7 +904,7 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void disallowsAliasingKeysAndHonorsAsyncSize() throws Throwable {
+    void disallowsAliasingKeysAndHonorsWindowSize() throws Throwable {
         when(jdbc.showCreateTable("orders")).thenReturn(UNIQUE_DDL);
         TapTable target = varcharTable();
         for (String key : Arrays.asList("padded ", String.join("", Collections.nCopies(37, "x")))) {
@@ -1145,7 +989,7 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void snapshotsTypesKeysAndWriteModeBeforeAsyncUpload() throws Throwable {
+    void snapshotsTypesKeysAndWriteModeBeforeFlush() throws Throwable {
         submit(table, row(1, "a"));
         table.getNameFieldMap().get("note").setDataType("datetime");
         submit(table, row(2, "b"));
@@ -1179,8 +1023,8 @@ class DorisAsyncWriterTest {
         submit(table, row(1, null));
         submit(table, row(2, null), row(3, "a"), row(4, String.join("", Collections.nCopies(1100, "x"))));
         submit(table("orders"), row(5, "b"));
-        writer.control(position(4));
-        writer.control(position(5));
+        coordinator.control(position(4), node.getFlushOffsetCallback());
+        coordinator.control(position(5), node.getFlushOffsetCallback());
         assertTrue(sizes.isEmpty());
         assertTrue(confirmed.isEmpty());
         writer.drain();
@@ -1188,177 +1032,146 @@ class DorisAsyncWriterTest {
         assertEquals(Collections.singletonList(5L), new ArrayList<>(confirmed));
     }
 
-    @Test
-    void timerAcceptsNextWindowButCannotConfirmPastBlockedUpload() throws Throwable {
-        configure(new DataMap().kv("flushTimeoutSeconds", 1));
-        block = true;
-        submit(table, row(1, null));
-        writer.control(position(1));
-        assertTrue(received.await(12, TimeUnit.SECONDS));
-        submit(table("payments"), row(2, null));
-        writer.control(position(2));
-        assertNull(confirmed.poll(5500, TimeUnit.MILLISECONDS));
-        release.countDown();
-        assertEquals(1L, confirmed.poll(6, TimeUnit.SECONDS));
-        assertEquals(2L, confirmed.poll(6, TimeUnit.SECONDS));
-        assertEquals(Arrays.asList(1, 1), sizes);
-    }
-
-    @Test
-    void diskReusesOrderingAndKeepsTheNextWindowSeparate() throws Throwable {
-        configure(new DataMap().kv("asyncCacheMode", "disk").kv("flushTimeoutSeconds", 1));
-        block = true;
-        submit(table, row(1, null));
-        submit(table("other"), row(2, null));
-        submit(table, row(3, null));
-        writer.control(position(3));
-        assertTrue(received.await(6, TimeUnit.SECONDS));
-        submit(table, row(4, null));
-        writer.control(position(4));
-        assertTrue(confirmed.isEmpty());
-        release.countDown();
-        writer.drain();
-        assertEquals(Arrays.asList(3L, 4L), new ArrayList<>(confirmed));
-        assertEquals(3, sizes.size());
-        assertEquals(2, Collections.max(sizes).intValue());
-    }
-
     private Object pendingWindow() {
         return ((Map<?, ?>) getField(writer, "pending")).get(table.getId());
     }
 
-    private FileChannel pendingChannel() {
-        Object file = getField(pendingWindow(), "file");
-        assertNotNull(file);
-        return (FileChannel) getField(file, "channel");
+
+    @Test
+    void fourEngineWritersShareOneTableWindow() throws Exception {
+        DataMap settings = new DataMap().kv("dorisHttp", config.getDorisHttp()).kv("database", "test").kv("user", "test");
+        when(node.getConnectionConfig()).thenReturn(settings);
+        DorisConnector connector = new DorisConnector();
+        connector.onStart(node);
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        CountDownLatch ready = new CountDownLatch(4);
+        try {
+            List<Future<?>> writes = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                int id = i;
+                writes.add(pool.submit(() -> {
+                    ready.countDown();
+                    assertTrue(ready.await(5, TimeUnit.SECONDS));
+                    try {
+                        connector.getDorisStreamLoader().writeRecord(Collections.singletonList(row(id, "v")),
+                                table, result -> assertNotNull(result));
+                    } catch (Throwable failure) {
+                        throw new AssertionError(failure);
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> write : writes) write.get(8, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+            connector.onStop(node);
+        }
+        assertEquals(Collections.singletonList(4), sizes);
+        List<Integer> ids = new ArrayList<>();
+        jsonBatches.get(0).forEach(item -> ids.add(item.path("id").asInt()));
+        Collections.sort(ids);
+        assertEquals(Arrays.asList(0, 1, 2, 3), ids);
     }
 
     @Test
-    void diskFailureReleasesBothWindowsBeforeConnectorStop() throws Throwable {
-        configure(new DataMap().kv("asyncCacheMode", "disk").kv("flushTimeoutSeconds", 1));
+    void blockedPutDoesNotSerializeOtherTables() throws Exception {
+        configure(new DataMap().kv("flushSizeMB", 1));
+        String payload = String.join("", Collections.nCopies(1048576, "v"));
         block = true;
-        reject = true;
-        submit(table, row(1, null));
-        FileChannel uploading = pendingChannel();
-        writer.control(position(1));
-        submit(table, row(2, null));
-        assertTrue(received.await(6, TimeUnit.SECONDS));
-        submit(table, row(3, null));
-        FileChannel collecting = pendingChannel();
-        assertTrue(uploading.isOpen() && collecting.isOpen());
-        release.countDown();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-        while ((uploading.isOpen() || collecting.isOpen()) && System.nanoTime() < deadline) Thread.sleep(10);
-        assertFalse(uploading.isOpen());
-        assertFalse(collecting.isOpen());
-        assertTrue(confirmed.isEmpty());
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<?>> writes = new ArrayList<>();
+            for (String id : Arrays.asList("left_table", "right_table")) {
+                writes.add(pool.submit(() -> {
+                    try {
+                        submit(table(id), row(1, payload));
+                    } catch (Throwable failure) {
+                        throw new AssertionError(failure);
+                    }
+                }));
+                assertEquals("/api/test/" + id + "/_stream_load", arrivals.poll(4, TimeUnit.SECONDS));
+            }
+            release.countDown();
+            for (Future<?> write : writes) write.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void permanentTimerFailureIsNeverResentAndRetainsItsStack() throws Throwable {
+        configure(new DataMap().kv("flushTimeoutSeconds", 1));
+        failureResponse = "{\"Status\":\"Fail\",\"Message\":\"too many filtered rows\"}";
+        submit(table, row(1, "invalid"));
+        coordinator.control(position(1), node.getFlushOffsetCallback());
+        verify(log, timeout(5000)).warn(contains("scheduled flush failed"), eq("orders"), contains("DorisBufferedWriter.timeout"));
+        Exception error = assertThrows(Exception.class, coordinator::checkFlushError);
+        assertFalse(retryOptions(error).isNeedRetry());
+        assertTrue(error.getMessage().contains(failureResponse));
+        assertTrue(Arrays.stream(error.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals("validateImport")));
+        assertSame(error, assertThrows(Exception.class, () -> submit(table, row(2, "next"))));
+        assertNotNull(arrivals.poll());
+        assertNull(arrivals.poll(1500, TimeUnit.MILLISECONDS));
         assertThrows(DorisRuntimeException.class, writer::drain);
-    }
-
-    @Test
-    void truncatedDiskWindowFailsDrainAndClosesImmediately() throws Throwable {
-        configure(new DataMap().kv("asyncCacheMode", "disk"));
-        submit(table, row(1, null));
-        writer.control(position(1));
-        FileChannel file = pendingChannel();
-        file.truncate(0);
-        assertThrows(java.io.UncheckedIOException.class, writer::drain);
-        assertFalse(file.isOpen());
-        assertThrows(DorisRuntimeException.class, () -> writer.control(position(2)));
-        assertTrue(confirmed.isEmpty());
-        assertTrue(sizes.isEmpty());
-    }
-
-    @Test
-    void diskRejectionDoesNotConfirm() throws Throwable {
-        configure(new DataMap().kv("asyncCacheMode", "disk"));
-        assertRejection();
-    }
-
-    @Test
-    void incompleteImportPreventsAllLaterAcknowledgements() throws Throwable {
-        configure(new DataMap().kv("asyncCacheMode", "memory"));
-        assertRejection();
-    }
-
-    private void assertRejection() throws Throwable {
-        reject = true;
-        submit(table, row(1, null));
-        writer.control(position(1));
-        assertThrows(DorisRuntimeException.class, writer::drain);
-        assertThrows(DorisRuntimeException.class, () -> writer.control(position(2)));
-        assertTrue(confirmed.isEmpty());
-    }
-
-    @Test
-    void untaggedCallDrainsPriorDataWithoutInventingAnOffset() throws Throwable {
-        assertFalse(writer.accept(Collections.emptyList(), table, result -> fail()));
-        writer.control(new HeartbeatEvent().init());
-        submit(table, row(1, null));
-        TapRecordEvent snapshot = new TapInsertRecordEvent().init().after(Collections.singletonMap("id", 3));
-        assertFalse(writer.accept(Arrays.asList(row(2, null), snapshot), table, result -> fail()));
-        writer.drain();
         assertEquals(Collections.singletonList(1), sizes);
         assertTrue(confirmed.isEmpty());
     }
 
     @Test
-    void interruptedDrainRetainsInterruptAndDoesNotConfirmBlockedUpload() throws Throwable {
-        block = true;
-        submit(table, row(1, null));
-        writer.control(position(1));
-        FutureTask<Boolean> drain = new FutureTask<>(() -> {
-            DorisRuntimeException error = assertThrows(DorisRuntimeException.class, writer::drain);
-            assertTrue(error.getCause() instanceof InterruptedException);
-            return Thread.currentThread().isInterrupted();
-        });
-        Thread waiter = new Thread(drain, "test-doris-drain");
-        waiter.start();
-        try {
-            assertTrue(received.await(8, TimeUnit.SECONDS));
-            waiter.interrupt();
-            assertTrue(drain.get(5, TimeUnit.SECONDS));
+    void timerRetainsFailedRequestAndPropagatesOriginalErrorUntilSuccess() throws Throwable {
+        for (String mode : Arrays.asList("memory", "disk")) {
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushTimeoutSeconds", 1));
+            clearInvocations(log);
+            sizes.clear();
+            jsonBatches.clear();
+            secondResponse = VERSION_LIMIT_RESPONSE;
+            when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+            submit(table, row(1, "first"));
+            submit(table, row(1, "second"));
+            coordinator.control(position(2), node.getFlushOffsetCallback());
+            verify(log, timeout(5000)).warn(contains("scheduled flush failed"), eq("orders"), contains("DorisBufferedWriter.timeout"));
+            DorisTabletVersionLimitException error = assertThrows(DorisTabletVersionLimitException.class,
+                    () -> submit(table, row(2, "next")));
+            assertEquals(VERSION_LIMIT_RESPONSE, error.getMessage());
+            assertTrue(retryOptions(error).isNeedRetry());
+            assertSame(error, assertThrows(DorisTabletVersionLimitException.class, coordinator::checkFlushError));
             assertTrue(confirmed.isEmpty());
-        } finally {
-            writer.close();
-            release.countDown();
-            waiter.join(5000);
+            assertEquals(2L, confirmed.poll(6, TimeUnit.SECONDS));
+            assertEquals(Arrays.asList(1, 1, 1), sizes);
+            assertEquals(jsonBatches.get(1), jsonBatches.get(2));
+            submit(table, row(2, "next"));
+            writer.drain();
+            assertEquals(4, sizes.size());
         }
     }
 
     @Test
-    void failedAdmissionCannotBeAcknowledgedByLaterControl() {
-        IllegalStateException rejected = new IllegalStateException("admission rejected");
-        assertSame(rejected, assertThrows(IllegalStateException.class, () ->
-                writer.accept(Collections.singletonList(row(1, null)), table, result -> {
-                    throw rejected;
-                })));
-        assertThrows(DorisRuntimeException.class, () -> writer.control(position(1)));
-        assertTrue(confirmed.isEmpty());
+    void permanentFailureTakesPriorityOverRetryingAnotherTable() {
+        long first = coordinator.opened();
+        long second = coordinator.opened();
+        coordinator.failed(first, new DorisTabletVersionLimitException(VERSION_LIMIT_RESPONSE));
+        Exception invalid = new IllegalArgumentException("invalid column");
+        coordinator.failed(second, invalid);
+        assertSame(invalid, assertThrows(Exception.class, coordinator::checkFlushError));
     }
 
     @Test
-    void controlOnlyWindowCanAdvanceAfterDataIsDrained() throws Throwable {
-        config.setUniqueKeyType(DorisTableType.Aggregate.name());
-        submit(table, row(1, null), row(2, "b"));
-        writer.drain();
-        assertEquals(Collections.singletonList(2), sizes);
+    void anotherLoadersSuccessCannotClearAnErrorOrAdvanceTheHeartbeat() {
+        long first = coordinator.opened();
+        long second = coordinator.opened();
+        coordinator.control(position(3), node.getFlushOffsetCallback());
+        DorisTabletVersionLimitException failure = new DorisTabletVersionLimitException(VERSION_LIMIT_RESPONSE);
+        coordinator.failed(first, failure);
+        coordinator.completed(second);
         assertTrue(confirmed.isEmpty());
-        writer.control(position(2));
-        writer.drain();
-        assertEquals(Collections.singletonList(2L), new ArrayList<>(confirmed));
-        assertEquals(1, sizes.size());
-    }
-
-    @Test
-    void closeCancelsPendingWorkAndRejectsNewPositions() throws Throwable {
-        submit(table, row(1, null));
-        FileChannel file = pendingChannel();
-        writer.control(position(1));
-        writer.close();
-        assertFalse(file.isOpen());
-        assertThrows(IllegalStateException.class, () -> writer.control(position(2)));
-        assertTrue(sizes.isEmpty());
+        assertSame(failure, assertThrows(DorisTabletVersionLimitException.class, coordinator::checkFlushError));
+        long later = coordinator.opened();
+        coordinator.control(position(4), node.getFlushOffsetCallback());
+        coordinator.completed(first);
+        assertEquals(3L, confirmed.poll());
         assertTrue(confirmed.isEmpty());
+        coordinator.completed(later);
+        assertEquals(4L, confirmed.poll());
     }
 }

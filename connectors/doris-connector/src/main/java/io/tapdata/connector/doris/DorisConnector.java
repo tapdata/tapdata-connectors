@@ -5,14 +5,11 @@ import io.tapdata.common.ResultSetConsumer;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.ddl.DorisDDLSqlGenerator;
 import io.tapdata.connector.doris.streamload.DorisStreamLoader;
-import io.tapdata.connector.doris.streamload.DorisAsyncWriter;
 import io.tapdata.connector.doris.streamload.DorisWriteCoordinator;
 import io.tapdata.connector.doris.streamload.DorisWriteStats;
 import io.tapdata.connector.doris.streamload.DorisTableType;
 import io.tapdata.connector.doris.streamload.HttpUtil;
-import io.tapdata.connector.doris.streamload.exception.DorisRetryableException;
 import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
-import io.tapdata.connector.doris.streamload.exception.DorisTabletVersionLimitException;
 import io.tapdata.connector.mysql.bean.MysqlColumn;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.control.HeartbeatEvent;
@@ -24,7 +21,6 @@ import io.tapdata.entity.schema.value.*;
 import io.tapdata.entity.simplify.TapSimplify;
 import io.tapdata.entity.simplify.pretty.BiClassHandlers;
 import io.tapdata.entity.utils.DataMap;
-import io.tapdata.exception.TapPdkRetryableEx;
 import io.tapdata.kit.EmptyKit;
 import io.tapdata.pdk.apis.annotations.TapConnectorClass;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
@@ -39,7 +35,6 @@ import io.tapdata.pdk.apis.functions.connection.TableInfo;
 import io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions;
 import org.apache.http.impl.client.CloseableHttpClient;
 
-import java.io.IOException;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.SQLException;
@@ -52,7 +47,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -68,7 +62,9 @@ public class DorisConnector extends CommonDbConnector {
     private final DorisWriteStats writeStats = new DorisWriteStats();
     private DorisWriteCoordinator coordinator = new DorisWriteCoordinator();
     private volatile boolean stopped;
-    private final AtomicReference<DorisAsyncWriter> asyncWriter = new AtomicReference<>();
+    private TapConnectorContext bufferedContext;
+    // Only the unbuffered path has per-call mutable state and needs a loader per thread.
+    private static final long SHARED_BUFFER = 0L;
     private final Map<Long, DorisStreamLoader> dorisStreamLoaderMap = new ConcurrentHashMap<>();
 
 
@@ -93,9 +89,8 @@ public class DorisConnector extends CommonDbConnector {
             ddlSqlGenerator = new DorisDDLSqlGenerator();
         }
         tapLogger = tapConnectionContext.getLog();
-        if (tapConnectionContext instanceof TapConnectorContext && tapConnectionContext.getFlushOffsetCallback() != null) {
-            asyncWriter.set(new DorisAsyncWriter((TapConnectorContext) tapConnectionContext, dorisJdbcContext));
-        }
+        bufferedContext = tapConnectionContext instanceof TapConnectorContext && tapConnectionContext.getFlushOffsetCallback() != null
+                ? (TapConnectorContext) tapConnectionContext : null;
         commonDbConfig = dorisConfig;
         jdbcContext = dorisJdbcContext;
         commonSqlMaker = new DorisSqlMaker();
@@ -131,8 +126,9 @@ public class DorisConnector extends CommonDbConnector {
         connectorFunctions.supportCountByPartitionFilterFunction(this::countByAdvanceFilter);
         connectorFunctions.supportWriteRecord(this::writeRecord);
         connectorFunctions.supportProcessControlFunction((context, event) -> {
-            DorisAsyncWriter writer = asyncWriter.get();
-            if (writer != null && event instanceof HeartbeatEvent) writer.control((HeartbeatEvent) event);
+            if (event instanceof HeartbeatEvent) {
+                coordinator.control((HeartbeatEvent) event, context.getFlushOffsetCallback());
+            }
         });
         connectorFunctions.supportCreateTableV2(this::createDorisTable);
         connectorFunctions.supportClearTable((context, event) -> {
@@ -204,51 +200,46 @@ public class DorisConnector extends CommonDbConnector {
     @Override
     protected RetryOptions errorHandle(TapConnectionContext tapConnectionContext, PDKMethod pdkMethod, Throwable throwable) {
         RetryOptions retryOptions = RetryOptions.create();
-        if (matchThrowable(throwable, TapPdkRetryableEx.class) != null) {
-            retryOptions.needRetry(true);
-        } else if (null != matchThrowable(throwable, DorisTabletVersionLimitException.class)
-                || matchThrowable(throwable, DorisRetryableException.class) != null
-                || matchThrowable(throwable, IOException.class) != null) {
-            retryOptions.needRetry(true);
-        }
+        if (DorisExceptionCollector.isRetryableWrite(throwable)) retryOptions.needRetry(true);
         return retryOptions;
     }
 
     public DorisStreamLoader getDorisStreamLoader() {
-        long threadId = Thread.currentThread().getId();
+        long loaderKey = bufferedContext == null ? Thread.currentThread().getId() : SHARED_BUFFER;
         if (stopped) throw new IllegalStateException("Doris connector stopped");
-        DorisStreamLoader loader = dorisStreamLoaderMap.get(threadId);
+        DorisStreamLoader loader = dorisStreamLoaderMap.get(loaderKey);
         if (loader != null) return loader;
         // Serialize creation with stop, never hold this lock during a Stream Load.
         synchronized (dorisStreamLoaderMap) {
             if (stopped) throw new IllegalStateException("Doris connector stopped");
+            loader = dorisStreamLoaderMap.get(loaderKey);
+            if (loader != null) return loader;
             DorisJdbcContext context = dorisJdbcContext == null ? new DorisJdbcContext(dorisConfig) : dorisJdbcContext;
             CloseableHttpClient httpClient = Boolean.TRUE.equals(dorisConfig.getUseHTTPS())
                     ? HttpUtil.generationHttpClient() : new HttpUtil().getHttpClient();
             loader = new DorisStreamLoader(context, httpClient, tapLogger, writeStats, coordinator);
-            dorisStreamLoaderMap.put(threadId, loader);
+            if (bufferedContext != null) loader.enableBuffer(bufferedContext);
+            dorisStreamLoaderMap.put(loaderKey, loader);
             return loader;
         }
     }
 
     private void writeRecord(TapConnectorContext connectorContext, List<TapRecordEvent> tapRecordEvents, TapTable tapTable, Consumer<WriteListResult<TapRecordEvent>> writeListResultConsumer) throws Throwable {
         try {
-            DorisAsyncWriter writer = asyncWriter.get();
-            if (writer != null && writer.accept(tapRecordEvents, tapTable, writeListResultConsumer)) return;
             getDorisStreamLoader().writeRecord(tapRecordEvents, tapTable, writeListResultConsumer);
         } catch (Throwable t) {
-            dorisStreamLoaderMap.computeIfPresent(Thread.currentThread().getId(), (key, value) -> {
-                value.shutdown();
-                return null;
-            });
+            // A buffered loader still owns rows acknowledged by earlier engine calls.
+            if (bufferedContext == null) {
+                DorisStreamLoader loader = dorisStreamLoaderMap.remove(Thread.currentThread().getId());
+                if (loader != null) loader.shutdown();
+            }
             exceptionCollector.collectWritePrivileges("writeRecord", Collections.emptyList(), t);
             throw t;
         }
     }
 
     private void drainPending() {
-        DorisAsyncWriter writer = asyncWriter.get();
-        if (writer != null) writer.drain();
+        dorisStreamLoaderMap.values().forEach(DorisStreamLoader::drain);
     }
 
     protected CreateTableOptions createDorisTable(TapConnectorContext connectorContext, TapCreateTableEvent createTableEvent) throws SQLException {
@@ -347,10 +338,15 @@ public class DorisConnector extends CommonDbConnector {
 
     @Override
     public void onStop(TapConnectionContext connectionContext) {
-        DorisAsyncWriter writer = asyncWriter.get();
-        if (writer != null) writer.close();
         synchronized (dorisStreamLoaderMap) {
             stopped = true;
+            for (DorisStreamLoader loader : dorisStreamLoaderMap.values()) {
+                try {
+                    loader.drain();
+                } catch (Exception failure) {
+                    tapLogger.warn("Doris final flush failed, leaving the checkpoint unconfirmed", failure);
+                }
+            }
             coordinator.stop();
             dorisStreamLoaderMap.values().forEach(DorisStreamLoader::shutdown);
             dorisStreamLoaderMap.clear();

@@ -91,7 +91,7 @@ final class StreamLoadGate implements AutoCloseable {
             }
             if (blockedRequest == 0 && path[3].equals(blockedTable)) {
                 if (new ObjectMapper().readTree(in).size() > 1) merged.countDown();
-            } else if (capture && path[3].equals(blockedTable)) {
+            } else if (capture && (blockedTable == null || path[3].equals(blockedTable))) {
                 bodies.add(org.apache.commons.io.IOUtils.toByteArray(in));
             } else {
                 byte[] buf = new byte[8192];

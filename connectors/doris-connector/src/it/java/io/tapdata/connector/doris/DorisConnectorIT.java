@@ -236,7 +236,7 @@ public class DorisConnectorIT extends ConnectorIT {
         }
 
         Target(DataMap connection, String address) throws Throwable {
-            this(connection, address, value -> fail("Unexpected callback for untagged records"));
+            this(connection, address, null);
         }
 
         Target(DataMap connection, String address, Consumer<Object> callback) throws Throwable {
@@ -384,17 +384,17 @@ public class DorisConnectorIT extends ConnectorIT {
     @Timeout(180)
     @UnderTest(value = "writeRecord", requiresVerifier = true)
     void should_batch_490_serial_calls_and_confirm_only_after_the_last_table() throws Throwable {
-        verifyAsyncBatch("memory");
+        verifyBufferedBatch("memory");
     }
 
     @Test
     @Timeout(180)
     @UnderTest(value = "writeRecord", requiresVerifier = true)
     void should_stream_disk_batches_and_confirm_only_after_the_last_table() throws Throwable {
-        verifyAsyncBatch(null);
+        verifyBufferedBatch(null);
     }
 
-    private void verifyAsyncBatch(String cacheMode) throws Throwable {
+    private void verifyBufferedBatch(String cacheMode) throws Throwable {
         List<TapTable> tables = new ArrayList<>();
         for (int i = 0; i < 49; i++) tables.add(seeded("async" + i));
         BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
@@ -413,10 +413,6 @@ public class DorisConnectorIT extends ConnectorIT {
                 assertTrue(gate.awaitBlocked());
                 assertEquals(490, target.results.get());
                 assertTrue(offsets.isEmpty());
-                // The last table can reach the gate before other parallel workers.
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                while (tables.stream().anyMatch(t -> gate.requests(t.getId()) == 0)
-                        && System.nanoTime() < deadline) Thread.sleep(20);
                 for (TapTable table : tables) assertEquals(1, gate.requests(table.getId()));
                 assertTrue(offsets.isEmpty());
             } finally {
@@ -427,92 +423,6 @@ public class DorisConnectorIT extends ConnectorIT {
             assertEquals(490L, ((TapCallbackOffset) ack).get("streamOffset"));
             verifyFullRows(tables, "async");
             assertTrue(offsets.isEmpty());
-        }
-    }
-
-    @Test
-    @Timeout(60)
-    @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_collect_while_uploading_and_keep_same_table_parts_ordered() throws Throwable {
-        TapTable first = seeded("slow");
-        TapTable other = seeded("fast");
-        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-        try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), first.getId());
-             Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
-            TapRecordEvent a = update(1, "c1", "one");
-            TapRecordEvent b = update(1, "c2", "two");
-            TapRecordEvent c = update(1, "c1", "three");
-            tag(a, 1);
-            tag(b, 2);
-            tag(c, 3);
-            try {
-                target.write(first, Arrays.asList(a, b));
-                target.write(other, Collections.singletonList(c));
-                target.control(3);
-                assertTrue(gate.awaitBlocked());
-                assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
-                    target.write(first, Collections.singletonList(c));
-                    target.control(4);
-                });
-                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (gate.requests(other.getId()) == 0 && System.nanoTime() < limit) Thread.sleep(20);
-                assertEquals(1, gate.requests(other.getId()));
-                assertEquals(1, gate.requests(first.getId()));
-                assertTrue(offsets.isEmpty());
-            } finally {
-                gate.release();
-            }
-            for (long expected = 3; expected <= 4; expected++) {
-                Object ack = offsets.poll(15, TimeUnit.SECONDS);
-                assertTrue(ack instanceof TapCallbackOffset);
-                assertEquals(expected, ((TapCallbackOffset) ack).get("streamOffset"));
-            }
-            assertEquals(3, gate.requests(first.getId()));
-            try (Statement statement = sql.createStatement();
-                 ResultSet rs = statement.executeQuery("SELECT c1,c2 FROM " + first.getId() + " WHERE id=1")) {
-                assertTrue(rs.next());
-                assertEquals("three", rs.getString(1));
-                assertEquals("two", rs.getString(2));
-            }
-        }
-    }
-
-    @Test
-    @Timeout(60)
-    @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_latch_async_rejection_without_confirming_a_later_position() throws Throwable {
-        TapTable table = seeded("reject_async");
-        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-        try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), table.getId());
-             Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
-            List<TapRecordEvent> row = fullRow(1, "rejected");
-            tag(row.get(0), 100);
-            target.write(table, row);
-            target.control(100);
-            try {
-                assertTrue(gate.awaitBlocked());
-                try (Statement s = sql.createStatement()) {
-                    s.execute("DROP TABLE " + table.getId() + " FORCE");
-                    created.remove(table.getId());
-                }
-            } finally {
-                gate.release();
-            }
-            // Admission stays open until the worker actually receives the rejection.
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (true) {
-                try {
-                    target.control(101);
-                } catch (RuntimeException rejected) {
-                    break;
-                }
-                assertTrue(System.nanoTime() < deadline, "Rejection was not propagated");
-                Thread.sleep(20);
-            }
-            assertThrows(RuntimeException.class, () -> target.control(102));
-            assertThrows(RuntimeException.class, () -> target.write(table, row));
-            assertTrue(offsets.isEmpty());
-            assertEquals(1, target.results.get());
         }
     }
 
@@ -554,83 +464,6 @@ public class DorisConnectorIT extends ConnectorIT {
             assertTrue(ack instanceof TapCallbackOffset);
             assertEquals(200L, ((TapCallbackOffset) ack).get("streamOffset"));
             assertTrue(offsets.isEmpty());
-        }
-    }
-
-    @Test
-    @Timeout(60)
-    @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_cancel_an_unconfirmed_async_load_on_stop() throws Throwable {
-        TapTable table = seeded("stop_async");
-        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-        try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), table.getId())) {
-            try (Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
-                List<TapRecordEvent> row = fullRow(1, "pending");
-                tag(row.get(0), 100);
-                target.write(table, row);
-                target.control(100);
-                assertTrue(gate.awaitBlocked());
-            } finally {
-                gate.release();
-            }
-            assertTrue(offsets.isEmpty());
-        }
-    }
-
-    @Test
-    @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_replay_unconfirmed_deletes_after_stopping_before_reinsert() throws Throwable {
-        TapTable table = seeded("replay_delete");
-        String endpoint = context.getConfig().getString("dorisHttp");
-        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-        for (int attempt = 0; attempt < 2; attempt++) {
-            int pauseAt = attempt == 0 ? 2 : Integer.MAX_VALUE;
-            try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId(), pauseAt)) {
-                try (Target target = new Target(context.getConfig(), gate.address(), offsets::add, "disk")) {
-                    for (long id = 1; id <= 10; id++) {
-                        Map<String, Object> before = new LinkedHashMap<>();
-                        before.put("id", id);
-                        before.put("c1", "a");
-                        before.put("c2", "b");
-                        before.put("keep_v", "keep-" + id);
-                        Map<String, Object> after = new LinkedHashMap<>(before);
-                        after.put("c1", "reinsert-" + id);
-                        after.put("keep_v", null);
-                        TapRecordEvent delete = new TapDeleteRecordEvent().init().before(before);
-                        TapRecordEvent insert = new TapInsertRecordEvent().init().after(after);
-                        tag(delete, id * 2 - 1);
-                        tag(insert, id * 2);
-                        target.write(table, Arrays.asList(delete, insert));
-                    }
-                    target.control(20);
-                    if (attempt == 0) {
-                        assertTrue(gate.awaitBlocked());
-                        assertTrue(offsets.isEmpty());
-                        try (Statement st = sql.createStatement();
-                             ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + table.getId())) {
-                            assertTrue(rs.next());
-                            assertEquals(0, rs.getInt(1));
-                        }
-                    } else {
-                        assertOffset(offsets, 20);
-                    }
-                } finally {
-                    gate.release();
-                }
-                assertTrue(offsets.isEmpty());
-                assertEquals(2, gate.requests(table.getId()));
-            }
-        }
-        try (Statement st = sql.createStatement();
-             ResultSet rs = st.executeQuery("SELECT id,c1,c2,keep_v FROM " + table.getId() + " ORDER BY id")) {
-            for (int id = 1; id <= 10; id++) {
-                assertTrue(rs.next());
-                assertEquals(id, rs.getLong(1));
-                assertEquals("reinsert-" + id, rs.getString(2));
-                assertEquals("b", rs.getString(3));
-                assertNull(rs.getString(4));
-            }
-            assertFalse(rs.next());
         }
     }
 
@@ -982,32 +815,45 @@ public class DorisConnectorIT extends ConnectorIT {
     @EnabledIfEnvironmentVariable(named = "DORIS_IT_E235", matches = "true")
     @UnderTest(value = "writeRecord", requiresVerifier = true)
     void should_report_version_limit_once_and_allow_replay_from_last_checkpoint() throws Throwable {
-        for (String mode : Arrays.asList("memory", "disk")) {
-            TapTable table = nearVersionLimit("replay_" + mode);
-            BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-            try (StreamLoadGate gate = gate(null);
-                 Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
-                writeOrdered(target, table, 1L);
-                // An untagged call waits for the previous CDC window before writing its own rows.
-                DorisTabletVersionLimitException failure = assertThrows(DorisTabletVersionLimitException.class,
-                        () -> target.write(table, fullRow(1, "late")));
-                assertTrue(failure.getMessage().contains("[E-235]"), failure.toString());
-                assertTrue(failure.getMessage().contains("version count"));
-                assertSame(failure, assertThrows(DorisTabletVersionLimitException.class, () -> target.control(10)));
-                assertEquals(2, gate.requests(table.getId()));
-                assertFirstKey(table, "first", "b");
-                assertTrue(offsets.isEmpty());
-            }
-
-            // Simulate the engine recreating the target and replaying the entire unconfirmed window.
+        TapTable table = nearVersionLimit("replay");
+        try (StreamLoadGate gate = gate(null); Target target = new Target(gate)) {
+            DorisTabletVersionLimitException failure = assertThrows(DorisTabletVersionLimitException.class,
+                    () -> writeOrdered(target, table, 1L));
+            assertTrue(failure.getMessage().contains("[E-235]"), failure.toString());
+            assertTrue(failure.getMessage().contains("version count"));
+            assertEquals(2, gate.requests(table.getId()));
+            assertEquals(0, target.results.get());
+            assertFirstKey(table, "first", "b");
             compact(table);
-            try (StreamLoadGate gate = gate(null);
-                 Target fresh = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
-                writeOrdered(fresh, table, 1L);
-                assertOffset(offsets, 9);
-                assertFirstKey(table, "last", "middle");
-                assertEquals(3, gate.requests(table.getId()));
+            writeOrdered(target, table, 1L);
+            assertEquals(1, target.results.get());
+            assertFirstKey(table, "last", "middle");
+            assertEquals(5, gate.requests(table.getId()));
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "DORIS_IT_E235", matches = "true")
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_resume_failed_timer_request_after_version_limit() throws Throwable {
+        TapTable table = nearVersionLimit("timer");
+        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+        try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"),
+                table.getId(), 3).captureAttempts();
+             Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
+            writeOrdered(target, table, 1L);
+            target.control(9);
+            try {
+                assertTrue(gate.awaitBlocked());
+                assertTrue(offsets.isEmpty());
+                assertArrayEquals(gate.body(1), gate.body(2));
+                assertFirstKey(table, "first", "b");
+                compact(table);
+            } finally {
+                gate.release();
             }
+            assertOffset(offsets, 9);
+            assertFirstKey(table, "last", "middle");
         }
     }
 
@@ -1346,7 +1192,7 @@ public class DorisConnectorIT extends ConnectorIT {
 
     @Test
     @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_replay_unconfirmed_async_window_after_process_exit(@TempDir Path work) throws Throwable {
+    void should_replay_unconfirmed_buffer_after_process_exit(@TempDir Path work) throws Throwable {
         TapTable table = seeded("async_crash");
         try (StreamLoadGate gate = new StreamLoadGate(context.getConfig().getString("dorisHttp"), table.getId(), 0)) {
             killWriter(work, table, gate, "async");

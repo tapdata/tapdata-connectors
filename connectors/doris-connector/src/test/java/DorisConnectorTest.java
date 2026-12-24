@@ -22,6 +22,7 @@ public class DorisConnectorTest {
         TapCodecsRegistry codecRegistry = new TapCodecsRegistry();
         ReflectionTestUtils.invokeMethod(clickhouseConnector,"registerCapabilities",connectorFunctions,codecRegistry);
         Assertions.assertNotNull(connectorFunctions.getCountByPartitionFilterFunction());
+        Assertions.assertNotNull(connectorFunctions.getProcessControlFunction());
     }
     @Nested
     class GetDorisStreamLoaderTest{

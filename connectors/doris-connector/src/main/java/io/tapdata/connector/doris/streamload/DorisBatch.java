@@ -20,11 +20,16 @@ final class DorisBatch {
     private final List<byte[]> segments = new ArrayList<>();
     private long length;
     private int rows;
+    private boolean finished;
     private final boolean json;
     private List<Object> rowKeys;
 
     DorisBatch(long limit, MessageSerializer serializer) {
         this(limit, serializer, null);
+    }
+
+    DorisBatch(long limit, MessageSerializer serializer, DorisWriteSchema schema, Set<String> columns) {
+        this(limit, serializer, null, schema, columns);
     }
 
     DorisBatch(long limit, MessageSerializer serializer, DorisWindowFile.Part disk) {
@@ -79,8 +84,8 @@ final class DorisBatch {
     }
 
     DorisBatch jsonPart(int from, long max, MessageSerializer serializer) {
-        if (from == 0 && length + end.length <= max) return this;
-        DorisBatch part = new DorisBatch(max, serializer, disk == null ? null : disk.emptyPart(serializer));
+        if (from == 0 && length + (finished ? 0 : end.length) <= max) return this;
+        DorisBatch part = new DorisBatch(max, serializer, disk == null ? null : disk.emptyPart(serializer), schema, columns);
         part.write(serializer.batchStart());
         for (int i = from; i < rows; i++) {
             // A JSON array stores the opening bracket, then alternating rows and commas.
@@ -104,7 +109,8 @@ final class DorisBatch {
     }
 
     void finish() {
-        write(end);
+        if (!finished) write(end);
+        finished = true;
     }
 
     long getContentLength() {
@@ -119,6 +125,7 @@ final class DorisBatch {
         segments.clear();
         length = 0;
         rows = 0;
+        finished = false;
     }
 
     void add(TapRecordEvent event, byte[] row) {

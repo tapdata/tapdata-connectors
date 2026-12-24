@@ -18,6 +18,7 @@ public class DorisConfig extends CommonDbConfig {
     private List<String> duplicateKey;
     private List<String> distributedKey;
     private Integer writeByteBufferCapacity = 10240;
+    private boolean keepLastSameColumnUpdate;
     private String writeFormat = "json";
     private String uniqueKeyType = "Unique";
     private int bucket = 2;
@@ -66,6 +67,14 @@ public class DorisConfig extends CommonDbConfig {
             this.setExtParams(this.getExtParams().substring(1));
         }
         return String.format(this.getDatabaseUrlPattern(), this.getHost(), this.getPort(), this.getDatabase(), this.getExtParams());
+    }
+
+    public boolean isKeepLastSameColumnUpdate() {
+        return keepLastSameColumnUpdate;
+    }
+
+    public void setKeepLastSameColumnUpdate(boolean keepLastSameColumnUpdate) {
+        this.keepLastSameColumnUpdate = keepLastSameColumnUpdate;
     }
 
     public String getDorisHttp() {

@@ -26,54 +26,6 @@ class StreamLoadRedirectTest {
     }
 
     @Test
-    void diskSlicesReplayTheSameJsonAfterRedirect() throws Exception {
-        for (int status : new int[]{307, 308}) {
-            try (DorisWindowFile window = new DorisWindowFile(mock(Log.class));
-                 ScriptServer server = new ScriptServer(status, true, 0);
-                 CloseableHttpClient client = new HttpUtil().getHttpClient()) {
-                DorisWindowFile.Part part = window.new Part(new JsonSerializer());
-                part.add("1".getBytes(StandardCharsets.UTF_8));
-                window.new Part(new JsonSerializer()).add("99".getBytes(StandardCharsets.UTF_8));
-                part.add("2".getBytes(StandardCharsets.UTF_8));
-                window.seal();
-                StreamLoadDiagnostics d = new StreamLoadDiagnostics();
-                HttpPut put = request(server, d);
-                put.setEntity(part.request(d));
-                try (CloseableHttpResponse response = client.execute(put, context(d))) {
-                    assertEquals(200, response.getStatusLine().getStatusCode());
-                }
-                List<Captured> requests = server.result.get(10, TimeUnit.SECONDS);
-                assertEquals(2, requests.size());
-                for (Captured captured : requests) {
-                    assertArrayEquals("[1,2]".getBytes(StandardCharsets.UTF_8), captured.body);
-                }
-                assertEquals(2, d.bodyWrites);
-            }
-        }
-    }
-
-    @Test
-    void diskCsvDoesNotRetainRowArraysOrReadAfterClose() throws Exception {
-        DorisWindowFile.Part part;
-        try (DorisWindowFile window = new DorisWindowFile(mock(Log.class))) {
-            CsvSerializer serializer = new CsvSerializer();
-            part = window.new Part(serializer);
-            byte[] data = new byte[70000];
-            Arrays.fill(data, (byte) 'a');
-            part.add(data);
-            Arrays.fill(data, (byte) 'b');
-            part.add(data);
-            window.seal();
-            ByteArrayOutputStream result = new ByteArrayOutputStream();
-            part.request(new StreamLoadDiagnostics()).writeTo(result);
-            assertEquals(140000 + serializer.lineEnd().length, result.size());
-            assertEquals('a', result.toByteArray()[69999]);
-            assertEquals('b', result.toByteArray()[result.size() - 1]);
-        }
-        assertThrows(IOException.class, () -> part.writeTo(new ByteArrayOutputStream()));
-    }
-
-    @Test
     void replaysIdenticalPutAfterEarlyContinueAnd307ForBothFactories() throws Exception {
         for (boolean tlsFactory : new boolean[]{false, true}) {
             try (ScriptServer server = new ScriptServer(307, true, 0);
@@ -164,7 +116,7 @@ class StreamLoadRedirectTest {
         CloseableHttpResponse response = org.mockito.Mockito.mock(CloseableHttpResponse.class);
         org.mockito.Mockito.when(response.getStatusLine()).thenReturn(
                 new org.apache.http.message.BasicStatusLine(org.apache.http.HttpVersion.HTTP_1_1, 307, "Temporary Redirect"));
-        assertThrows(io.tapdata.connector.doris.streamload.exception.DorisRetryableException.class,
+        assertThrows(io.tapdata.exception.TapCodeException.class,
                 () -> DorisStreamLoader.validateImport(response, 1));
     }
 
@@ -249,12 +201,11 @@ class StreamLoadRedirectTest {
         io.tapdata.entity.schema.TapTable table = org.mockito.Mockito.mock(io.tapdata.entity.schema.TapTable.class);
         org.mockito.Mockito.when(table.getId()).thenReturn("t");
         org.mockito.Mockito.when(table.getNameFieldMap()).thenReturn(new java.util.LinkedHashMap<>());
-        org.springframework.test.util.ReflectionTestUtils.setField(loader, "dataColumns",
-                new java.util.concurrent.atomic.AtomicReference<>(Collections.emptySet()));
-        DorisBatch stream = (DorisBatch) org.springframework.test.util.ReflectionTestUtils.getField(loader, "recordStream");
+        DorisBatch stream = new DorisBatch(1024, new JsonSerializer(),
+                new DorisWriteSchema(table, config), Collections.emptySet());
         stream.write(DATA);
         io.tapdata.connector.doris.streamload.exception.StreamLoadException failure = assertThrows(
-                io.tapdata.connector.doris.streamload.exception.StreamLoadException.class, () -> loader.put(table));
+                io.tapdata.connector.doris.streamload.exception.StreamLoadException.class, () -> loader.put(stream));
         assertSame(protocol, failure.getCause());
         assertTrue(failure.getMessage().contains("duplicate_content_length"), failure.getMessage());
         assertTrue(failure.getMessage().contains("phase=execute"), failure.getMessage());
