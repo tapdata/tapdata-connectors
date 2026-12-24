@@ -1133,10 +1133,13 @@ public class DorisConnectorIT extends ConnectorIT {
         public static void main(String[] args) throws Throwable {
             DataMap config = new ObjectMapper().readValue(System.in, DataMap.class);
             DorisConnectorIT fixture = new DorisConnectorIT();
-            if (args.length == 4 && "async".equals(args[3])) {
+            String mode = args.length == 4 ? args[3] : "ordered";
+            if ("async".equals(mode) || mode.startsWith("delete-")) {
                 BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-                try (Target target = fixture.new Target(config, args[1], offsets::add)) {
-                    writeTaggedRows(target, partialSchema(args[2]));
+                String cache = "async".equals(mode) ? null : mode.substring("delete-".length());
+                try (Target target = fixture.new Target(config, args[1], offsets::add, cache)) {
+                    if (cache == null) writeTaggedRows(target, partialSchema(args[2]));
+                    else writeDeleteWindow(target, partialSchema(args[2]));
                     if (offsets.poll(45, TimeUnit.SECONDS) == null) throw new AssertionError("No offset");
                     Files.createFile(Paths.get(args[0], "completed"));
                 }
@@ -1212,6 +1215,82 @@ public class DorisConnectorIT extends ConnectorIT {
         }
     }
 
+    private static void writeDeleteWindow(Target target, TapTable table) throws Throwable {
+        for (long id = 1; id <= 10; id++) {
+            Map<String, Object> before = new LinkedHashMap<>();
+            before.put("id", id);
+            before.put("c1", "a");
+            before.put("c2", "b");
+            before.put("keep_v", "keep-" + id);
+            Map<String, Object> after = new LinkedHashMap<>(before);
+            after.put("c1", "reinsert-" + id);
+            after.put("keep_v", null);
+            TapRecordEvent delete = new TapDeleteRecordEvent().init().before(before);
+            TapRecordEvent insert = new TapInsertRecordEvent().init().after(after);
+            tag(delete, 2 * id - 1);
+            tag(insert, 2 * id);
+            target.write(table, Arrays.asList(delete, insert));
+        }
+        target.control(20);
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_replay_unconfirmed_deletes_after_stopping_before_reinsert(@TempDir Path work) throws Throwable {
+        for (String cache : Arrays.asList("disk", "memory")) {
+            TapTable table = seeded("replay_delete_" + cache);
+            try (StreamLoadGate first = gate(table).captureAttempts()) {
+                killWriter(Files.createDirectory(work.resolve(cache)), table, first, "delete-" + cache);
+                assertDeleteBoundary(table, first);
+            }
+            BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
+            try (StreamLoadGate retry = gate(table).captureAttempts();
+                 Target fresh = new Target(context.getConfig(), retry.address(), offsets::add, cache)) {
+                writeDeleteWindow(fresh, table);
+                try {
+                    assertTrue(retry.awaitBlocked(), "Replay did not reach the reinsert");
+                    assertDeleteBoundary(table, retry);
+                    assertTrue(offsets.isEmpty(), "The reinsert is still blocked");
+                } finally {
+                    retry.release();
+                }
+                assertOffset(offsets, 20);
+                assertEquals(2, retry.requests(table.getId()));
+            }
+            assertTrue(offsets.isEmpty());
+            try (Statement st = sql.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT id,c1,c2,keep_v FROM " + table.getId() + " ORDER BY id")) {
+                for (int id = 1; id <= 10; id++) {
+                    assertTrue(rs.next());
+                    assertEquals(id, rs.getLong(1));
+                    assertEquals("reinsert-" + id, rs.getString(2));
+                    assertEquals("b", rs.getString(3));
+                    assertNull(rs.getString(4));
+                }
+                assertFalse(rs.next());
+            }
+        }
+    }
+
+    private void assertDeleteBoundary(TapTable table, StreamLoadGate gate) throws Exception {
+        assertEquals(2, gate.requests(table.getId()));
+        ObjectMapper mapper = new ObjectMapper();
+        for (int batch = 0; batch < 2; batch++) {
+            Set<Long> keys = new HashSet<>();
+            for (com.fasterxml.jackson.databind.JsonNode row : mapper.readTree(gate.body(batch))) {
+                assertEquals(1 - batch, row.required("__DORIS_DELETE_SIGN__").asInt());
+                assertTrue(keys.add(row.required("id").asLong()));
+            }
+            for (long id = 1; id <= 10; id++) assertTrue(keys.remove(id));
+            assertTrue(keys.isEmpty());
+        }
+        try (Statement st = sql.createStatement();
+             ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + table.getId())) {
+            assertTrue(rs.next());
+            assertEquals(0, rs.getInt(1), "Deletes must be visible before reinserting");
+        }
+    }
+
     private void killWriter(Path work, TapTable table, StreamLoadGate gate, String mode) throws Exception {
         String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
         String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -1219,16 +1298,15 @@ public class DorisConnectorIT extends ConnectorIT {
                 "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "-cp", cp, CrashWriter.class.getName(),
                 work.toString(), gate.address(), table.getId());
-        boolean merged = !"ordered".equals(mode);
-        if (merged) builder.command().add(mode);
+        if (!"ordered".equals(mode)) builder.command().add(mode);
         Process child = builder.inheritIO().redirectInput(ProcessBuilder.Redirect.PIPE).start();
         try {
             new ObjectMapper().writeValue(child.getOutputStream(), context.getConfig());
-            if (merged) {
+            if ("overlap".equals(mode) || "async".equals(mode)) {
                 assertTrue(gate.awaitMerged(), "Child did not send a merged Stream Load");
             } else {
                 assertTrue(gate.awaitBlocked(), "Child did not reach the second Stream Load");
-                assertValues(table, false);
+                if ("ordered".equals(mode)) assertValues(table, false);
             }
             assertTrue(child.isAlive());
         } finally {
