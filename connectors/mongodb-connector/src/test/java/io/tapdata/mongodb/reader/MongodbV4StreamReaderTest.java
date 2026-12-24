@@ -1,6 +1,8 @@
 package io.tapdata.mongodb.reader;
 
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
 import io.tapdata.exception.TapCodeException;
@@ -8,12 +10,26 @@ import io.tapdata.mongodb.error.MongodbErrorCode;
 import io.tapdata.common.concurrent.SimpleConcurrentProcessorImpl;
 import io.tapdata.common.concurrent.TapExecutors;
 import io.tapdata.mongodb.entity.MongodbConfig;
+import io.tapdata.mongodb.entity.MongoCdcOffset;
+import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
+import io.tapdata.pdk.apis.context.TapConnectorContext;
+import io.tapdata.pdk.core.api.impl.JsonParserImpl;
+import io.tapdata.pdk.core.api.impl.serialize.ObjectSerializableImplV2;
+import org.bson.BsonBinary;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.bson.RawBsonDocument;
+import org.bson.codecs.BsonDocumentCodec;
 import org.junit.jupiter.api.*;
 import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -27,6 +43,92 @@ import static org.mockito.Mockito.*;
  **/
 @DisplayName("Class MongodbV4StreamReader Test")
 class MongodbV4StreamReaderTest {
+    @Nested
+    class ResumeTokenTest {
+        private final BsonDocument token = new BsonDocument("_data", new BsonString("8266AABBCC"));
+        @SuppressWarnings("unchecked")
+        private final ChangeStreamIterable<RawBsonDocument> stream = mock(ChangeStreamIterable.class, RETURNS_SELF);
+
+        private Object roundTrip(Object offset) {
+            ObjectSerializableImplV2 serializer = new ObjectSerializableImplV2();
+            ReflectionTestUtils.setField(serializer, "jsonParser", new JsonParserImpl());
+            Object checkpoint = new MongoCdcOffset(null, offset).toOffset();
+            return MongoCdcOffset.fromOffset(serializer.toObject(serializer.fromObject(checkpoint))).getCdcOffset();
+        }
+
+        private void readFrom(Object offset) throws Exception {
+            MongoDatabase database = mock(MongoDatabase.class);
+            when(database.withReadConcern(ReadConcern.MAJORITY)).thenReturn(database);
+            when(database.watch(anyList(), eq(RawBsonDocument.class))).thenReturn(stream);
+            MongodbV4StreamReader reader = new MongodbV4StreamReader();
+            ReflectionTestUtils.setField(reader, "mongoDatabase", database);
+            ReflectionTestUtils.setField(reader, "mongodbConfig", new MongodbConfig());
+            ReflectionTestUtils.setField(reader, "running", new AtomicBoolean(true));
+            // Stop after applying the resume options, before opening a cursor.
+            StreamReadConsumer consumer = mock(StreamReadConsumer.class);
+            IllegalStateException stop = new IllegalStateException("Stop before opening cursor");
+            doThrow(stop).when(consumer).streamReadStarted();
+            try {
+                reader.read(mock(TapConnectorContext.class), Collections.singletonList("test"), offset, 10, consumer);
+            } catch (IllegalStateException ex) {
+                Assertions.assertSame(stop, ex);
+            }
+        }
+
+        @Test
+        void savesPlainBsonAcrossPdkRoundTrip() {
+            RawBsonDocument raw = new RawBsonDocument(token, new BsonDocumentCodec());
+            Object saved = new MongodbV4StreamReader.OffsetEvent(null, raw).getOffset();
+            Assertions.assertEquals(BsonDocument.class, saved.getClass());
+            Assertions.assertEquals(token, roundTrip(saved));
+            Assertions.assertSame(token, new MongodbV4StreamReader.OffsetEvent(null, token).getOffset());
+        }
+
+        @Test
+        void resumesLegacyRawCheckpoint() throws Exception {
+            Object legacy = roundTrip(new RawBsonDocument(token, new BsonDocumentCodec()));
+            Assertions.assertTrue(legacy instanceof LinkedHashMap);
+            readFrom(legacy);
+            verify(stream).startAfter(token);
+            verify(stream, never()).startAtOperationTime(any());
+        }
+
+        @Test
+        void preservesBsonFieldsAndOrderWithStringData() throws Exception {
+            token.append("_typeBits", new BsonBinary(new byte[]{1, 2, 3}));
+            Map<String, Object> legacy = new LinkedHashMap<>(token);
+            legacy.put("_data", token.getString("_data").getValue());
+            readFrom(legacy);
+            verify(stream).startAfter(argThat(actual -> token.equals(actual)
+                    && Arrays.equals(actual.keySet().toArray(), token.keySet().toArray())));
+        }
+
+        @Test
+        void rejectsUnrecoverableTokensWithoutLeakingValues() {
+            Map<String, Object> lossy = new LinkedHashMap<>(token);
+            lossy.put("_typeBits", "sensitive-value");
+            for (Object bad : Arrays.asList(Collections.emptyMap(), Collections.singletonMap("_data", ""),
+                    Collections.singletonMap("_data", 17), lossy, "sensitive-value")) {
+                IllegalArgumentException ex = Assertions.assertThrows(IllegalArgumentException.class, () -> readFrom(bad));
+                assertFalse(ex.getMessage().contains("sensitive-value"));
+            }
+            verify(stream, never()).startAfter(any());
+        }
+
+        @Test
+        void passesExistingBsonDocumentThrough() throws Exception {
+            readFrom(token);
+            verify(stream).startAfter(same(token));
+        }
+
+        @Test
+        void keepsIntegerOperationTime() throws Exception {
+            readFrom(123);
+            verify(stream).startAtOperationTime(new BsonTimestamp(123, 0));
+            verify(stream, never()).startAfter(any());
+        }
+    }
+
 	@Test
 	void testOnDestroy() {
 		MongoClient mongoClient = mock(MongoClient.class);
