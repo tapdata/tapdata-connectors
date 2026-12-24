@@ -825,6 +825,11 @@ public class PostgresConnectorIT extends TpccConnectorIT {
                 // the reader's unavailable-value conversion even with FULL identity.
                 sql.execute("ALTER TABLE " + qualified(b) + " REPLICA IDENTITY FULL");
                 sql.execute("ALTER TABLE " + qualified(b) + " DROP COLUMN label, DROP COLUMN payload, ADD COLUMN items text[]");
+                sql.execute("ALTER TABLE " + qualified(b) + " ADD CONSTRAINT one_dimension CHECK (array_ndims(items) = 1) NOT VALID");
+                result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
+                Assertions.assertTrue(result.getTableOverrides().isEmpty());
+                assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+                sql.execute("ALTER TABLE " + qualified(b) + " VALIDATE CONSTRAINT one_dimension");
                 result = registry.getCdcEventCapabilitiesFunction().probe(cold, request);
                 assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
                 Assertions.assertEquals(Set.of(b), result.getTableOverrides().keySet());

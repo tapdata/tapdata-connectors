@@ -168,9 +168,15 @@ final class PostgresCdcCapabilityProbe {
         // Generated fields are absent from pgoutput. Scalar strings can collide with the
         // reader's unavailable-value marker even when the source logged the entire row.
         String generated = major >= 12 ? "a.attgenerated <> '' OR " : "";
+        // A text[] declaration also permits nested arrays, which the reader flattens incorrectly.
+        // Match only an enforced, validated one-dimensional check on this column.
+        String vector = "a.atttypid='text[]'::regtype AND EXISTS (SELECT FROM pg_constraint ck "
+                + "WHERE ck.conrelid=c.oid AND ck.contype='c' AND ck.convalidated "
+                + "AND ck.conkey=ARRAY[a.attnum] AND pg_get_expr(ck.conbin,ck.conrelid) "
+                + "=format('(array_ndims(%I) = 1)',a.attname))";
         String shape = "NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 "
                 + "AND NOT a.attisdropped AND (" + generated
-                + "a.atttypid NOT IN ('int4'::regtype,'int8'::regtype,'text[]'::regtype))) "
+                + "(a.atttypid NOT IN ('int4'::regtype,'int8'::regtype) AND NOT (" + vector + ")))) "
                 + "AS full_shape, ";
         String binding = "JOIN pg_replication_slots s ON s.slot_name=? AND NOT s.active AND NOT s.temporary "
                 + (major >= 13 ? "AND s.wal_status IN ('reserved','extended') " : "")
