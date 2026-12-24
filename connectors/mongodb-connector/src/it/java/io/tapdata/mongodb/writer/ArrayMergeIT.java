@@ -94,6 +94,17 @@ class ArrayMergeIT {
     }
 
     @Test
+    void replayExplicitEmptyObjectClearsOnlyThatField() throws Throwable {
+        insert(line("A", 11).append("profile", new Document("name", "old")).append("local", true));
+        insert(line("B", 30).append("profile", new Document("name", "keep")));
+        for (int i = 0; i < 2; i++) {
+            insert(line("A", 20).append("profile", new Document()));
+        }
+        assertEquals(Arrays.asList(line("A", 20).append("profile", new Document()).append("local", true),
+                line("B", 30).append("profile", new Document("name", "keep"))), lines());
+    }
+
+    @Test
     void compositeKeysAndIgnore() throws Throwable {
         property.setArrayKeys(Arrays.asList("invoiceSalesId", "part"));
         insert(line("A", 1).append("part", 1));
