@@ -31,7 +31,6 @@ final class StreamLoadGate implements AutoCloseable {
     private final String target;
     private final String blockedTable;
     private final int blockedRequest;
-    private final List<Long> arrivals = new CopyOnWriteArrayList<>();
     private final List<byte[]> bodies = new CopyOnWriteArrayList<>();
 
     private volatile boolean capture;
@@ -39,10 +38,6 @@ final class StreamLoadGate implements AutoCloseable {
     StreamLoadGate captureAttempts() {
         capture = true;
         return this;
-    }
-
-    long gapMillis(int index) {
-        return TimeUnit.NANOSECONDS.toMillis(arrivals.get(index) - arrivals.get(index - 1));
     }
 
     byte[] body(int index) {
@@ -97,8 +92,6 @@ final class StreamLoadGate implements AutoCloseable {
             if (blockedRequest == 0 && path[3].equals(blockedTable)) {
                 if (new ObjectMapper().readTree(in).size() > 1) merged.countDown();
             } else if (capture && path[3].equals(blockedTable)) {
-                // Only the version-limit probes capture their tiny, synthetic request bodies.
-                arrivals.add(System.nanoTime());
                 bodies.add(org.apache.commons.io.IOUtils.toByteArray(in));
             } else {
                 byte[] buf = new byte[8192];

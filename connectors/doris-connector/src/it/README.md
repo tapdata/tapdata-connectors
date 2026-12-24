@@ -30,9 +30,9 @@ mvn -pl connectors/doris-connector -am verify -DskipITs=false -Djacoco.skip=true
 
 使用 `-Dit.test=DorisConnectorIT#should_plan_hot_keys_preserving_nulls_omissions_and_offsets` 单独运行。内存和磁盘模式各写 10 个主键，每个键依次更新 c1、c2、c2。网关应收到 3 次请求，最终只确认位置 30。独立查询校验最后一次 c2 的值（包括显式 NULL）和未传列 keep_v。
 
-在真实任务里，按任务、表和时间窗口对照 `DorisAsyncWriter` 的两条日志。记录 `partsBeforeCompact`、`partsAfterCompact` 和完成日志中的 `loads`。前两项统计规划前后的分片，最后一项包含重试和超限后的拆分请求。`columnChanges` 仍统计原始字段集合切换次数。可用 Doris 中相同表和时段的事务记录交叉核对成功提交数。
+在真实任务里，按任务、表和时间窗口对照 `DorisAsyncWriter` 的两条日志。记录 `partsBeforeCompact`、`partsAfterCompact` 和完成日志中的 `loads`。前两项统计规划前后的分片，最后一项包含因 BE 大小限制被拒绝的请求和重新拆分后的请求。`columnChanges` 仍统计原始字段集合切换次数。可用 Doris 中相同表和时段的事务记录交叉核对成功提交数。
 
-单表热点回归使用 220 个独立主键，每键插入一次后更新 24 次。在同一窗口、主键可验证、各请求未超容量且无重试时，5,500 条事件应按同键顺序分成 25 次请求。停机造数后从原断点启动，先等待窗口完成再核对最终值。再次停启且不造数时检查是否有额外提交。
+单表热点回归使用 220 个独立主键，每键插入一次后更新 24 次。在同一窗口、主键可验证、各请求未超容量时，5,500 条事件应按同键顺序分成 25 次请求。停机造数后从原断点启动，先等待窗口完成再核对最终值。再次停启且不造数时检查是否有额外提交。
 
 带重复插入的回归用例是 `DorisConnectorIT#should_schedule_repeated_inserts_in_order_before_acknowledging`。三个键分别写入 5、7、5 条事件，中间的键在第一次更新后再次插入。网关逐请求核对每个键的历史，并在第 7 次请求转发前验证断点尚未确认。放行后核对最终值、保留列和唯一回调。
 
@@ -56,10 +56,10 @@ mvn -pl connectors/doris-connector -am verify -DskipITs=false -Djacoco.skip=true
 | `maxEventsPerKey` | 单个主键最多收到多少条事件 |
 | `maxEventsPerKeyAndColumns` | 按写入字段集合首次出现的顺序，列出每组中单个主键的最大事件数。只展示前 16 组，后续组仍计入下限 |
 | `lowerBoundLoads` | 各组最大值之和。同一个请求使用一组列，每个主键最多出现一次。列的先后依赖和容量约束可能使下限无法达到 |
-| `actualLoads` | 与原有 `loads` 相同，统计完成窗口中实际向 Stream Load 提交的次数，包括失败后的重试 |
+| `actualLoads` | 与原有 `loads` 相同，统计完成窗口中实际向 Stream Load 提交的次数，包括因 BE 大小限制被拒绝的请求 |
 | `optimizationGap` | 实际次数减去下限。差值为 0 表示已达下限，正值不代表一定能省下这些请求 |
 | `planGap` | 规划请求数 `partsAfterCompact` 减去下限 |
-| `extraAttempts` | 实际次数减去规划请求数，包含重试和按 BE 限制重新切分的额外请求 |
+| `extraAttempts` | 实际次数减去规划请求数，反映按 BE 大小限制重新切分产生的额外请求 |
 
 例如某窗口包含 100 个主键，最长主键有 39 条事件，两组列分别为 `[2,38]`。下限为 40 次，若计划和实际都为 40 次，三个差值均为 0。未能验证主键、窗口包含不同写入结构或写入模式不支持按主键调度时，无法可靠计算的数值显示为 `-1`，分组明细显示为 `NA`。单行且可提取主键时可直接得出下限 1，无需查询表结构。
 
@@ -78,7 +78,11 @@ DORIS_IT_E235=true mvn -pl connectors/doris-connector -am verify -DskipITs=false
 docker stop tap-doris-it
 ```
 
-用例只对自己的单 Tablet 表关闭自动合并。首个分片成功后，第二个分片因版本超限被拒绝。恢复用例检查两次退避和请求体，触发该 Tablet 的累计合并，再核对同键写入顺序、并行表请求次数和唯一断点。另两例保持拒绝，分别检查重试耗尽时保留原始错误、停止后取消重试，均不得回调断点。
+用例分别使用内存和磁盘缓存，只对测试表关闭自动合并。同一主键的三个更新中，第一个成功，第二个因版本超限被拒绝。检查连接器只发出两次请求，写入和后续心跳都抛出同一个 `DorisTabletVersionLimitException`，并且不确认断点。随后触发该 Tablet 的累计合并，重建目标实例并按原顺序重放三个更新，核对 Unique Key 表的最终值、未修改列和断点。
+
+单元测试通过本地 HTTP 服务模拟响应。`pdkRetryWarningIncludesTabletVersionLimitAndOriginalResponse` 检查 PDK 重试告警是否同时包含具体异常类型和完整的 Doris 响应。`publishTimeoutConfirmsOffsetWithoutResending` 检查 Doris 明确返回 `Publish Timeout` 后，连接器正常确认断点且不重发。网络读取超时不属于该状态。
+
+这里由用例模拟从上一个已确认断点恢复。引擎实际重试仍需验证失败心跳不会推进持久化断点，并且恢复覆盖全部未确认数据。重复调用已失败的异步写入实例会继续抛错。重放可能再次提交已成功的分片，追加写入或累加聚合需要单独验证幂等性。
 
 ## 覆盖范围
 

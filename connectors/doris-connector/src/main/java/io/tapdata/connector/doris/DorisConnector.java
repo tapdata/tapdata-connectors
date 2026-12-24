@@ -11,6 +11,7 @@ import io.tapdata.connector.doris.streamload.DorisWriteStats;
 import io.tapdata.connector.doris.streamload.DorisTableType;
 import io.tapdata.connector.doris.streamload.HttpUtil;
 import io.tapdata.connector.doris.streamload.exception.DorisRetryableException;
+import io.tapdata.connector.doris.streamload.exception.DorisTabletVersionLimitException;
 import io.tapdata.connector.mysql.bean.MysqlColumn;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.control.HeartbeatEvent;
@@ -201,7 +202,8 @@ public class DorisConnector extends CommonDbConnector {
     @Override
     protected RetryOptions errorHandle(TapConnectionContext tapConnectionContext, PDKMethod pdkMethod, Throwable throwable) {
         RetryOptions retryOptions = RetryOptions.create();
-        if (null != matchThrowable(throwable, DorisRetryableException.class)
+        if (null != matchThrowable(throwable, DorisTabletVersionLimitException.class)
+                || null != matchThrowable(throwable, DorisRetryableException.class)
                 || null != matchThrowable(throwable, IOException.class)) {
             retryOptions.needRetry(true);
             return retryOptions;

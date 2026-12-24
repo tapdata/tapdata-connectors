@@ -6,6 +6,7 @@ import io.tapdata.connector.doris.DorisJdbcContext;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.streamload.exception.DorisRetryableException;
 import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
+import io.tapdata.connector.doris.streamload.exception.DorisTabletVersionLimitException;
 import io.tapdata.connector.doris.streamload.exception.StreamLoadException;
 import io.tapdata.connector.doris.streamload.rest.models.RespContent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
@@ -218,7 +219,7 @@ public class DorisStreamLoader {
             } finally {
                 call.loadNanos += System.nanoTime() - started;
             }
-        } catch (DorisRetryableException e) {
+        } catch (DorisTabletVersionLimitException | DorisRetryableException e) {
             log.warn("[DorisStreamLoader] Stream load failed: label={}, failure={}, {}", label, diagnostics.failureSummary(e), diagnostics);
             throw e;
         } catch (Exception e) {
@@ -241,18 +242,20 @@ public class DorisStreamLoader {
         JsonNode body = OBJECT_MAPPER.readTree(loadResult);
         if (body == null || !body.isObject()) throw new StreamLoadException("Missing Stream Load result");
         RespContent result = OBJECT_MAPPER.treeToValue(body, RespContent.class);
-        if (!"Success".equals(result.getStatus())) {
-            String reason = result.getMessage();
-            if ("Fail".equals(result.getStatus()) && matches(body, "NumberLoadedRows", 0)
-                    && reason != null && reason.contains("[E-235]") && reason.contains("version count")) {
-                throw new DorisVersionLimit(reason);
-            }
-            if ("Fail".equals(result.getStatus()) && matches(body, "TxnId", -1)
-                    && matches(body, "NumberTotalRows", 0) && matches(body, "NumberLoadedRows", 0)) {
-                DorisRequestLimit.check(result.getMessage());
+        // The transaction is committed. Only visibility is delayed.
+        if ("Publish Timeout".equals(result.getStatus())) return result;
+        if (!result.isSuccess()) {
+            if ("Fail".equals(result.getStatus())) {
+                if (result.getMessage() != null && result.getMessage().contains("[E-235]")) {
+                    throw new DorisTabletVersionLimitException(loadResult);
+                }
+                if (matches(body, "TxnId", -1) && matches(body, "NumberTotalRows", 0)
+                        && matches(body, "NumberLoadedRows", 0)) {
+                    DorisRequestLimit.check(result.getMessage());
+                }
             }
             String message = String.valueOf(result.getMessage()).toLowerCase(Locale.ROOT);
-            if ("Publish Timeout".equals(result.getStatus()) || result.getStatus() == null
+            if (result.getStatus() == null
                     || message.contains("too many filtered rows") || message.contains("access denied")) {
                 throw new StreamLoadException("Stream load not confirmed: " + loadResult);
             }
@@ -294,7 +297,7 @@ public class DorisStreamLoader {
                 metrics.writeIntoResultList(listResult);
             }
             return respContent;
-        } catch (DorisRetryableException e) {
+        } catch (DorisTabletVersionLimitException | DorisRetryableException e) {
             throw e;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

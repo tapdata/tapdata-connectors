@@ -3,6 +3,7 @@ package io.tapdata.connector.doris.streamload;
 import io.tapdata.connector.doris.DorisJdbcContext;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
+import io.tapdata.connector.doris.streamload.exception.DorisTabletVersionLimitException;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
@@ -11,7 +12,6 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -38,8 +39,6 @@ import static io.tapdata.base.ConnectorBase.writeListResult;
 public final class DorisAsyncWriter implements AutoCloseable {
     private static final int UPLOAD_THREADS = 12;
     private static final long MEMORY_BYTES = 128L << 20;
-    private static final int VERSION_RETRIES = 5;
-    private static final SecureRandom RETRY_JITTER = new SecureRandom();
     private final DorisBatchOptions batch;
     private final TapConnectorContext context;
     private final Consumer<Object> callback;
@@ -346,7 +345,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
         }
     }
 
-    // Each successful prefix is sent once. Never retry timeouts or ambiguous responses here.
+    // Only split explicit pre-transaction size rejections. The engine owns retries.
     private void uploadPart(Window window, DorisBatch original) throws Exception {
         int from = 0;
         while (from < original.rows()) {
@@ -354,7 +353,10 @@ public final class DorisAsyncWriter implements AutoCloseable {
             long max = requestLimit.get();
             DorisBatch request = max == Long.MAX_VALUE ? original : original.jsonPart(from, max, serializer);
             try {
-                sendWithRetry(window, original, request);
+                request.finish();
+                check();
+                window.loads++;
+                uploader.get().uploadBatch(original.schema, original.columns, request);
                 from += request.rows();
             } catch (DorisRequestLimit rejected) {
                 if (!(serializer instanceof JsonSerializer) || request.rows() == 1 || rejected.sent != request.getContentLength()
@@ -362,26 +364,6 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 long effective = requestLimit.accumulateAndGet(rejected.limit, Math::min);
                 context.getLog().info("[DorisAsyncWriter] Splitting rejected JSON request of {} bytes at {} bytes",
                         rejected.sent, effective);
-            }
-        }
-    }
-
-    // Keep the exact slice on its table worker. Only an explicit version rejection can be replayed.
-    private void sendWithRetry(Window window, DorisBatch part, DorisBatch request) throws Exception {
-        request.finish();
-        for (int attempt = 0; ; attempt++) {
-            check();
-            window.loads++;
-            try {
-                uploader.get().uploadBatch(part.schema, part.columns, request);
-                return;
-            } catch (DorisVersionLimit rejected) {
-                if (attempt >= VERSION_RETRIES) throw rejected;
-                int base = 1000 << attempt;
-                int delay = base + RETRY_JITTER.nextInt(base / 4);
-                context.getLog().warn("[DorisAsyncWriter] Table {} E-235 retry {}/{} in {} ms: {}",
-                        part.schema.tableId, attempt + 1, VERSION_RETRIES, delay, rejected.getMessage());
-                TimeUnit.MILLISECONDS.sleep(delay);
             }
         }
     }
@@ -417,7 +399,7 @@ public final class DorisAsyncWriter implements AutoCloseable {
                 Thread.currentThread().interrupt();
                 throw new DorisRuntimeException("Doris drain interrupted", e);
             } catch (ExecutionException e) {
-                throw new DorisRuntimeException("Doris did not confirm the complete flush", e.getCause());
+                throw uploadFailure("Doris did not confirm the complete flush", e.getCause());
             }
         }
     }
@@ -437,7 +419,14 @@ public final class DorisAsyncWriter implements AutoCloseable {
 
     private void check() {
         if (closed || Thread.currentThread().isInterrupted()) throw new IllegalStateException("Doris write stopped");
-        if (failure != null) throw new DorisRuntimeException("Previous Doris write failed", failure);
+        if (failure != null) throw uploadFailure("Previous Doris write failed", failure);
+    }
+
+    private static DorisRuntimeException uploadFailure(String message, Throwable cause) {
+        // A checkpoint may observe the upload failure through CompletableFuture.allOf first.
+        Throwable original = cause instanceof CompletionException ? cause.getCause() : cause;
+        if (original instanceof DorisTabletVersionLimitException) return (DorisTabletVersionLimitException) original;
+        return new DorisRuntimeException(message, cause);
     }
 
     @Override

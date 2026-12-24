@@ -4,9 +4,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.tapdata.connector.doris.DorisConnector;
 import io.tapdata.connector.doris.DorisJdbcContext;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.connector.doris.streamload.exception.DorisRuntimeException;
+import io.tapdata.connector.doris.streamload.exception.DorisTabletVersionLimitException;
+import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
@@ -14,11 +17,18 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.Log;
+import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapDateTime;
 import io.tapdata.entity.utils.DataMap;
+import io.tapdata.exception.TapCodeException;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
+import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapdata.pdk.apis.functions.PDKMethod;
+import io.tapdata.pdk.core.api.ConnectorNode;
+import io.tapdata.pdk.core.entity.params.PDKMethodInvoker;
+import io.tapdata.pdk.core.utils.RetryUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,6 +62,8 @@ import static org.springframework.test.util.ReflectionTestUtils.getField;
 
 @Timeout(35)
 class DorisAsyncWriterTest {
+    private static final String VERSION_LIMIT_RESPONSE = "{\"Status\":\"Fail\",\"TxnId\":42,\"NumberLoadedRows\":0,"
+            + "\"Message\":\"[E-235]version count: 7, exceed limit: 6, tablet: 12345\"}";
     private final Log log = mock(Log.class);
     private final ObjectMapper json = new ObjectMapper();
     private final List<Integer> sizes = new CopyOnWriteArrayList<>();
@@ -71,7 +83,7 @@ class DorisAsyncWriterTest {
     private DorisJdbcContext jdbc;
     private volatile boolean block;
     private volatile boolean reject;
-    private volatile boolean rejectFirstVersion;
+    private volatile String secondResponse;
     private volatile long beLimit;
     private volatile boolean ambiguous;
     private final List<Integer> loaded = new CopyOnWriteArrayList<>();
@@ -138,9 +150,7 @@ class DorisAsyncWriterTest {
             String result = "{\"Status\":\"Success\",\"NumberTotalRows\":" + rows
                     + ",\"NumberLoadedRows\":" + (reject ? 0 : rows)
                     + ",\"NumberFilteredRows\":0,\"NumberUnselectedRows\":0}";
-            if (rejectFirstVersion && sizes.size() == 1) {
-                result = "{\"Status\":\"Fail\",\"NumberLoadedRows\":0,\"Message\":\"[E-235]version count: 7, exceed limit: 6\"}";
-            }
+            if (secondResponse != null && sizes.size() == 2) result = secondResponse;
             if (beLimit > 0) {
                 long length = Long.parseLong(request.getRequestHeaders().getFirst("Content-Length"));
                 if (length > beLimit) {
@@ -876,16 +886,66 @@ class DorisAsyncWriterTest {
     }
 
     @Test
-    void retriesOnlyRejectedPartAndConfirmsOnce() throws Throwable {
-        rejectFirstVersion = true;
+    void publishTimeoutConfirmsOffsetWithoutResending() throws Throwable {
+        secondResponse = "{\"Status\":\"Publish Timeout\",\"TxnId\":42}";
         when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
-        submit(table, row(1, "first"), row(2, null));
+        submit(table, row(1, "first"), row(1, "second"));
         writer.control(position(2));
         writer.drain();
-        assertEquals(Arrays.asList(1, 1, 1), sizes);
-        verify(log).warn(contains("E-235"), eq("orders"), eq(1), anyInt(), anyInt(), contains("version count"));
-        verifyWindowCounts(2, 3, 2, 1, 0, 1);
+        assertEquals(Arrays.asList(1, 1), sizes);
         assertEquals(Collections.singletonList(2L), new ArrayList<>(confirmed));
+    }
+
+    @Test
+    void pdkRetryWarningIncludesTabletVersionLimitAndOriginalResponse() throws Throwable {
+        ConnectorFunctions functions = new ConnectorFunctions();
+        new DorisConnector().registerCapabilities(functions, new TapCodecsRegistry());
+        ConnectorNode node = mock(ConnectorNode.class);
+        when(node.getConnectorFunctions()).thenReturn(functions);
+        when(node.getConnectorContext()).thenReturn(mock(TapConnectorContext.class));
+        TapLogger.LogListener listener = mock(TapLogger.LogListener.class);
+        DorisStreamLoader loader = new DorisStreamLoader(jdbc, new HttpUtil().getHttpClient(), log);
+        try {
+            secondResponse = VERSION_LIMIT_RESPONSE;
+            loader.writeRecord(Collections.singletonList(row(1, "first")), table, result -> {});
+            List<TapRecordEvent> records = Collections.singletonList(row(2, "second"));
+            RetryUtils.autoRetry(node, PDKMethod.TARGET_WRITE_RECORD, PDKMethodInvoker.create()
+                    .retryTimes(1).retryPeriodSeconds(1).logListener(listener)
+                    .runnable(() -> loader.writeRecord(records, table, result -> {})));
+            verify(listener).warn(argThat(message -> message.contains("DorisTabletVersionLimitException")
+                    && message.contains(VERSION_LIMIT_RESPONSE)));
+            assertEquals(Arrays.asList(1, 1, 1), sizes);
+        } finally {
+            loader.shutdown();
+        }
+    }
+
+    @Test
+    void delegatesVersionLimitToEngineWithoutResendingOrAdvancingOffset() throws Throwable {
+        ConnectorFunctions functions = new ConnectorFunctions();
+        new DorisConnector().registerCapabilities(functions, new TapCodecsRegistry());
+        secondResponse = VERSION_LIMIT_RESPONSE;
+        for (String mode : Arrays.asList("disk", "memory")) {
+            configure(new DataMap().kv("asyncCacheMode", mode));
+            sizes.clear();
+            when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+            submit(table, row(1, "first"), row(1, "second"), row(1, "third"));
+            writer.control(position(3));
+            DorisTabletVersionLimitException error = assertThrows(DorisTabletVersionLimitException.class, writer::drain);
+            TapCodeException writeError = new TapCodeException("15019", "Failed to write data", error);
+            String stack = writeError.simpleStack();
+            assertTrue(stack.contains("DorisTabletVersionLimitException"), stack);
+            assertTrue(stack.contains(secondResponse), stack);
+            assertEquals(secondResponse, error.getMessage());
+            assertTrue(functions.getErrorHandleFunction()
+                    .needRetry(null, PDKMethod.TARGET_WRITE_RECORD, error).isNeedRetry());
+            assertTrue(functions.getErrorHandleFunction()
+                    .needRetry(null, PDKMethod.TARGET_WRITE_RECORD, writeError).isNeedRetry());
+            assertSame(error, assertThrows(DorisRuntimeException.class, () -> submit(table, row(1, "late"))));
+            assertSame(error, assertThrows(DorisRuntimeException.class, () -> writer.control(position(4))));
+            assertEquals(Arrays.asList(1, 1), sizes);
+            assertTrue(confirmed.isEmpty());
+        }
     }
 
     @Test

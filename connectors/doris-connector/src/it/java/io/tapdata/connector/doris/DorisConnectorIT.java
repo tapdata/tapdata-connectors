@@ -2,6 +2,7 @@ package io.tapdata.connector.doris;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mysql.cj.jdbc.MysqlDataSource;
+import io.tapdata.connector.doris.streamload.exception.DorisTabletVersionLimitException;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.TapEvent;
@@ -980,84 +981,33 @@ public class DorisConnectorIT extends ConnectorIT {
     @Test
     @EnabledIfEnvironmentVariable(named = "DORIS_IT_E235", matches = "true")
     @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_retry_version_limit_in_order_and_confirm_only_after_recovery() throws Throwable {
+    void should_report_version_limit_once_and_allow_replay_from_last_checkpoint() throws Throwable {
         for (String mode : Arrays.asList("memory", "disk")) {
-            TapTable table = nearVersionLimit("retry_" + mode);
-            TapTable peer = seeded("peer_" + mode);
+            TapTable table = nearVersionLimit("replay_" + mode);
             BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-            String endpoint = context.getConfig().getString("dorisHttp");
-            try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId(), 4).captureAttempts();
+            try (StreamLoadGate gate = gate(null);
                  Target target = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
-                TapRecordEvent row = update(1, "c1", "peer");
-                tag(row, 6);
-                target.write(peer, Collections.singletonList(row));
                 writeOrdered(target, table, 1L);
-                try {
-                    assertTrue(gate.awaitBlocked(), "Expected two E-235 rejections before the second retry");
-                    assertTrue(gate.gapMillis(2) >= 1000);
-                    assertTrue(gate.gapMillis(3) >= 2000);
-                    assertArrayEquals(gate.body(1), gate.body(2));
-                    assertArrayEquals(gate.body(1), gate.body(3));
-                    assertFirstKey(table, "first", "b");
-                    assertFirstKey(peer, "peer", "b");
-                    assertTrue(offsets.isEmpty());
-                    compact(table);
-                } finally {
-                    gate.release();
-                }
+                // An untagged call waits for the previous CDC window before writing its own rows.
+                DorisTabletVersionLimitException failure = assertThrows(DorisTabletVersionLimitException.class,
+                        () -> target.write(table, fullRow(1, "late")));
+                assertTrue(failure.getMessage().contains("[E-235]"), failure.toString());
+                assertTrue(failure.getMessage().contains("version count"));
+                assertSame(failure, assertThrows(DorisTabletVersionLimitException.class, () -> target.control(10)));
+                assertEquals(2, gate.requests(table.getId()));
+                assertFirstKey(table, "first", "b");
+                assertTrue(offsets.isEmpty());
+            }
+
+            // Simulate the engine recreating the target and replaying the entire unconfirmed window.
+            compact(table);
+            try (StreamLoadGate gate = gate(null);
+                 Target fresh = new Target(context.getConfig(), gate.address(), offsets::add, mode)) {
+                writeOrdered(fresh, table, 1L);
                 assertOffset(offsets, 9);
                 assertFirstKey(table, "last", "middle");
-                assertEquals(1, gate.requests(peer.getId()));
-                int attempts = gate.requests(table.getId());
-                assertTrue(attempts >= 5 && attempts <= 8);
-                for (int i = 2; i < attempts - 1; i++) assertArrayEquals(gate.body(1), gate.body(i));
-            }
-        }
-    }
-
-    @Test
-    @EnabledIfEnvironmentVariable(named = "DORIS_IT_E235", matches = "true")
-    @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_keep_version_limit_reason_and_withhold_later_offsets_on_exhaustion() throws Throwable {
-        TapTable table = nearVersionLimit("exhaust");
-        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-        try (StreamLoadGate gate = gate(null);
-             Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
-            writeOrdered(target, table, 1L);
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-            Throwable failure = assertThrows(RuntimeException.class, () -> {
-                while (System.nanoTime() < deadline) {
-                    target.control(10);
-                    Thread.sleep(100);
-                }
-            });
-            while (failure.getCause() != null) failure = failure.getCause();
-            assertTrue(failure.getMessage().contains("[E-235]"), failure.toString());
-            assertTrue(failure.getMessage().contains("version count"));
-            assertEquals(7, gate.requests(table.getId()));
-            assertTrue(offsets.isEmpty());
-            assertFirstKey(table, "first", "b");
-            assertThrows(RuntimeException.class, () -> target.write(table, fullRow(1, "late")));
-        }
-    }
-
-    @Test
-    @EnabledIfEnvironmentVariable(named = "DORIS_IT_E235", matches = "true")
-    @UnderTest(value = "writeRecord", requiresVerifier = true)
-    void should_cancel_version_limit_backoff_on_stop() throws Throwable {
-        TapTable table = nearVersionLimit("stop_retry");
-        BlockingQueue<Object> offsets = new LinkedBlockingQueue<>();
-        try (StreamLoadGate gate = gate(null)) {
-            try (Target target = new Target(context.getConfig(), gate.address(), offsets::add)) {
-                writeOrdered(target, table, 1L);
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-                while (gate.requests(table.getId()) < 3 && System.nanoTime() < deadline) Thread.sleep(25);
                 assertEquals(3, gate.requests(table.getId()));
-                assertNull(offsets.poll(500, TimeUnit.MILLISECONDS));
             }
-            assertNull(offsets.poll(3, TimeUnit.SECONDS));
-            assertEquals(3, gate.requests(table.getId()));
-            assertFirstKey(table, "first", "b");
         }
     }
 
