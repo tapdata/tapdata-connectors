@@ -154,11 +154,11 @@ public class MongodbMergeOperate {
 		models.add(new UpdateManyModel<>(filter, update, new UpdateOptions().arrayFilters(Collections.singletonList(arrayFilter))));
 	}
 
-	// Patch mapped leaves only. Null is a value, missing fields are left alone.
+	// Patch mapped leaves only. Null and explicit empty objects replace values; absent fields are left alone.
 	private static void collectLeaves(Document set, String prefix, Map<?, ?> fields) {
 		fields.forEach((key, value) -> {
 			String path = prefix + key;
-			if (value instanceof Map) {
+			if (value instanceof Map && !((Map<?, ?>) value).isEmpty()) {
 				collectLeaves(set, path + ".", (Map<?, ?>) value);
 			} else {
 				set.put(path, value);
