@@ -35,6 +35,11 @@ public class MongodbMergeOperate {
 	protected static final String UNSET_KEY = "$unset";
 
 	public static List<WriteModel<Document>> merge(AtomicLong inserted, AtomicLong updated, AtomicLong deleted, TapRecordEvent tapRecordEvent) {
+		return merge(inserted, updated, deleted, tapRecordEvent, false);
+	}
+
+	static List<WriteModel<Document>> merge(AtomicLong inserted, AtomicLong updated, AtomicLong deleted,
+										   TapRecordEvent tapRecordEvent, boolean updateOnExists) {
 		List<WriteModel<Document>> writeModels;
 		try {
 			writeModels = new ArrayList<>();
@@ -91,6 +96,11 @@ public class MongodbMergeOperate {
 								break;
 							case UPDATE:
 								writeModels.add(new UpdateManyModel<>(mergeResult.getFilter(), mergeResult.getUpdate(), mergeResult.getUpdateOptions()));
+								if (updateOnExists && tapRecordEvent instanceof TapInsertRecordEvent
+										&& currentProperty.getMergeType() == MergeTableProperties.MergeType.updateIntoArray
+										&& !currentProperty.getIsArray()) {
+									patchArrayElement(writeModels, mergeResult, currentProperty, mergeBundle);
+								}
 								break;
 							case DELETE:
 								writeModels.add(new DeleteOneModel<>(mergeResult.getFilter()));
@@ -103,6 +113,57 @@ public class MongodbMergeOperate {
 			throw new RuntimeException(String.format("tap event %s merge failed %s", tapRecordEvent, e.getMessage()), e);
 		}
 		return writeModels;
+	}
+
+	// Merge batches are ordered. The guarded append wins at most once per key;
+	// the second write also covers a concurrent append or a replay after a partial failure.
+	private static void patchArrayElement(List<WriteModel<Document>> models, MergeResult result,
+										  MergeTableProperties property, MergeBundle bundle) {
+		String path = property.getTargetPath();
+		Document append = result.getUpdate().get("$addToSet", Document.class);
+		if (append == null || append.get(path) != bundle.getAfter() || CollectionUtils.isEmpty(property.getArrayKeys())) {
+			return;
+		}
+		Document match = new Document();
+		Document arrayFilter = new Document();
+		for (String key : property.getArrayKeys()) {
+			Object value = bundle.getAfter().get(key);
+			if (value == null || value instanceof String && StringUtils.isBlank((String) value)) {
+				return;
+			}
+			Document eq = new Document("$eq", value);
+			match.put(key, eq);
+			arrayFilter.put("line." + key, eq);
+		}
+
+		String prefix = path + ".$[line].";
+		Document set = new Document();
+		collectLeaves(set, prefix, bundle.getAfter());
+		Document unset = new Document();
+		for (String field : bundle.getRemovefields().keySet()) {
+			String key = prefix + field;
+			if (set.keySet().stream().noneMatch(k -> k.equals(key) || k.startsWith(key + ".") || key.startsWith(k + "."))) {
+				unset.put(key, true);
+			}
+		}
+		Document update = new Document("$set", set);
+		if (!unset.isEmpty()) {
+			update.put("$unset", unset);
+		}
+		Document filter = new Document(result.getFilter()).append(path, new Document("$elemMatch", match));
+		models.add(new UpdateManyModel<>(filter, update, new UpdateOptions().arrayFilters(Collections.singletonList(arrayFilter))));
+	}
+
+	// Patch mapped leaves only. Null and explicit empty objects replace values; absent fields are left alone.
+	private static void collectLeaves(Document set, String prefix, Map<?, ?> fields) {
+		fields.forEach((key, value) -> {
+			String path = prefix + key;
+			if (value instanceof Map && !((Map<?, ?>) value).isEmpty()) {
+				collectLeaves(set, path + ".", (Map<?, ?>) value);
+			} else {
+				set.put(path, value);
+			}
+		});
 	}
 
 	public static void recursiveMerge(
