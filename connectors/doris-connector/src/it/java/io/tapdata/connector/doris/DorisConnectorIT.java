@@ -6,6 +6,7 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
+import io.tapdata.entity.event.ddl.table.TapCreateTableEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.logger.TapLog;
@@ -130,6 +131,60 @@ public class DorisConnectorIT extends ConnectorIT {
     @Override
     protected void createTableIfNeeded() throws Exception {
         create(spec.getTableName());
+    }
+
+    @Test
+    @UnderTest(value = "createTableV2", requiresVerifier = true)
+    void should_round_trip_table_comment() throws Throwable {
+        String special = " 订单's \"note\" \\n\\'\n\t\r\b\0\032 ; -- /* */ %_ ";
+        checkTableComments(false, special, "尾部反斜杠\\");
+        checkTableComments(true, special, "尾部反斜杠\\");
+    }
+
+    @Test
+    @UnderTest(value = "createTableV2", requiresVerifier = true)
+    void should_preserve_empty_table_comments() throws Throwable {
+        checkTableComments(false, null, "", "   ", "  订单表  ");
+    }
+
+    private void checkTableComments(boolean noBackslashEscapes, String... comments) throws Throwable {
+        DataMap config = DataMap.create();
+        config.putAll(context.getConfig());
+        if (noBackslashEscapes) {
+            config.put("extParams", "&sessionVariables=sql_mode='NO_BACKSLASH_ESCAPES'");
+        }
+        ConnectorTestContext session = newContext(config, null);
+        prepareContext(session);
+        TapConnectorContext node = session.getNodeContext();
+        LinkedHashMap<String, String> replicas = new LinkedHashMap<>();
+        replicas.put("propKey", "replication_num");
+        replicas.put("propValue", "1");
+        node.getNodeConfig().put("tableProperties", Collections.singletonList(replicas));
+        if (sql == null) sql = dataSource().getConnection();
+        Map<String, String> expected = new LinkedHashMap<>();
+        session.getConnector().init(node);
+        try (Statement statement = sql.createStatement()) {
+            for (String comment : comments) {
+                String name = spec.getTableName() + "_comment_" + created.size();
+                TapTable table = schema(name);
+                table.setComment(comment);
+                assertFalse(session.getConnectorFunctions().getCreateTableV2Function()
+                        .createTable(node, new TapCreateTableEvent().table(table)).getTableExists());
+                created.add(name);
+                expected.put(name, comment == null ? "" : comment);
+                try (ResultSet rows = statement.executeQuery("SELECT TABLE_COMMENT FROM information_schema.tables "
+                        + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" + name + "'")) {
+                    assertTrue(rows.next(), name);
+                    assertEquals(expected.get(name), rows.getString(1), name);
+                }
+            }
+            Map<String, String> actual = new HashMap<>();
+            session.getConnector().discoverSchema(node, new ArrayList<>(expected.keySet()), expected.size(),
+                    tables -> tables.forEach(table -> actual.put(table.getId(), table.getComment())));
+            assertEquals(expected, actual);
+        } finally {
+            session.getConnector().stop(node);
+        }
     }
 
     private TapTable create(String name) throws Exception {

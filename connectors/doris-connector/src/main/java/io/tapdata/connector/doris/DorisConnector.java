@@ -34,15 +34,21 @@ import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.apis.functions.connection.RetryOptions;
 import io.tapdata.pdk.apis.functions.connection.TableInfo;
 import io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.http.impl.client.CloseableHttpClient;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -258,11 +264,45 @@ public class DorisConnector extends CommonDbConnector {
         String createTableSql = buildCreateTableSql(tapTable);
         try {
             tapLogger.info("Create table sql: [{}]", createTableSql);
-            dorisJdbcContext.execute(createTableSql);
+            if (StringUtils.containsAny(tapTable.getComment(), "'\\\0\b\n\r\t\032")) {
+                executeEscapedCommentDdl(createTableSql);
+            } else {
+                dorisJdbcContext.execute(createTableSql);
+            }
             return createTableOptions;
         } catch (Exception e) {
             exceptionCollector.collectWritePrivileges("createTable", Collections.emptyList(), e);
             throw new RuntimeException("Create Table " + tapTable.getId() + " Failed | Error: " + e.getMessage() + " | Sql: " + createTableSql, e);
+        }
+    }
+
+    // Doris parses backslash escapes in table comments, but NO_BACKSLASH_ESCAPES
+    // changes how the lexer recognizes the closing quote. Use the DDL connection.
+    private void executeEscapedCommentDdl(String sql) throws SQLException {
+        try (Connection connection = dorisJdbcContext.getConnection();
+             Statement statement = connection.createStatement()) {
+            String mode;
+            try (ResultSet result = statement.executeQuery("SELECT @@sql_mode")) {
+                mode = result.next() ? result.getString(1) : null;
+                if (mode == null) {
+                    throw new SQLException("Cannot determine Doris SQL mode for table comment");
+                }
+            }
+            boolean restore = mode.contains("NO_BACKSLASH_ESCAPES");
+            if (restore) {
+                statement.execute("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+            }
+            try {
+                statement.execute(sql);
+                connection.commit();
+            } finally {
+                if (restore) {
+                    try (PreparedStatement reset = connection.prepareStatement("SET SESSION sql_mode = ?")) {
+                        reset.setString(1, mode);
+                        reset.execute();
+                    }
+                }
+            }
         }
     }
 
@@ -304,7 +344,14 @@ public class DorisConnector extends CommonDbConnector {
         } else {
             stringBuilder.append(String.join("`,`", primaryKeys));
         }
-        stringBuilder.append("`) DISTRIBUTED BY HASH(`");
+        stringBuilder.append("`)");
+        String comment = tapTable.getComment();
+        if (EmptyKit.isNotEmpty(comment)) {
+            stringBuilder.append(" COMMENT '").append(comment.replace("\\", "\\\\").replace("'", "\\'")
+                    .replace("\0", "\\0").replace("\b", "\\b").replace("\n", "\\n")
+                    .replace("\r", "\\r").replace("\t", "\\t").replace("\032", "\\Z")).append("'");
+        }
+        stringBuilder.append(" DISTRIBUTED BY HASH(`");
         //generate distributed key
         if (EmptyKit.isEmpty(dorisConfig.getDistributedKey(tapTable.getId()))) {
             if (EmptyKit.isEmpty(primaryKeys)) {
@@ -327,11 +374,12 @@ public class DorisConnector extends CommonDbConnector {
         return stringBuilder.toString();
     }
 
-//    @Override
-
     @Override
     protected void singleThreadDiscoverSchema(List<DataMap> subList, Consumer<List<TapTable>> consumer) throws SQLException {
-        List<TapTable> tapTableList = dorisJdbcContext.queryTablesDesc(subList.stream().map(v -> v.getString("tableName")).collect(Collectors.toList()));
+        Map<String, String> comments = new LinkedHashMap<>();
+        subList.forEach(row -> comments.put(row.getString("tableName"), row.getString("tableComment")));
+        List<TapTable> tapTableList = dorisJdbcContext.queryTablesDesc(new ArrayList<>(comments.keySet()));
+        tapTableList.forEach(table -> table.setComment(comments.get(table.getId())));
         syncSchemaSubmit(tapTableList, consumer);
     }
 
