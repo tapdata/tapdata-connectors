@@ -285,6 +285,21 @@ public final class PaimonAsyncCommitScheduler {
         throw new IllegalStateException("Paimon scheduler planning failed", failure);
     }
 
+    /**
+     * C5: Non-blocking shutdown trigger safe to invoke on STOP supervision / retain paths so idle
+     * core threads of the {@link ScheduledExecutorService} exit without ever blocking the caller.
+     */
+    public void initiateShutdown() {
+        synchronized (lock) {
+            shutdown = true;
+            cancelScheduledLocked();
+            if (executor != null) {
+                executor.shutdown();
+            }
+            lock.notifyAll();
+        }
+    }
+
     public boolean shutdownAndAwait(long timeout, TimeUnit unit) throws InterruptedException {
         if (unit == null) {
             throw new IllegalArgumentException("TimeUnit must not be null");

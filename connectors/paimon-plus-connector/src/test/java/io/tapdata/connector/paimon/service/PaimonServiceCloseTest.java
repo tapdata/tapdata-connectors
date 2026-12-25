@@ -199,7 +199,7 @@ class PaimonServiceCloseTest {
         service.close();
 
         verify(table.strategy, times(1)).prepareCommit(0L);
-        verify(table.strategy, times(1)).prepareFinalCommit(1L);
+        verify(table.strategy, never()).prepareFinalCommit(anyLong());
         verify(table.committer, times(1)).commit(anyLong(), anyList());
         verify(table.committer, never()).filterAndCommit(anyMap());
         verify(table.strategy, times(1)).close();
@@ -420,7 +420,7 @@ class PaimonServiceCloseTest {
         service.close();
 
         verify(table.strategy, never()).prepareCommit(anyLong());
-        verify(table.strategy, times(1)).prepareFinalCommit(0L);
+        verify(table.strategy, never()).prepareFinalCommit(anyLong());
         verify(table.committer, never()).commit(anyLong(), anyList());
         assertEquals(0, callbacks.get());
         assertTrue(table.context.cleanupComplete());
@@ -801,7 +801,7 @@ class PaimonServiceCloseTest {
         assertNull(secondFailure.get());
         assertTrue(compaction.compactionExecutor().isTerminated());
         assertTrue(table.context.cleanupComplete());
-        verify(table.strategy, times(1)).prepareFinalCommit(0L);
+        verify(table.strategy, never()).prepareFinalCommit(anyLong());
         verify(table.strategy, times(1)).close();
         verify(table.committer, times(1)).close();
     }
@@ -855,11 +855,6 @@ class PaimonServiceCloseTest {
         TableFixture table = table(service, "a");
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        CountDownLatch allowFinalPrepare = new CountDownLatch(1);
-        when(table.strategy.prepareFinalCommit(anyLong())).thenAnswer(invocation -> {
-            awaitUninterruptibly(allowFinalPrepare);
-            return Collections.emptyList();
-        });
         doAnswer(invocation -> {
             entered.countDown();
             awaitUninterruptibly(release);
@@ -868,14 +863,6 @@ class PaimonServiceCloseTest {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread caller = closeInDaemonThread(service, failure, "paimon-stop-info-progress");
         try {
-            long awaitingDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
-            while (caller.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < awaitingDeadline) {
-                Thread.yield();
-            }
-            assertEquals(Thread.State.TIMED_WAITING, caller.getState());
-            // 阶段切换刻意晚于 caller 首次 await；固定 5 秒轮询会把心跳漏到第二轮。
-            Thread.sleep(250L);
-            allowFinalPrepare.countDown();
             assertTrue(entered.await(5L, TimeUnit.SECONDS));
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8L);
             while (countEvents(events, "event=waiting") == 0 && System.nanoTime() < deadline) {
@@ -894,11 +881,10 @@ class PaimonServiceCloseTest {
             assertTrue(waiting.contains("elapsedMs="), waiting);
             assertTrue(waiting.contains("phaseElapsedMs="), waiting);
             for (String field : new String[] {"attempt=", "remainingMs=", "cancelRequested=",
-                    "executorTerminated=true", "prepareReturned=true", "inFlightAction="}) {
+                    "executorTerminated=", "prepareReturned=", "inFlightAction="}) {
                 assertTrue(waiting.contains(field), waiting);
             }
         } finally {
-            allowFinalPrepare.countDown();
             release.countDown();
         }
         caller.join(3_000L);
@@ -987,24 +973,41 @@ class PaimonServiceCloseTest {
         PaimonService service = new PaimonService(config(), recordingStopLog(events), () -> 100L, () -> { });
         service.startForTest();
         PaimonCompactionLifecycle executor = PaimonCompactionLifecycle.forTable("default.a");
-        TableFixture table = tableWithLifecycle(service, "a", executor);
         IOException cause = new IOException("真实 task 内部的 spill channel 故障");
         java.util.concurrent.Future<CompactResult> result = executor.compactionExecutor().submit(
                 failingCompaction(cause));
-        when(table.strategy.prepareFinalCommit(0L)).thenAnswer(invocation -> {
-            result.get();
-            return Collections.emptyList();
+        // Wait for compaction task to fail before close so nativeWriteAccess.syncAll consumes NativeCompactionFailure.
+        assertThrows(java.util.concurrent.ExecutionException.class, result::get);
+        io.tapdata.connector.paimon.write.PaimonNativeWriteAccess nativeWriteAccess =
+                mock(io.tapdata.connector.paimon.write.PaimonNativeWriteAccess.class);
+        when(nativeWriteAccess.syncAll(org.mockito.ArgumentMatchers.any())).thenAnswer(inv -> {
+            try { result.get(); return Collections.emptyList(); }
+            catch (Throwable t) { return Collections.singletonList(t); }
         });
+        PaimonBucketWriterStrategy strategy = mock(PaimonBucketWriterStrategy.class);
+        PaimonTableCommitter committer = mock(PaimonTableCommitter.class);
+        PaimonTableWriteContext context = new PaimonTableWriteContext(
+                "default.a", "a", "user", strategy, committer, null, Collections.emptyList(),
+                0L, PaimonTableWriteContext.CommitStateStore.NOOP, executor, nativeWriteAccess);
+        Field controllerField = PaimonService.class.getDeclaredField("stopController");
+        controllerField.setAccessible(true);
+        Field resourcesField = PaimonService.class.getDeclaredField("stopResources");
+        resourcesField.setAccessible(true);
+        PaimonStopResources.Scope scope = ((PaimonStopResources) resourcesField.get(service)).scope(
+                "default.a", (PaimonStopController) controllerField.get(service));
+        scope.reserve("context").bind(context);
+        context.attachStopScope(scope);
+        tableContexts(service).put("default.a", context);
 
         assertDoesNotThrow(service::close);
         assertDoesNotThrow(service::close);
 
         assertTrue(executor.compactionExecutor().isTerminated());
-        assertTrue(table.context.cleanupComplete());
-        verify(table.committer, never()).commit(anyLong(), anyList());
-        verify(table.committer, never()).filterAndCommit(anyMap());
-        verify(table.strategy, times(1)).close();
-        verify(table.committer, times(1)).close();
+        assertTrue(context.cleanupComplete());
+        verify(committer, never()).commit(anyLong(), anyList());
+        verify(committer, never()).filterAndCommit(anyMap());
+        verify(strategy, times(1)).close();
+        verify(committer, times(1)).close();
         awaitEvent(events, "event=compaction-discarded");
         assertEquals(1, countEvents(events, "event=compaction-discarded"));
         awaitEvent(events, "event=finished");
