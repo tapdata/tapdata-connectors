@@ -650,6 +650,26 @@
             }
           },
           "apiServerKey": "node_minuteLimitMB"
+        },
+        "keepLastSameColumnUpdate": {
+          "type": "boolean",
+          "x-index": 13,
+          "title": "${keepLastSameColumnUpdate}",
+          "default": false,
+          "x-decorator": "FormItem",
+          "x-component": "Switch",
+          "x-decorator-props": {
+            "tooltip": "${keepLastSameColumnUpdateTip}"
+          },
+          "x-reactions": {
+            "dependencies": ["$inputs", ".writeFormat"],
+            "fulfill": {
+              "state": {
+                "display": "{{$deps[0].length && $deps[1] !== 'csv' ? 'visible' : 'hidden'}}"
+              }
+            }
+          },
+          "apiServerKey": "node_keepLastSameColumnUpdate"
         }
       }
     }
@@ -686,6 +706,8 @@
       "flushTimeoutSecondsTip": "Flush each table after 1–3600 seconds. Default 30 seconds.",
       "minuteLimitMB": "Per-Minute Write Limit (MB)",
       "minuteLimitMBTip": "Shared across tables. 0–10000 MB per minute. Default 0 disables the limit.",
+      "keepLastSameColumnUpdate": "Keep only the last same-column update per key",
+      "keepLastSameColumnUpdateTip": "Off by default. For JSON partial updates with verified keys, a window of UPDATE events with identical target columns sends only the last row per key. Intermediate values skip Doris validation.",
       "writeFormat": "Write format",
       "doc": "docs/readme_en_US.md",
       "duplicateKey": "duplicateKey",
@@ -734,6 +756,8 @@
       "flushTimeoutSecondsTip": "每张表从首条待写记录开始计时，范围 1–3600 秒，默认 30 秒。",
       "minuteLimitMB": "每分钟写入限制 (MB)",
       "minuteLimitMBTip": "所有表共享，范围 0–10000 MB，默认 0 表示不限速。达到限制后等待下一分钟。",
+      "keepLastSameColumnUpdate": "同列更新仅保留每个主键的最后一条",
+      "keepLastSameColumnUpdateTip": "默认关闭。仅在 JSON 部分更新、物理主键校验通过且整个窗口均为同列 UPDATE 时，每个主键只发送最后一条。中间值不会送到 Doris 校验。",
       "writeFormat": "写入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",
@@ -782,6 +806,8 @@
       "flushTimeoutSecondsTip": "每張表從首條待寫記錄開始計時，範圍 1–3600 秒，預設 30 秒。",
       "minuteLimitMB": "每分鐘寫入限制 (MB)",
       "minuteLimitMBTip": "所有表共用，範圍 0–10000 MB，預設 0 表示不限速。達到限制後等待下一分鐘。",
+      "keepLastSameColumnUpdate": "同欄位更新僅保留每個主鍵的最後一筆",
+      "keepLastSameColumnUpdateTip": "預設關閉。僅在 JSON 部分更新、實體主鍵驗證通過且整個視窗均為相同欄位的 UPDATE 時，每個主鍵只傳送最後一筆。中間值不會送到 Doris 驗證。",
       "writeFormat": "寫入格式",
       "doc": "docs/readme_zh_CN.md",
       "duplicateKey": "排序字段",

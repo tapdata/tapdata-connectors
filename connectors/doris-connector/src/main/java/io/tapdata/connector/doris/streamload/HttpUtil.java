@@ -21,6 +21,8 @@ public class HttpUtil {
 
     private static HttpClientBuilder builder() {
         return HttpClients.custom()
+                // Buffered writers share this client across all engine threads.
+                .setMaxConnPerRoute(20)
                 .disableAutomaticRetries()
                 .setRequestExecutor(new StreamLoadRequestExecutor())
                 .setDefaultRequestConfig(RequestConfig.custom()

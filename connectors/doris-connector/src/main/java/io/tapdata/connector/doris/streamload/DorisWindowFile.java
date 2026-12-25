@@ -1,6 +1,6 @@
 package io.tapdata.connector.doris.streamload;
 
-import io.tapdata.entity.logger.TapLogger;
+import io.tapdata.entity.logger.Log;
 import org.apache.http.entity.AbstractHttpEntity;
 
 import java.io.BufferedOutputStream;
@@ -25,10 +25,12 @@ import java.util.UUID;
 
 /** One sequential writer per window. Sealed slices use positional reads, including on redirects. */
 final class DorisWindowFile implements AutoCloseable {
+    private final Log log;
     private final FileChannel channel;
     private long length;
 
-    DorisWindowFile() {
+    DorisWindowFile(Log log) {
+        this.log = log;
         try {
             Path dir = Files.createDirectories(Paths.get(System.getProperty("java.io.tmpdir"), "tapdata-doris"));
             Path path = dir.resolve(UUID.randomUUID() + ".tmp");
@@ -61,7 +63,7 @@ final class DorisWindowFile implements AutoCloseable {
         try {
             channel.close();
         } catch (IOException e) {
-            TapLogger.warn("DorisWindowFile", "Cannot close Doris disk cache: {}", e.getMessage());
+            log.warn("[DorisWindowFile] Cannot close Doris disk cache: {}", e.getMessage());
         }
     }
 

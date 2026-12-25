@@ -1,46 +1,28 @@
 package io.tapdata.connector.doris.streamload;
 
-import io.tapdata.connector.doris.DorisJdbcContext;
 import io.tapdata.connector.doris.bean.DorisConfig;
 import io.tapdata.entity.event.dml.*;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
-import java.sql.SQLException;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
 
 class DorisBatchPlannerTest {
     private static final String DDL = "CREATE TABLE `t` (\n  `id` bigint NOT NULL,\n  `a` string,\n  `b` string\n"
             + ") ENGINE=OLAP\nUNIQUE KEY(`id`)\nDISTRIBUTED BY HASH(`id`) BUCKETS 1\n"
             + "PROPERTIES (\n\"enable_unique_key_merge_on_write\" = \"true\"\n);";
-    private final DorisJdbcContext jdbc = mock(DorisJdbcContext.class);
     private final DorisConfig config = new DorisConfig();
-    private final DorisBatchPlanner planner = new DorisBatchPlanner(jdbc);
     private final TapTable table = new TapTable("t", "t").add(new TapField("id", "bigint").primaryKeyPos(1))
             .add(new TapField("a", "string")).add(new TapField("b", "string"));
-    private final DorisWriteStats.Call stats = new DorisWriteStats.Call();
-
-    @BeforeEach
-    void setup() throws Exception {
-        when(jdbc.getConfig()).thenReturn(config);
-        when(jdbc.showCreateTable("t")).thenReturn(DDL);
-    }
-
     private TapUpdateRecordEvent row(Object id, String col) {
         Map<String, Object> after = new LinkedHashMap<>();
         after.put("id", id);
         after.put(col, null);
         return new TapUpdateRecordEvent().init().before(Collections.singletonMap("id", id)).after(after);
-    }
-
-    private List<TapRecordEvent> alternating() {
-        return Collections.unmodifiableList(Arrays.asList(row(1, "b"), row(2L, "a"), row(3, "b"), row(4, "a")));
     }
 
     @Test
@@ -83,55 +65,13 @@ class DorisBatchPlannerTest {
     }
 
     @Test
-    void groupsInFirstSeenOrderWithoutChangingInputOrNullValues() {
-        List<TapRecordEvent> input = alternating();
-        List<TapRecordEvent> output = planner.plan(input, table, stats);
-        assertEquals(2, stats.repeatedGroups);
-        assertEquals(3, stats.switches);
-        assertTrue(stats.grouped);
-        int pos = 0;
-        for (int index : new int[]{0, 2, 1, 3}) assertSame(input.get(index), output.get(pos++));
-        assertTrue(((TapUpdateRecordEvent) input.get(1)).getAfter().containsKey("a"));
-    }
-
-    @Test
-    void unsafeOrUnprofitableCallsNeverQueryMetadata() throws Exception {
-        for (TapRecordEvent last : Arrays.asList(row(1L, "a"), row("3", "a"), row(null, "a"),
-                row(3, "a").before(Collections.singletonMap("id", 4)), row(3, "a").before(null),
-                new TapInsertRecordEvent().init().after(row(3, "a").getAfter()),
-                new TapDeleteRecordEvent().init().before(row(3, "a").getAfter()))) {
-            List<TapRecordEvent> events = Arrays.asList(row(1, "a"), row(2, "b"), last);
-            assertSame(events, planner.plan(events, table, stats));
-        }
-        List<TapRecordEvent> input = Arrays.asList(row(1, "a"), row(2, "a"), row(3, "b"));
-        assertSame(input, planner.plan(input, table, stats));
-        input = alternating();
-        config.setWriteFormat("csv");
-        assertSame(input, planner.plan(input, table, stats));
-        config.setWriteFormat("json");
-        config.setUniqueKeyType("Aggregate");
-        assertSame(input, planner.plan(input, table, stats));
-        verify(jdbc, never()).showCreateTable(anyString());
-    }
-
-    @Test
     void neverInfersPhysicalModelFromNodeConfiguration() {
         for (String ddl : Arrays.asList(null, "", DDL.replace("UNIQUE", "DUPLICATE"), DDL.replace("true", "false"),
                 DDL.replace("bigint", "varchar(20)"), DDL.replace("NOT NULL", "NULL"),
                 DDL.replace("`id`", "`other`"), DDL.replace("KEY(`id`)", "KEY(`id`, `a`)"),
                 DDL.replace("PROPERTIES (", "PROPERTIES (\n\"function_column.sequence_col\" = \"a\","))) {
-            assertFalse(DorisBatchPlanner.supportsGrouping(ddl, "id"));
+            assertNull(DorisRowKey.verify(ddl, new DorisWriteSchema(table, config)));
         }
-    }
-
-    @Test
-    void rechecksAfterDdlAndFallsBackOnDeniedMetadata() throws Exception {
-        when(jdbc.showCreateTable("t")).thenReturn(DDL, DDL.replace("UNIQUE", "DUPLICATE"))
-                .thenThrow(new SQLException("denied"));
-        List<TapRecordEvent> input = alternating();
-        assertNotSame(input, planner.plan(input, table, stats));
-        assertSame(input, planner.plan(input, table, stats));
-        assertSame(input, planner.plan(input, table, stats));
     }
 
     @Test
