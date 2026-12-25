@@ -148,6 +148,28 @@ public final class PaimonMicroBatchCoordinator {
         }
     }
 
+    /** Monitoring never creates a table, copies lane maps, or calls into another component here. */
+    public MicroBatchMetricsView peekMetricsSnapshot(String tableKey) {
+        synchronized (lock) {
+            MutableTableState state = tables.get(tableKey);
+            return state == null ? MicroBatchMetricsView.EMPTY : new MicroBatchMetricsView(
+                    state.bufferedRecordCount, state.accumulatedRecordCount, state.pendingCommitTarget != null);
+        }
+    }
+
+    public static final class MicroBatchMetricsView {
+        public static final MicroBatchMetricsView EMPTY = new MicroBatchMetricsView(0, 0, false);
+        public final long bufferedRecordCount;
+        public final long accumulatedRecordCount;
+        public final boolean hasPendingCommit;
+
+        private MicroBatchMetricsView(long buffered, long accumulated, boolean pending) {
+            bufferedRecordCount = buffered;
+            accumulatedRecordCount = accumulated;
+            hasPendingCommit = pending;
+        }
+    }
+
     public TableSnapshot tableSnapshot(String tableKey) {
         requireNonBlank(tableKey, "Table key");
         synchronized (lock) {

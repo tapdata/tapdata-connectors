@@ -1,6 +1,16 @@
 package io.tapdata.connector.paimon.service;
 
 import io.tapdata.connector.paimon.util.PaimonFailures;
+import io.tapdata.connector.paimon.metrics.MetricsGuard;
+import io.tapdata.connector.paimon.metrics.CommitTrigger;
+import io.tapdata.connector.paimon.metrics.FailureStage;
+import io.tapdata.connector.paimon.metrics.MetricScopeId;
+import io.tapdata.connector.paimon.metrics.PaimonMetricsConfig;
+import io.tapdata.connector.paimon.metrics.PaimonMetricsCoordinator;
+import io.tapdata.connector.paimon.metrics.PaimonMetricsCoordinator.CallbackResult;
+import io.tapdata.connector.paimon.metrics.PaimonMetricsSink;
+import io.tapdata.connector.paimon.metrics.PaimonTableMetricsCollector;
+import io.tapdata.connector.paimon.metrics.WarehouseIdentity;
 import io.tapdata.connector.paimon.config.PaimonExpireMode;
 import io.tapdata.connector.paimon.write.PaimonNativeCommitterClose;
 
@@ -174,6 +184,9 @@ public class PaimonService implements AutoCloseable {
     /** 第一次 close 创建后永久复用，保证并发、重复关闭只执行一次清理。 */
     private volatile PaimonStopController closeOperation;
     private final PaimonStopController stopController;
+    private volatile PaimonMetricsCoordinator metrics;
+    private LongSupplier metricsClock = System::nanoTime;
+    private List<PaimonMetricsSink> metricsSinks = Collections.emptyList();
     private final PaimonStopResources stopResources = new PaimonStopResources();
     private PaimonStopResources.Scope catalogScope;
     private final Object callbackExecutionLock = new Object();
@@ -213,6 +226,12 @@ public class PaimonService implements AutoCloseable {
         this(config, log, System::currentTimeMillis, RetryWaiter.INTERRUPTIBLE_ONE_SECOND);
     }
 
+    public PaimonService(PaimonConfig config, Log log, LongSupplier metricsClock, List<PaimonMetricsSink> sinks) {
+        this(config, log);
+        this.metricsClock = Objects.requireNonNull(metricsClock);
+        this.metricsSinks = new ArrayList<>(sinks);
+    }
+
     PaimonService(
             PaimonConfig config,
             Log log,
@@ -244,6 +263,7 @@ public class PaimonService implements AutoCloseable {
         this.log = log;
         this.config = config;
         config.validateStopBudgets();
+        PaimonMetricsConfig.from(config);
         this.stopController = new PaimonStopController(serviceWriterOwner,
                 config.getStopTimeoutSeconds(), config.getFinalCompactionTimeoutSeconds(),
                 config.getCompactionCancelGraceSeconds(), stopClock);
@@ -303,6 +323,19 @@ public class PaimonService implements AutoCloseable {
             catalogScope = stopResources.scope("catalog", stopController);
             catalog = catalogScope.create("create catalog", () -> CatalogFactory.createCatalog(context));
             stopController.checkAction("publish initialized service");
+            PaimonMetricsConfig settings = PaimonMetricsConfig.from(config);
+            if (settings.enableMetrics) {
+                try {
+                    metrics = new PaimonMetricsCoordinator(settings, WarehouseIdentity.hash(config, options, hadoopConf),
+                            stopController, microBatchCoordinator, log, metricsClock, metricsSinks);
+                    stopController.onTerminal(metrics::onTerminalFreezeRequested);
+                    metrics.start();
+                } catch (Throwable failure) {
+                    MetricsGuard.nonFatal(failure);
+                    if (metrics != null) { metrics.onResourcesClosed(); }
+                }
+            }
+            metricsSinks = Collections.emptyList();
             lifecycle.publishRunning();
     }
 
@@ -1036,7 +1069,7 @@ public class PaimonService implements AutoCloseable {
                     stopController.run("DDL action", action::run);
                 } catch (Exception | Error failure) {
                     ddlFailure = failure;
-                    recordStickyFailure(failure);
+                    recordStickyFailure(failure, FailureStage.DDL, tableKey);
                 } finally {
                     invalidateTableDerivedCaches(tableName);
                     if (releasePhysicalOwner && !unsafeResourceOwners.contains(tableKey)
@@ -1201,6 +1234,7 @@ public class PaimonService implements AutoCloseable {
                         // existing forced commit even when this table received no rows.
                         commitTableLocked(writeContext, tableKey, "initial");
                     }
+                    if (writeContext.metrics() != null) { writeContext.metrics().initialSyncFinished(); }
                 }
                 successful = true;
             } catch (Exception | Error failure) {
@@ -1258,35 +1292,45 @@ public class PaimonService implements AutoCloseable {
                             preflight.fileStoreTable,
                             preflight.writeSemanticContract);
                 }
+                PaimonTableMetricsCollector collector = writeContext.metrics();
+                long batchStart = collector == null ? 0 : System.nanoTime();
+                long beforeRows = collector == null ? 0 : writeContext.emittedRows();
+                int inserts = 0, updates = 0, deletes = 0;
+                if (collector != null && !metadata.cdc && !recordEvents.isEmpty()) {
+                    collector.beginInitialBatch();
+                }
                 writerIngressStarted = true;
                 for (TapRecordEvent event : recordEvents) {
                     if (event instanceof TapInsertRecordEvent) {
                         handleStreamInsert((TapInsertRecordEvent) event, writeContext, table, currentLog);
                         result.incrementInserted(1);
+                        inserts++;
                     } else if (event instanceof TapUpdateRecordEvent) {
                         handleStreamUpdate((TapUpdateRecordEvent) event, writeContext, table, currentLog);
                         result.incrementModified(1);
+                        updates++;
                     } else if (event instanceof TapDeleteRecordEvent) {
                         handleStreamDelete((TapDeleteRecordEvent) event, writeContext, table, currentLog);
                         result.incrementRemove(1);
+                        deletes++;
                     }
                 }
 
+                PaimonMicroBatchCoordinator.BatchDecision decision = null;
                 if (metadata.cdc) {
-                    PaimonMicroBatchCoordinator.BatchDecision decision =
-                            microBatchCoordinator.acceptCdc(
-                                    tableKey,
-                                    recordEvents.size(),
-                                    metadata.sourceLanes,
-                                    clock.getAsLong());
-                    if (decision.shouldCommit()) {
-                        readyCallbacks.addAll(commitTableLocked(
-                                writeContext,
-                                tableKey,
-                                decision.shouldCommitBySize() ? "size" : "time"));
-                    }
+                    decision = microBatchCoordinator.acceptCdc(
+                            tableKey, recordEvents.size(), metadata.sourceLanes, clock.getAsLong());
                 } else {
                     microBatchCoordinator.acceptInitial(tableKey, recordEvents.size());
+                }
+                if (collector != null) {
+                    collector.recordBatch(metadata.cdc, inserts, updates, deletes,
+                            writeContext.emittedRows() - beforeRows,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - batchStart));
+                }
+                if (decision != null && decision.shouldCommit()) {
+                    readyCallbacks.addAll(commitTableLocked(
+                            writeContext, tableKey, decision.shouldCommitBySize() ? "size" : "time"));
                 }
             }
         } catch (Exception | Error failure) {
@@ -1294,7 +1338,7 @@ public class PaimonService implements AutoCloseable {
                     || failure instanceof PaimonFatalWriteException
                     || failure instanceof Error
                     || writerIngressStarted) {
-                recordStickyFailure(failure);
+                recordStickyFailure(failure, FailureStage.WRITE, tableKey);
             }
             throw failure;
         }
@@ -1467,6 +1511,23 @@ public class PaimonService implements AutoCloseable {
             String trigger,
             boolean uninterruptibleCleanup) throws Exception {
         stopController.checkAction("business commit attempt");
+        PaimonTableMetricsCollector collector = writeContext.metrics();
+        boolean owner = collector != null && collector.beginCommit(
+                newCommit ? trigger : CommitTrigger.PENDING_RETRY.name());
+        Throwable error = null;
+        try {
+            return attemptCommitLocked(writeContext, target, newCommit, trigger, uninterruptibleCleanup);
+        } catch (Exception | Error failure) {
+            error = failure;
+            throw failure;
+        } finally {
+            if (owner) { collector.finishCommit(error); }
+        }
+    }
+
+    private List<PaimonMicroBatchCoordinator.CallbackReservation> attemptCommitLocked(
+            PaimonTableWriteContext writeContext, PaimonMicroBatchCoordinator.CommitTarget target,
+            boolean newCommit, String trigger, boolean uninterruptibleCleanup) throws Exception {
         long startedAt = clock.getAsLong();
         try {
             if (newCommit) {
@@ -1476,14 +1537,16 @@ public class PaimonService implements AutoCloseable {
             }
             return publishSuccessfulCommit(target, trigger, startedAt);
         } catch (Error failure) {
-            recordStickyFailure(failure);
+            recordStickyFailure(failure, null, target.tableKey());
             throw failure;
         } catch (Exception firstFailure) {
             if (!writeContext.hasPendingCommit()) {
-                recordStickyFailure(firstFailure);
+                recordStickyFailure(firstFailure, null, target.tableKey());
                 throw firstFailure;
             }
             microBatchCoordinator.markPendingCommit(target);
+            PaimonTableMetricsCollector collector = writeContext.metrics();
+            if (collector != null) { collector.retryFailed(firstFailure); }
             int retry = 1;
             while (retry <= COMMIT_RETRY_LIMIT) {
                 stopController.checkAction("commit retry");
@@ -1496,7 +1559,7 @@ public class PaimonService implements AutoCloseable {
                             if (!uninterruptibleCleanup) {
                                 Thread.currentThread().interrupt();
                                 PaimonFailures.append(interrupted, firstFailure);
-                                recordStickyFailure(interrupted);
+                                recordStickyFailure(interrupted, null, target.tableKey());
                                 throw interrupted;
                             }
                             cleanupInterruption.compareAndSet(null, interrupted);
@@ -1509,23 +1572,31 @@ public class PaimonService implements AutoCloseable {
                     if (!writeContext.hasPendingCommit()) {
                         IllegalStateException missingPending = new IllegalStateException(
                                 "Paimon pending commit disappeared before confirmation for " + target.tableKey());
+                        // A failed state save can already have cleared pending. This
+                        // diagnostic must not replace the failure from the actual retry.
                         PaimonFailures.append(firstFailure, missingPending);
                         break;
                     }
-                    writeContext.retryPendingCommit();
-                    return publishSuccessfulCommit(target, trigger + "-retry-" + retry, startedAt);
+                    // A cancelled wait must not overwrite the last completed retry's failure.
+                    try {
+                        writeContext.retryPendingCommit();
+                        return publishSuccessfulCommit(target, trigger + "-retry-" + retry, startedAt);
+                    } catch (Exception | Error retryFailure) {
+                        if (collector != null) { collector.retryFailed(retryFailure); }
+                        throw retryFailure;
+                    }
                 } catch (InterruptedException interrupted) {
                     throw interrupted;
                 } catch (Error retryFailure) {
                     PaimonFailures.append(retryFailure, firstFailure);
-                    recordStickyFailure(retryFailure);
+                    recordStickyFailure(retryFailure, null, target.tableKey());
                     throw retryFailure;
                 } catch (Exception retryFailure) {
                     PaimonFailures.append(firstFailure, retryFailure);
                     retry++;
                 }
             }
-            recordStickyFailure(firstFailure);
+            recordStickyFailure(firstFailure, null, target.tableKey());
             throw firstFailure;
         }
     }
@@ -1574,16 +1645,37 @@ public class PaimonService implements AutoCloseable {
                             throw new IllegalStateException(
                                     "flushOffsetCallback is unavailable for a ready CDC Heartbeat");
                         }
-                        stopController.run("offset callback", () -> callback.accept(reservation.payload()));
-                        stopController.checkAction("publish offset callback completion");
-                        PaimonMicroBatchCoordinator.CallbackReservation next =
-                                microBatchCoordinator.completeCallback(reservation, stopController);
-                        if (next != null) {
-                            ready.addFirst(next);
+                        class Invocation implements PaimonStopController.CheckedRunnable {
+                            boolean entered;
+                            long started;
+
+                            @Override
+                            public void run() {
+                                Object payload = reservation.payload();
+                                if (metrics != null) { started = System.nanoTime(); }
+                                entered = true;
+                                callback.accept(payload);
+                            }
+                        }
+                        Invocation invocation = new Invocation();
+                        CallbackResult result = CallbackResult.FAILED;
+                        try {
+                            stopController.run("offset callback", invocation);
+                            result = CallbackResult.PUBLISH_FAILED;
+                            stopController.checkAction("publish offset callback completion");
+                            PaimonMicroBatchCoordinator.CallbackReservation next =
+                                    microBatchCoordinator.completeCallback(reservation, stopController);
+                            result = CallbackResult.SUCCESS;
+                            if (next != null) { ready.addFirst(next); }
+                        } finally {
+                            // completeCallback has released both the lane lock and the STOP gate.
+                            if (invocation.entered && metrics != null) {
+                                metrics.callback(result, System.nanoTime() - invocation.started);
+                            }
                         }
                     } catch (Throwable callbackFailure) {
                         microBatchCoordinator.failCallback(reservation);
-                        recordStickyFailure(callbackFailure);
+                        recordStickyFailure(callbackFailure, FailureStage.OFFSET_CALLBACK, MetricScopeId.SERVICE);
                         rethrow(callbackFailure);
                     }
                 }
@@ -1617,11 +1709,17 @@ public class PaimonService implements AutoCloseable {
     }
 
     private void recordStickyFailure(Throwable failure) {
-        if (failure == null) {
-            return;
-        }
-        stickyWriteFailure.compareAndSet(null, failure);
+        recordStickyFailure(failure, FailureStage.WRITE, MetricScopeId.SERVICE);
+    }
+
+    private void recordStickyFailure(Throwable failure, FailureStage stage, String table) {
+        if (failure == null) { return; }
+        boolean first = stickyWriteFailure.compareAndSet(null, failure);
         lifecycle.fail(stickyWriteFailure.get());
+        if (first && metrics != null) {
+            metrics.pinStickyFailure(failure);
+            if (stage != null) { metrics.diagnostic(table, stage, failure); }
+        }
     }
 
     private static void rethrow(Throwable failure) throws Exception {
@@ -1785,12 +1883,13 @@ public class PaimonService implements AutoCloseable {
                         binding.nextCommitIdentifier(),
                         binding.store(),
                         io.tapdata.connector.paimon.write.bucket.DefaultPaimonBucketWriterRuntimeFactory.INSTANCE,
-                        writeSemanticContract, construction);
+                        writeSemanticContract, construction, metrics);
                 // 已持有表级锁；短控制门禁中只安装内存引用，不进入 Factory 或 Context。
                 stopController.publish("install write context", () -> {
                     tableWriteContexts.put(tableKey, writeContext);
                     return null;
                 });
+                if (writeContext.metrics() != null) { writeContext.metrics().install(); }
                 return writeContext;
             } catch (Exception | Error e) {
                 // Task-log outlet as well as the engine audit; preserve lifecycle decisions even
@@ -3451,6 +3550,7 @@ public class PaimonService implements AutoCloseable {
         } finally {
             // The old business failure and STOP outcome stay immutable; only resource ownership changes.
             stopController.endRecovery(released);
+            if (released && metrics != null) { metrics.onResourcesClosed(); }
         }
     }
 
@@ -3460,6 +3560,7 @@ public class PaimonService implements AutoCloseable {
             PaimonStopController operation = stopController;
             if (operation.isFinished()) { closeOperation = operation; return operation; }
             operation.start();
+            if (metrics != null) { metrics.stopping(); }
             Thread worker = new Thread(CLOSE_WORKER_THREAD_GROUP, () -> performClose(operation),
                     "paimon-service-close-" + serviceWriterOwner.substring(0, 8));
             worker.setDaemon(true);
@@ -3490,7 +3591,7 @@ public class PaimonService implements AutoCloseable {
             awaitLifecycleQuiescence(operation);
         } catch (Throwable shutdownFailure) {
             recordCloseFailure(operation, shutdownFailure);
-            recordStickyFailure(shutdownFailure);
+            recordStickyFailure(shutdownFailure, FailureStage.STOP_CONTROL, MetricScopeId.SERVICE);
             // Without positive scheduler termination and lifecycle quiescence it is unsafe to close
             // writer/committer resources. Leave them fenced for process-level recovery.
             retainClose(operation, shutdownFailure);
@@ -3672,6 +3773,7 @@ public class PaimonService implements AutoCloseable {
         }
         lifecycle.publishClosed(operation.failure());
         operation.complete(operation.failure());
+        if (!operation.isRetained() && metrics != null) { metrics.onResourcesClosed(); }
         logTerminal(operation);
     }
 

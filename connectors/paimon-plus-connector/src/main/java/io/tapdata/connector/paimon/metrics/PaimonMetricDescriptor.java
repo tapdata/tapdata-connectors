@@ -1,0 +1,106 @@
+package io.tapdata.connector.paimon.metrics;
+
+import org.apache.paimon.table.BucketMode;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Pattern;
+
+public final class PaimonMetricDescriptor {
+    private static final Pattern NAME = Pattern.compile("paimon_connector_[a-z][a-z0-9_]*");
+    private final String name;
+    private final PaimonMetricType type;
+    private final String groupName;
+    private final Map<String, String> labels;
+    private final String help;
+
+    public PaimonMetricDescriptor(
+            String name,
+            PaimonMetricType type,
+            String group,
+            Map<String, String> labels,
+            String help) {
+        if (!NAME.matcher(name).matches()
+                || (type == PaimonMetricType.COUNTER && !name.endsWith("_total"))
+                || (type == PaimonMetricType.HISTOGRAM && !name.endsWith("_seconds"))
+                || !isGroup(group)
+                || help.trim().isEmpty()
+                || help.length() > 200
+                || !labels.containsKey("warehouse")) {
+            throw new IllegalArgumentException("Invalid metric descriptor");
+        }
+        labels.forEach(PaimonMetricDescriptor::checkLabel);
+        this.name = name;
+        this.type = Objects.requireNonNull(type);
+        groupName = group;
+        this.labels = Collections.unmodifiableMap(new LinkedHashMap<>(labels));
+        this.help = help;
+    }
+
+    static boolean isGroup(String group) {
+        return Arrays.asList(
+                        "compaction",
+                        "writerBuffer",
+                        "commit",
+                        "scan",
+                        "connectorWrite",
+                        "connectorService")
+                .contains(group);
+    }
+
+    private static void checkLabel(String key, String value) {
+        if (value == null || value.trim().isEmpty())
+            throw new IllegalArgumentException("Empty label");
+        switch (key) {
+            case "warehouse":
+                if (value.matches("[a-f0-9]{12}")) return;
+                break;
+            case "table":
+                return;
+            case "bucket_mode":
+                BucketMode.valueOf(value);
+                return;
+            case "operation":
+                if (Arrays.asList("insert", "update", "delete").contains(value)) return;
+                break;
+            case "trigger":
+                CommitTrigger.valueOf(value);
+                return;
+            case "result":
+                if (Arrays.asList("success", "failed", "publish_failed").contains(value)) return;
+                break;
+            case "alert_code":
+                AlertCode.valueOf(value);
+                return;
+            case "severity":
+                AlertSeverity.valueOf(value);
+                return;
+            default:
+                break;
+        }
+        throw new IllegalArgumentException("Unsupported metric label");
+    }
+
+    public String name() {
+        return name;
+    }
+
+    public PaimonMetricType type() {
+        return type;
+    }
+
+    public String groupName() {
+        return groupName;
+    }
+
+    public Map<String, String> labels() {
+        return labels;
+    }
+
+    public String help() {
+        return help;
+    }
+}
