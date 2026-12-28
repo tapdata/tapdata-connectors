@@ -1,6 +1,6 @@
 package io.tapdata.connector.doris.streamload;
 
-import io.tapdata.entity.logger.TapLogger;
+import io.tapdata.entity.logger.Log;
 
 import java.util.concurrent.TimeUnit;
 
@@ -18,7 +18,7 @@ public final class DorisWriteStats {
     private long start = System.nanoTime();
     private long calls, singles, switches, repeatedGroups, grouped, capacitySplits, loads, loadNanos, failures;
 
-    synchronized void record(int rows, Call call, boolean success) {
+    synchronized void record(int rows, Call call, boolean success, Log log) {
         calls++;
         if (rows == 1) singles++;
         switches += call.switches;
@@ -30,7 +30,7 @@ public final class DorisWriteStats {
         if (!success) failures++;
         long now = System.nanoTime();
         if (now - start < TimeUnit.MINUTES.toNanos(1)) return;
-        TapLogger.info("DorisWriteStats", "intervalMs={} calls={} singleRowCalls={} columnSwitches={} "
+        log.info("[DorisWriteStats] intervalMs={} calls={} singleRowCalls={} columnSwitches={} "
                         + "repeatedGroups={} groupedCalls={} capacitySplits={} loadAttempts={} loadMs={} failedCalls={}",
                 TimeUnit.NANOSECONDS.toMillis(now - start), calls, singles, switches, repeatedGroups, grouped,
                 capacitySplits, loads, TimeUnit.NANOSECONDS.toMillis(loadNanos), failures);
