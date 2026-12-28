@@ -69,6 +69,30 @@ class PostgresCdcCatalogTest {
     }
 
     @Test
+    void latestWithPendingWalCannotGuaranteeFullOldRows() throws SQLException {
+        when(rows.getString("relreplident")).thenReturn("f");
+        when(rows.getBoolean("full_shape")).thenReturn(true);
+        when(rows.getBoolean("slot_caught_up")).thenReturn(false);
+        expect(SUPPORTED, SUPPORTED, CdcBeforeImage.UNKNOWN);
+    }
+
+    @Test
+    void fullIdentityRequiresAnUnfilteredUnprojectedPublicationAndMappedColumns() throws Exception {
+        when(rows.getString("relreplident")).thenReturn("f");
+        when(rows.getBoolean("full_shape")).thenReturn(true);
+        when(rows.getBoolean("slot_caught_up")).thenReturn(true);
+        expect(SUPPORTED, SUPPORTED, CdcBeforeImage.FULL);
+        when(rows.getBoolean("filtered")).thenReturn(true);
+        expect(SUPPORTED, SUPPORTED, CdcBeforeImage.UNKNOWN);
+        when(rows.getBoolean("filtered")).thenReturn(false);
+        when(rows.getBoolean("projected")).thenReturn(true);
+        expect(UNKNOWN, UNKNOWN, CdcBeforeImage.UNKNOWN);
+        when(rows.getBoolean("projected")).thenReturn(false);
+        when(rows.getBoolean("full_shape")).thenReturn(false);
+        expect(SUPPORTED, SUPPORTED, CdcBeforeImage.UNKNOWN);
+    }
+
+    @Test
     void batchSizeDoesNotChangeCatalogEvidence() throws Exception {
         Map<String, CdcEventCapability> events = probe(List.of("A"), Map.of("batchSize", 1000))
                 .getDefaultCapabilities();
