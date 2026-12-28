@@ -167,7 +167,8 @@ static void base64_encode(const char* data, size_t len, std::string& out)
 static int append_data(std::string& field, const char* data, size_t len, int colType)
 {
     char dataBuf[80];
-    if (data == NULL || len <= 0) return 2;
+    if (data == NULL) return 2;
+    if (len == 0) return 0;  // Preserve an empty value separately from SQL NULL.
     int ret = 0;
     switch (colType) {
         case DRCMSG_TYPE_BLOB:

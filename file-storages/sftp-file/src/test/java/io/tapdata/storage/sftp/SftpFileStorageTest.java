@@ -1,6 +1,7 @@
 package io.tapdata.storage.sftp;
 
 import com.jcraft.jsch.ChannelSftp;
+import com.jcraft.jsch.SftpException;
 import io.tapdata.storage.kit.TransferableReentrantLock;
 import org.junit.jupiter.api.Test;
 
@@ -10,8 +11,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class SftpFileStorageTest {
 
@@ -57,6 +60,17 @@ class SftpFileStorageTest {
         }
         assertFalse(destroyer.isAlive());
         assertTrue(disconnected.await(1, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void destroyedStorageCannotReconnectWithOldConfig() throws Exception {
+        SftpFileStorage storage = new SftpFileStorage();
+        SftpConfig config = new SftpConfig();
+        config.setSftpHost("localhost");
+        setField(storage, "sftpConfig", config);
+        storage.destroy();
+        assertEquals("sftp://", storage.getConnectInfo());
+        assertThrows(SftpException.class, () -> storage.getFile("/data"));
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {

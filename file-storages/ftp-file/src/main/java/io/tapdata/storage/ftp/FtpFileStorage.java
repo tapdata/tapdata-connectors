@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -30,9 +31,12 @@ import java.util.function.Consumer;
 public class FtpFileStorage implements TapFileStorage {
 
     private static final int DEFAULT_CONTROL_TIMEOUT_MILLIS = 60_000;
+    private static final long IDLE_PROBE_NANOS = TimeUnit.SECONDS.toNanos(30);
     private final TransferableReentrantLock ioLock = new TransferableReentrantLock();
     private final Object lifecycleMonitor = new Object();
     private final Set<AutoCloseable> activeStreams = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private long lastActivityNanos = System.nanoTime();
+    private boolean reconnectRequired;
     private volatile boolean destroying;
     private FtpConfig ftpConfig;
     private FTPClient ftpClient;
@@ -50,51 +54,56 @@ public class FtpFileStorage implements TapFileStorage {
             validateConfig(config);
             closeClient(ftpClient);
             ftpClient = null;
+            ftpConfig = null;
+            ftpClient = connect(config);
             ftpConfig = config;
-
-            FTPClient client = createFtpClient();
-            try {
-                client.setConnectTimeout(config.getFtpConnectTimeout());
-                client.setDataTimeout(config.getFtpDataTimeout());
-                client.setDefaultTimeout(config.getFtpConnectTimeout() > 0
-                        ? config.getFtpConnectTimeout() : DEFAULT_CONTROL_TIMEOUT_MILLIS);
-                client.setControlEncoding(config.getEncoding());
-                client.connect(config.getFtpHost(), config.getFtpPort());
-                if (!FTPReply.isPositiveCompletion(client.getReplyCode())) {
-                    throw new IOException("connect to ftp server failed: " + client.getReplyString());
-                }
-                boolean loggedIn;
-                if (config.getFtpAccount() != null && !config.getFtpAccount().trim().isEmpty()) {
-                    loggedIn = client.login(config.getFtpUsername(), config.getFtpPassword(), config.getFtpAccount());
-                } else {
-                    loggedIn = client.login(config.getFtpUsername(), config.getFtpPassword());
-                }
-                if (!loggedIn || !FTPReply.isPositiveCompletion(client.getReplyCode())) {
-                    throw new IOException("login to ftp server failed: " + client.getReplyString());
-                }
-                if (Boolean.TRUE.equals(config.getFtpPassiveMode())) {
-                    client.enterLocalPassiveMode();
-                } else {
-                    client.enterLocalActiveMode();
-                }
-                if (!client.setFileType(FTP.BINARY_FILE_TYPE)) {
-                    throw new IOException("set ftp binary file type failed: " + client.getReplyString());
-                }
-                ftpClient = client;
-            } catch (Throwable throwable) {
-                closeClient(client);
-                ftpClient = null;
-                if (throwable instanceof IOException) {
-                    throw (IOException) throwable;
-                }
-                if (throwable instanceof RuntimeException) {
-                    throw (RuntimeException) throwable;
-                }
-                throw new IOException("initialize ftp storage failed", throwable);
-            }
+            lastActivityNanos = System.nanoTime();
         } finally {
             permit.release();
             endLifecycleClose();
+        }
+    }
+
+    private FTPClient connect(FtpConfig config) throws IOException {
+        FTPClient client = createFtpClient();
+        try {
+            client.setConnectTimeout(config.getFtpConnectTimeout());
+            client.setDataTimeout(config.getFtpDataTimeout());
+            client.setDefaultTimeout(config.getFtpConnectTimeout() > 0
+                    ? config.getFtpConnectTimeout() : DEFAULT_CONTROL_TIMEOUT_MILLIS);
+            client.setControlEncoding(config.getEncoding());
+            client.connect(config.getFtpHost(), config.getFtpPort());
+            if (!FTPReply.isPositiveCompletion(client.getReplyCode())) {
+                throw new IOException("connect to ftp server failed: " + client.getReplyString());
+            }
+            boolean loggedIn;
+            if (config.getFtpAccount() != null && !config.getFtpAccount().trim().isEmpty()) {
+                loggedIn = client.login(config.getFtpUsername(), config.getFtpPassword(), config.getFtpAccount());
+            } else {
+                loggedIn = client.login(config.getFtpUsername(), config.getFtpPassword());
+            }
+            if (!loggedIn || !FTPReply.isPositiveCompletion(client.getReplyCode())) {
+                throw new IOException("login to ftp server failed: " + client.getReplyString());
+            }
+            if (Boolean.TRUE.equals(config.getFtpPassiveMode())) {
+                client.enterLocalPassiveMode();
+            } else {
+                client.enterLocalActiveMode();
+            }
+            if (!client.setFileType(FTP.BINARY_FILE_TYPE)) {
+                throw new IOException("set ftp binary file type failed: " + client.getReplyString());
+            }
+            reconnectRequired = false;
+            return client;
+        } catch (Throwable throwable) {
+            closeClient(client, false);
+            if (throwable instanceof IOException) {
+                throw (IOException) throwable;
+            }
+            if (throwable instanceof RuntimeException) {
+                throw (RuntimeException) throwable;
+            }
+            throw new IOException("initialize ftp storage failed", throwable);
         }
     }
 
@@ -357,6 +366,10 @@ public class FtpFileStorage implements TapFileStorage {
                         failure = appendFailure(failure, throwable);
                     }
                 }
+                // A failed close can leave an unread transfer reply on the control socket.
+                if (failure != null) {
+                    reconnectRequired = true;
+                }
                 permit.release();
             }
             throwFailure(failure);
@@ -417,7 +430,17 @@ public class FtpFileStorage implements TapFileStorage {
             if (isFileExistLocked(path) && !canReplace) {
                 return getFileLocked(path);
             }
-            if (!ftpClient.storeFile(encodeISO(path), inputStream)) {
+            String remote = encodeISO(path);
+            boolean stored;
+            try {
+                stored = ftpClient.storeFile(remote, inputStream);
+            } catch (IOException | RuntimeException failure) {
+                // A failed copy can leave a pending 426 or even a 226 that would fool NOOP.
+                // Discard this connection before the next operation; never replay the upload.
+                reconnectRequired = true;
+                throw failure;
+            }
+            if (!stored) {
                 throw new IOException("save ftp file failed: " + ftpClient.getReplyString());
             }
             return getFileLocked(path);
@@ -499,6 +522,10 @@ public class FtpFileStorage implements TapFileStorage {
                     } catch (Throwable throwable) {
                         failure = appendFailure(failure, throwable);
                     }
+                }
+                // A failed close can leave an unread transfer reply on the control socket.
+                if (failure != null) {
+                    reconnectRequired = true;
                 }
                 permit.release();
             }
@@ -588,9 +615,40 @@ public class FtpFileStorage implements TapFileStorage {
         return "ftp://" + config.getFtpHost() + (config.getFtpPort() == 21 ? "" : (":" + config.getFtpPort())) + "/";
     }
 
+    // Called under ioLock, before any file command or consumption of the caller's stream.
     private void ensureReady() throws IOException {
-        if (ftpClient == null || ftpConfig == null) {
+        if (ftpConfig == null || destroying) {
             throw new IOException("ftp storage is not initialized");
+        }
+        // A callback may reenter on the same thread with a transfer still pending.
+        if (!activeStreams.isEmpty()) {
+            if (reconnectRequired || ftpClient == null || !ftpClient.isConnected()) {
+                throw new IOException("FTP connection lost during transfer");
+            }
+            return;
+        }
+        if (reconnectRequired || !isControlConnectionLive()) {
+            closeClient(ftpClient, false);
+            ftpClient = null;
+            if (destroying) {
+                throw new IOException("ftp storage is being destroyed");
+            }
+            ftpClient = connect(ftpConfig);
+        }
+        lastActivityNanos = System.nanoTime();
+    }
+
+    private boolean isControlConnectionLive() {
+        if (ftpClient == null || !ftpClient.isConnected()) {
+            return false;
+        }
+        if (System.nanoTime() - lastActivityNanos < IDLE_PROBE_NANOS) {
+            return true;
+        }
+        try {
+            return ftpClient.sendNoOp();
+        } catch (IOException disconnected) {
+            return false;
         }
     }
 

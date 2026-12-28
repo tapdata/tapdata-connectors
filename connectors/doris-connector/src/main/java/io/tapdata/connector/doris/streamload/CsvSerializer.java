@@ -60,7 +60,7 @@ public class CsvSerializer implements MessageSerializer {
                         if (tapField != null && tapField.getTapType() instanceof TapDateTime && value instanceof String) {
                             String dateTimeStr = (String) value;
                             if (dateTimeStr.contains("T") && dateTimeStr.endsWith("Z")) {
-                                dateTimeStr = dateTimeStr.replace("T", " ").substring(0, 19);
+                                dateTimeStr = dateTimeStr.substring(0, dateTimeStr.length() - 1).replace('T', ' ');
                                 value = dateTimeStr;
                             }
                         }

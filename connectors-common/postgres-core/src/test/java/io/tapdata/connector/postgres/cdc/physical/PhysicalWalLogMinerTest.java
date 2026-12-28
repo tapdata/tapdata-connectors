@@ -1843,4 +1843,15 @@ public class PhysicalWalLogMinerTest {
             assertEquals(6435, ReflectionTestUtils.getField(first, "port"));
         }
     }
+
+    @Test
+    void missingRowCannotBecomeAnAcknowledgedEvent() {
+        PhysicalWalLogMiner miner = new PhysicalWalLogMiner(mock(PostgresJdbcContext.class), mock(Log.class));
+        for (String operation : new String[]{"UPDATE", "DELETE"}) {
+            NormalRedo row = update(null, new java.util.HashMap<>());
+            row.setOperation(operation);
+            assertThrows(IllegalStateException.class, () -> ReflectionTestUtils.invokeMethod(miner, "toEvent", row));
+        }
+    }
+
 }

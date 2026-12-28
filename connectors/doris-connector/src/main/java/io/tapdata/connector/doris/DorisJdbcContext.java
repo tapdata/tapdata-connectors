@@ -36,6 +36,14 @@ public class DorisJdbcContext extends MysqlJdbcContextV2 {
         return version.get();
     }
 
+    public String showCreateTable(String table) throws SQLException {
+        String database = getConfig().getDatabase().replace("`", "``");
+        String sql = "SHOW CREATE TABLE `" + database + "`.`" + table.replace("`", "``") + "`";
+        AtomicReference<String> ddl = new AtomicReference<>();
+        queryWithNext(sql, result -> ddl.set(result.getString(2)));
+        return ddl.get();
+    }
+
     public List<TapTable> queryTablesDesc(List<String> tableNames) throws SQLException {
         List<TapTable> tableList = new ArrayList<>();
         for (String table : tableNames) {

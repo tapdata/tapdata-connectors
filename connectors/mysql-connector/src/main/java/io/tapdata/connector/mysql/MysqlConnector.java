@@ -214,7 +214,8 @@ public class MysqlConnector extends CommonDbConnector {
             this.dbZoneId = dbTimeZone.toZoneId();
             this.zoneId = timeZone.toZoneId();
             this.zoneOffsetHour = timeZone.getRawOffset() / 1000 / 60 / 60;
-            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap());
+            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap(),
+                    table -> loadRenameTarget(tapConnectionContext, table));
         }
         fieldDDLHandlers = new BiClassHandlers<>();
         fieldDDLHandlers.register(TapNewFieldEvent.class, this::newField);
@@ -222,6 +223,16 @@ public class MysqlConnector extends CommonDbConnector {
         fieldDDLHandlers.register(TapAlterFieldNameEvent.class, this::alterFieldName);
         fieldDDLHandlers.register(TapDropFieldEvent.class, this::dropField);
         started.set(true);
+    }
+
+    private TapTable loadRenameTarget(TapConnectionContext context, String tableId) {
+        List<TapTable> tables = new ArrayList<>();
+        try {
+            discoverSchema(context, Collections.singletonList(tableId), 1, tables::addAll);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read target schema for " + tableId, e);
+        }
+        return tables.stream().filter(table -> tableId.equals(table.getId())).findFirst().orElse(null);
     }
 
     @Override
@@ -277,7 +288,8 @@ public class MysqlConnector extends CommonDbConnector {
             this.dbTimeZone = TimeZone.getTimeZone(dbZoneId);
             this.timeZone = dbTimeZone;
             this.zoneOffsetHour = timeZone.getRawOffset() / 1000 / 60 / 60;
-            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap());
+            ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap(),
+                    table -> loadRenameTarget(tapConnectionContext, table));
         }
         fieldDDLHandlers = new BiClassHandlers<>();
         fieldDDLHandlers.register(TapNewFieldEvent.class, this::newField);
@@ -335,6 +347,9 @@ public class MysqlConnector extends CommonDbConnector {
         connectorFunctions.supportBatchCount(this::batchCount);
         connectorFunctions.supportBatchRead(this::batchReadWithoutOffset);
         connectorFunctions.supportStreamRead(this::streamRead);
+        if (getClass() == MysqlConnector.class) {
+            connectorFunctions.supportCdcEventCapabilities(MysqlCdcCapabilityProbe::probe);
+        }
         connectorFunctions.supportStreamReadMultiConnectionFunction(this::streamReadMultiConnection);
         connectorFunctions.supportTimestampToStreamOffset(this::timestampToStreamOffset);
         connectorFunctions.supportQueryByAdvanceFilter(this::queryByAdvanceFilterWithOffset);
@@ -490,6 +505,93 @@ public class MysqlConnector extends CommonDbConnector {
             });
             contextMapForMasterSlave = null;
         }
+    }
+
+    @Override
+    protected List<String> newField(TapFieldBaseEvent event, TapConnectorContext context) {
+        List<String> sql = super.newField(event, context);
+        if (sql == null || sql.isEmpty()) return sql;
+
+        // A committed ALTER can outlive the source checkpoint. Read the target, not the model cache.
+        TapNewFieldEvent add = (TapNewFieldEvent) event;
+        List<String> pending = new ArrayList<>();
+        String lookup = "SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT, COLUMN_KEY, EXTRA "
+                + "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?";
+        try (Connection connection = jdbcContext.getConnection();
+             PreparedStatement statement = connection.prepareStatement(lookup)) {
+            statement.setString(1, commonDbConfig.getDatabase());
+            statement.setString(2, add.getTableId());
+            for (int i = 0; i < add.getNewFields().size(); i++) {
+                TapField field = add.getNewFields().get(i);
+                statement.setString(3, field.getName());
+                try (ResultSet columns = statement.executeQuery()) {
+                    if (!columns.next()) {
+                        pending.add(sql.get(i));
+                    } else if (!matchesAddedColumn(field, columns) || columns.next()) {
+                        throw new IllegalStateException("Conflicting target column " + add.getTableId() + "." + field.getName());
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify target columns for " + add.getTableId(), e);
+        }
+        return pending.isEmpty() ? null : pending;
+    }
+
+    private boolean matchesAddedColumn(TapField field, ResultSet column) throws SQLException {
+        String type = MysqlUtil.fixDataType(field.getDataType(), version);
+        boolean primary = Boolean.TRUE.equals(field.getPrimaryKey());
+        boolean nullable = !primary && !Boolean.FALSE.equals(field.getNullable());
+        String extra = column.getString("EXTRA");
+        return normalizedType(type).equals(normalizedType(column.getString("COLUMN_TYPE")))
+                && nullable == "YES".equals(column.getString("IS_NULLABLE"))
+                && primary == "PRI".equals(column.getString("COLUMN_KEY"))
+                && matchesDefault(type, field, column.getString("COLUMN_DEFAULT"))
+                && Objects.toString(field.getComment(), "").equals(column.getString("COLUMN_COMMENT"))
+                && (extra.isEmpty() || ("DEFAULT_GENERATED".equals(extra) && field.getDefaultFunction() != null));
+    }
+
+    static boolean matchesDefault(String type, TapField field, String actual) {
+        String expected = Objects.toString(field.getDefaultValue(), null);
+        if (Objects.equals(expected, actual)) return true;
+        if (expected == null || actual == null || field.getDefaultFunction() != null) return false;
+        String base = type.trim().split("[ (]", 2)[0].toLowerCase(Locale.ROOT);
+        switch (base) {
+            case "decimal": case "numeric": case "tinyint": case "smallint": case "mediumint":
+            case "int": case "bigint": case "float": case "double": case "real":
+                try {
+                    return new java.math.BigDecimal(expected).compareTo(new java.math.BigDecimal(actual)) == 0;
+                } catch (NumberFormatException invalidLiteral) {
+                    return false;
+                }
+            default:
+                return false;
+        }
+    }
+
+    private static String normalizedType(String type) {
+        // Preserve case and whitespace in quoted ENUM/SET members.
+        if (type.contains("'")) return type;
+        return type.trim().toLowerCase(Locale.ROOT).replaceAll(", *", ",")
+                .replaceFirst("^(tinyint|smallint|mediumint|int|bigint)\\([0-9]+\\)(?!.*zerofill)", "$1");
+    }
+
+    @Override
+    protected TapField makeTapField(TapTable table, DataMap dataMap) {
+        TapField field = makeTapField(dataMap);
+        // Discovery builds the field map from scratch. Reset both key formats once before its first field.
+        if (table.getTableAttr() != null && (table.getNameFieldMap() == null || table.getNameFieldMap().isEmpty())) {
+            table.getTableAttr().keySet().removeIf(key -> key.startsWith("mysql.collation.") || key.startsWith("mysqlCollation_"));
+        }
+        String collation = dataMap.getString("columnCollation");
+        if (collation != null) {
+            if (table.getTableAttr() == null) {
+                table.setTableAttr(new HashMap<>());
+            }
+            table.getTableAttr().remove("mysql.collation." + field.getName());
+            table.getTableAttr().put(MysqlMaker.columnCollationKey(field.getName()), collation);
+        }
+        return field;
     }
 
     @Override
@@ -934,11 +1036,7 @@ public class MysqlConnector extends CommonDbConnector {
             return this.mysqlJdbcContext.readBinlogPosition();
         }
         if (Boolean.TRUE.equals(mysqlConfig.getHighPerformance())) {
-            try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(
-                    mysqlConfig.getHost(),
-                    mysqlConfig.getPort(),
-                    mysqlConfig.getUser(),
-                    mysqlConfig.getPassword())) {
+            try (MysqlBinlogPositionUtil ins = new MysqlBinlogPositionUtil(mysqlConfig)) {
                 MysqlBinlogPosition mysqlBinlogPosition = ins.findByLessTimestamp(startTime, true);
                 if (null == mysqlBinlogPosition) {
                     throw new RuntimeException("Not found binlog of sync time: " + startTime);

@@ -4,8 +4,10 @@ import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
@@ -19,12 +21,26 @@ import io.tapdata.it.performance.PerformanceAdapter;
 import io.tapdata.it.support.TestStateMap;
 import io.tapdata.it.tpcc.TpccAdapter;
 import io.tapdata.it.tpcc.TpccConnectorIT;
+import io.tapdata.mongodb.entity.MongoCdcOffset;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
+import io.tapdata.pdk.apis.entity.cdc.CdcBeforeImage;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesRequest;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesResult;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapability;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventEmission;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPosition;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPositionKind;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapdata.pdk.apis.functions.connector.source.TimestampToStreamOffsetFunction;
+import io.tapdata.pdk.core.api.impl.JsonParserImpl;
+import io.tapdata.pdk.core.api.impl.serialize.ObjectSerializableImplV2;
+import org.bson.BsonDocument;
 import org.bson.BsonRegularExpression;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.bson.RawBsonDocument;
+import org.bson.codecs.BsonDocumentCodec;
 import org.bson.types.Binary;
 import org.bson.types.Code;
 import org.bson.types.Decimal128;
@@ -36,6 +52,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -47,6 +64,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -164,7 +182,7 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
     @Override
     protected Set<String> requiredCapabilities() {
         return Stream.of("connectionTest", "discoverSchema", "getTableNames",
-                "createTableV2", "dropTable", "batchCount", "batchRead", "streamRead",
+                "createTableV2", "dropTable", "batchCount", "batchRead", "streamRead", "cdcEventCapabilities",
                 "timestampToStreamOffset", "queryByAdvanceFilter", "countByPartitionFilter",
                 "writeRecord", "createIndex", "queryIndexes", "errorHandle",
                 "executeCommand", "runRawCommand", "getTableInfo", "getReadPartitions", "queryFieldMinMaxValue",
@@ -229,8 +247,18 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
         collection().insertOne(new Document("_id", "resume-seed").append("value", "seed"));
         TapTable table = discoverTable();
         registerTable(table);
-        Object savedOffset = currentOffset();
-        collection().insertOne(new Document("_id", "resume-1").append("value", "written-while-stopped"));
+        long runnerNow = System.currentTimeMillis();
+        Object savedOffset = functions().getTimestampToStreamOffsetFunction()
+                .timestampToStreamOffset(nodeContext(), runnerNow);
+        try (ClientSession session = directClient().startSession()) {
+            collection().insertOne(session, new Document("_id", "resume-1").append("value", "written-while-stopped"));
+            BsonTimestamp write = session.getOperationTime();
+            assertNotNull(write, "the replica set must report the insert operation time");
+            int start = (Integer) MongoCdcOffset.fromOffset(savedOffset).getCdcOffset();
+            System.out.printf("[IT] MongoDB boundary: runnerSec=%d startSec=%d writeSec=%d%n",
+                    runnerNow / 1000, start, write.getTime());
+            assertTrue(start <= write.getTime(), "saved timestamp must not skip the first write");
+        }
         Capture capture = startCapture(table, savedOffset);
         try {
             waitForIds(capture, "resume-1");
@@ -301,6 +329,345 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
                 "Explicit preImage=false must be respected and must not emit TransID in DELETE before");
     }
 
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    @UnderTest(value = "cdcEventCapabilities", requiresVerifier = true)
+    void cdc_probe_matches_update_replace_and_delete() throws Throwable {
+        MongoDatabase database = client().getDatabase(context.getConfig().getString("database"));
+        int version = MongodbUtil.getVersion(client(), database.getName());
+        String a = "Probe.A_" + UUID.randomUUID().toString().replace("-", "");
+        String b = a.replace("Probe.A_", "Probe.B_");
+        List<String> tables = Arrays.asList(a, b);
+        MongodbConnector connector = new MongodbConnector();
+        ConnectorFunctions probeFunctions = mongoFunctions(connector);
+        assertNull(mongoFunctions(new MongodbConnector() { }).getCdcEventCapabilitiesFunction());
+        for (boolean preImage : version >= 6 ? new boolean[]{false, true} : new boolean[]{false}) {
+            for (boolean filling : new boolean[]{false, true}) {
+                database.createCollection(a);
+                database.createCollection(b);
+                if (version >= 6) {
+                    setProbeImages(database, a, true);
+                }
+                try {
+                    Map<String, Object> config = new LinkedHashMap<>();
+                    config.put("preImage", preImage);
+                    config.put("enableFillingModifiedData", filling);
+                    TapConnectorContext cold = probeContext(config);
+                    Document beforeA = collectionInfo(database, a);
+                    Document beforeB = collectionInfo(database, b);
+                    CdcEventCapabilitiesResult capabilities = probe(probeFunctions, cold, tables,
+                            CdcStartPositionKind.LATEST, null, Collections.emptyMap());
+                    assertEquals(1, capabilities.getSchemaVersion());
+                    assertProbe(capabilities.getDefaultCapabilities(), CdcEventEmission.SUPPORTED,
+                            preImage ? CdcBeforeImage.UNKNOWN : CdcBeforeImage.NONE,
+                            preImage || filling ? CdcBeforeImage.UNKNOWN : CdcBeforeImage.PARTIAL);
+                    if (preImage) {
+                        assertEquals(Collections.singleton(b), capabilities.getTableOverrides().keySet());
+                        assertProbe(capabilities.getTableOverrides().get(b), CdcEventEmission.UNKNOWN,
+                                CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+                        assertProbe(probe(probeFunctions, cold, Collections.singletonList(b),
+                                        CdcStartPositionKind.LATEST, null, Collections.emptyMap()).getDefaultCapabilities(),
+                                CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+                    } else {
+                        assertTrue(capabilities.getTableOverrides().isEmpty());
+                    }
+                    assertEquals(beforeA, collectionInfo(database, a));
+                    assertEquals(beforeB, collectionInfo(database, b));
+                    assertEquals(config, cold.getNodeConfig());
+
+                    String u = "update";
+                    String d = "delete";
+                    MongoCollection<Document> source = database.getCollection(a);
+                    Document oldUpdate = probeRow(u, 10);
+                    Document oldDelete = probeRow(d, 20);
+                    if (preImage) {
+                        byte[] binary = new byte[1024 * 1024 + 13];
+                        Arrays.fill(binary, (byte) 0x5a);
+                        oldUpdate.append("large", new Binary(binary));
+                        oldDelete.append("large", new Binary(binary));
+                    }
+                    source.insertMany(Arrays.asList(oldUpdate, oldDelete));
+                    try (ProbeCapture reader = new ProbeCapture(config, Collections.singletonList(a), null)) {
+                        source.insertOne(new Document("_id", "ready"));
+                        waitForProbeEvents(reader.capture, "ready", 1, TapInsertRecordEvent.class);
+                        source.updateOne(eq("_id", u), set("score", 11));
+                        TapUpdateRecordEvent setEvent = waitForProbeEvents(reader.capture, u, 1, TapUpdateRecordEvent.class).get(0);
+                        source.updateOne(eq("_id", u), unset("keep"));
+                        TapUpdateRecordEvent unsetEvent = waitForProbeEvents(reader.capture, u, 2, TapUpdateRecordEvent.class).get(1);
+                        source.replaceOne(eq("_id", u), new Document("_id", u).append("replacement", true));
+                        TapUpdateRecordEvent replaceEvent = waitForProbeEvents(reader.capture, u, 3, TapUpdateRecordEvent.class).get(2);
+                        source.deleteOne(eq("_id", d));
+                        TapDeleteRecordEvent deleteEvent = waitForProbeEvents(reader.capture, d, 1, TapDeleteRecordEvent.class).get(0);
+                        assertEquals(11, setEvent.getAfter().get("score"));
+                        assertTrue(unsetEvent.getRemovedFields().contains("keep"));
+                        assertEquals(true, replaceEvent.getAfter().get("replacement"));
+                        assertEquals(Boolean.FALSE, setEvent.getIsReplaceEvent());
+                        assertEquals(Boolean.TRUE, replaceEvent.getIsReplaceEvent());
+                        if (preImage) {
+                            assertProbeRow(oldUpdate, setEvent.getBefore());
+                            Document beforeUnset = new Document(oldUpdate).append("score", 11);
+                            assertProbeRow(beforeUnset, unsetEvent.getBefore());
+                            beforeUnset.remove("keep");
+                            assertProbeRow(beforeUnset, replaceEvent.getBefore());
+                            assertProbeRow(oldDelete, deleteEvent.getBefore());
+                        } else {
+                            assertTrue(setEvent.getBefore().isEmpty());
+                            assertTrue(unsetEvent.getBefore().isEmpty());
+                            assertTrue(replaceEvent.getBefore().isEmpty());
+                            assertEquals(Collections.singletonMap("_id", d), deleteEvent.getBefore());
+                        }
+                    }
+                } finally {
+                    database.getCollection(a).drop();
+                    database.getCollection(b).drop();
+                }
+            }
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    @UnderTest(value = "cdcEventCapabilities", requiresVerifier = true)
+    void cdc_probe_keeps_historical_and_ambiguous_preimages_unknown() throws Throwable {
+        MongoDatabase database = client().getDatabase(context.getConfig().getString("database"));
+        Assumptions.assumeTrue(MongodbUtil.getVersion(client(), database.getName()) >= 6);
+        String table = "ProbeHistory_" + UUID.randomUUID().toString().replace("-", "");
+        List<String> tables = Collections.singletonList(table);
+        MongoCollection<Document> source = database.getCollection(table);
+        Map<String, Object> off = new LinkedHashMap<>();
+        off.put("preImage", false);
+        off.put("enableFillingModifiedData", false);
+        Map<String, Object> on = Collections.singletonMap("preImage", true);
+        ConnectorFunctions functions = mongoFunctions(new MongodbConnector());
+        try {
+            source.insertMany(Arrays.asList(probeRow("old-update", 10), probeRow("old-delete", 20),
+                    probeRow("new-update", 30), probeRow("new-delete", 40)));
+            Object offset;
+            try (ProbeCapture reader = new ProbeCapture(off, tables, null)) {
+                source.insertOne(new Document("_id", "anchor"));
+                waitForProbeEvents(reader.capture, "anchor", 1, TapInsertRecordEvent.class);
+                offset = reader.capture.lastOffset.get();
+                assertNotNull(offset);
+            }
+            source.updateOne(eq("_id", "old-update"), set("score", 11));
+            source.deleteOne(eq("_id", "old-delete"));
+            setProbeImages(database, table, true);
+            source.updateOne(eq("_id", "new-update"), set("score", 31));
+            source.deleteOne(eq("_id", "new-delete"));
+            TapConnectorContext cold = probeContext(on);
+            for (Map<String, Object> options : Arrays.asList(Collections.<String, Object>emptyMap(),
+                    Collections.<String, Object>singletonMap("cutoffEpochMillis", System.currentTimeMillis()))) {
+                assertProbe(probe(functions, cold, tables, CdcStartPositionKind.RESUME, offset, options).getDefaultCapabilities(),
+                        CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            }
+            assertProbe(probe(functions, cold, tables, CdcStartPositionKind.LATEST, null, Collections.emptyMap()).getDefaultCapabilities(),
+                    CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            assertProbe(probe(functions, cold, tables, CdcStartPositionKind.SNAPSHOT_BOUNDARY, null, Collections.emptyMap()).getDefaultCapabilities(),
+                    CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            assertProbe(probe(functions, cold, tables, CdcStartPositionKind.EARLIEST, null, Collections.emptyMap()).getDefaultCapabilities(),
+                    CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            assertProbe(functions.getCdcEventCapabilitiesFunction().probe(cold,
+                            new CdcEventCapabilitiesRequest(tables, CdcEventCapabilitiesRequest.STREAM_READ,
+                                    new CdcStartPosition(CdcStartPositionKind.TIMESTAMP, 0L, null),
+                                    Collections.emptyMap())).getDefaultCapabilities(),
+                    CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            assertProbe(functions.getCdcEventCapabilitiesFunction().probe(cold,
+                            new CdcEventCapabilitiesRequest(tables, "unknown",
+                                    new CdcStartPosition(CdcStartPositionKind.LATEST, null, null),
+                                    Collections.emptyMap())).getDefaultCapabilities(),
+                    CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            TapConnectorContext initialized = probeContext(Collections.emptyMap());
+            assertProbe(probe(functions, initialized, tables, CdcStartPositionKind.LATEST, null, Collections.emptyMap()).getDefaultCapabilities(),
+                    CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            MongodbUtil.initMongoDBConfig(initialized);
+            assertProbe(probe(functions, initialized, tables, CdcStartPositionKind.LATEST, null, Collections.emptyMap()).getDefaultCapabilities(),
+                    CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN, CdcBeforeImage.UNKNOWN);
+            try (ProbeCapture reader = new ProbeCapture(on, tables, offset)) {
+                TapUpdateRecordEvent oldUpdate = waitForProbeEvents(reader.capture, "old-update", 1, TapUpdateRecordEvent.class).get(0);
+                TapDeleteRecordEvent oldDelete = waitForProbeEvents(reader.capture, "old-delete", 1, TapDeleteRecordEvent.class).get(0);
+                TapUpdateRecordEvent newUpdate = waitForProbeEvents(reader.capture, "new-update", 1, TapUpdateRecordEvent.class).get(0);
+                TapDeleteRecordEvent newDelete = waitForProbeEvents(reader.capture, "new-delete", 1, TapDeleteRecordEvent.class).get(0);
+                assertTrue(oldUpdate.getBefore().isEmpty());
+                assertEquals(Collections.singletonMap("_id", "old-delete"), oldDelete.getBefore());
+                assertProbeRow(probeRow("new-update", 30), newUpdate.getBefore());
+                assertProbeRow(probeRow("new-delete", 40), newDelete.getBefore());
+            }
+        } finally {
+            source.drop();
+        }
+    }
+
+    private static void assertProbe(Map<String, CdcEventCapability> events, CdcEventEmission emission,
+                                    CdcBeforeImage update, CdcBeforeImage delete) {
+        assertEquals(2, events.size());
+        assertEquals(emission, events.get("UPDATE").getEmission());
+        assertEquals(emission, events.get("DELETE").getEmission());
+        assertEquals(update, events.get("UPDATE").getBefore());
+        assertEquals(delete, events.get("DELETE").getBefore());
+    }
+
+    private static CdcEventCapabilitiesResult probe(ConnectorFunctions functions, TapConnectorContext cold,
+                                                    List<String> tables, CdcStartPositionKind kind,
+                                                    Object offset, Map<String, Object> options) throws Throwable {
+        assertNotNull(functions.getCdcEventCapabilitiesFunction());
+        return functions.getCdcEventCapabilitiesFunction().probe(cold,
+                new CdcEventCapabilitiesRequest(tables, CdcEventCapabilitiesRequest.STREAM_READ,
+                        new CdcStartPosition(kind, null, offset), options));
+    }
+
+    private TapConnectorContext probeContext(Map<String, Object> settings) throws Exception {
+        DataMap connection = DataMap.create();
+        connection.putAll(context.getConfig());
+        DataMap node = DataMap.create();
+        node.putAll(settings);
+        TapConnectorContext result = new TapConnectorContext(loadSpecification("spec.json"), connection, node, new TapLog());
+        result.setStateMap(new TestStateMap());
+        result.setGlobalStateMap(new TestStateMap());
+        return result;
+    }
+
+    private static ConnectorFunctions mongoFunctions(MongodbConnector connector) {
+        ConnectorFunctions registry = new ConnectorFunctions();
+        connector.registerCapabilities(registry, TapCodecsRegistry.create());
+        return registry;
+    }
+
+    private static void setProbeImages(MongoDatabase database, String table, boolean enabled) {
+        database.runCommand(new Document("collMod", table)
+                .append("changeStreamPreAndPostImages", new Document("enabled", enabled)));
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    void should_resume_from_persisted_business_and_heartbeat_tokens() throws Throwable {
+        String table = "Resume_" + UUID.randomUUID().toString().replace("-", "");
+        List<String> tables = Collections.singletonList(table);
+        try (MongoClient client = client()) {
+            MongoCollection<Document> source = client.getDatabase(context.getConfig().getString("database"))
+                    .getCollection(table);
+            source.insertOne(probeRow("seed", 0));
+            try {
+                Object business;
+                Object heartbeat;
+                try (ProbeCapture reader = new ProbeCapture(Collections.emptyMap(), tables, null)) {
+                    source.insertOne(probeRow("anchor", 1));
+                    waitForProbeEvents(reader.capture, "anchor", 1, TapInsertRecordEvent.class);
+                    business = reader.businessToken.get();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                    while (reader.heartbeatToken.get() == null && reader.capture.error.get() == null
+                            && System.nanoTime() < deadline) {
+                        Thread.sleep(50);
+                    }
+                    assertNull(reader.capture.error.get());
+                    heartbeat = reader.heartbeatToken.get();
+                    assertNotNull(business, "missing business event token");
+                    assertNotNull(heartbeat, "missing idle heartbeat token after anchor");
+                }
+                source.insertMany(Arrays.asList(probeRow("first", 2), probeRow("second", 3)));
+                ObjectSerializableImplV2 serializer = new ObjectSerializableImplV2();
+                ReflectionTestUtils.setField(serializer, "jsonParser", new JsonParserImpl());
+                assertEquals(BsonDocument.class, business.getClass());
+                assertEquals(BsonDocument.class, heartbeat.getClass());
+                // Recreate a pre-fix checkpoint with a real, server-issued token.
+                RawBsonDocument legacy = new RawBsonDocument((BsonDocument) business, new BsonDocumentCodec());
+                for (Object token : Arrays.asList(business, heartbeat, legacy)) {
+                    Object restored = serializer.toObject(serializer.fromObject(token));
+                    assertEquals(new LinkedHashMap<>((BsonDocument) token), restored);
+                    try (ProbeCapture reader = new ProbeCapture(Collections.emptyMap(), tables, restored)) {
+                        waitForProbeEvents(reader.capture, "second", 1, TapInsertRecordEvent.class);
+                        synchronized (reader.capture.events) {
+                            List<String> ids = reader.capture.events.stream().filter(TapInsertRecordEvent.class::isInstance)
+                                    .map(event -> stringId(eventRow(event))).collect(Collectors.toList());
+                            assertEquals(Arrays.asList("first", "second"), ids);
+                        }
+                    }
+                }
+            } finally {
+                source.drop();
+            }
+        }
+    }
+
+    private static Document collectionInfo(MongoDatabase database, String table) {
+        return database.listCollections().filter(eq("name", table)).first();
+    }
+
+    private static Document probeRow(String id, int score) {
+        return new Document("_id", id).append("score", score).append("keep", new Document("tag", id)).append("n", null);
+    }
+
+    private static void assertProbeRow(Document expected, Map<String, Object> actual) {
+        assertEquals(new LinkedHashMap<>(expected), actual);
+        assertTrue(actual.containsKey("n"));
+        assertFalse(actual.containsKey("optional"));
+    }
+
+    private <T extends TapEvent> List<T> waitForProbeEvents(Capture capture, String id, int count,
+                                                          Class<T> eventType) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (capture.error.get() == null && System.nanoTime() < deadline) {
+            synchronized (capture.events) {
+                List<T> matching = capture.events.stream().filter(eventType::isInstance).map(eventType::cast)
+                        .filter(event -> id.equals(stringId(eventRow(event)))).collect(Collectors.toList());
+                if (matching.size() >= count && capture.lastOffset.get() != null) {
+                    return matching;
+                }
+            }
+            Thread.sleep(50L);
+        }
+        assertNull(capture.error.get(), () -> "MongoDB stream failed: " + capture.error.get());
+        throw new AssertionError("Missing MongoDB CDC events for " + id);
+    }
+
+    private final class ProbeCapture implements AutoCloseable {
+        private final Capture capture = new Capture();
+        private final AtomicReference<Object> businessToken = new AtomicReference<>();
+        private final AtomicReference<Object> heartbeatToken = new AtomicReference<>();
+        private final MongodbConnector connector = new MongodbConnector();
+        private final TapConnectorContext node;
+
+        private ProbeCapture(Map<String, Object> settings, List<String> tables, Object resumeOffset) throws Throwable {
+            node = probeContext(settings);
+            ConnectorFunctions registry = mongoFunctions(connector);
+            connector.onStart(node);
+            Object offset = resumeOffset == null ? registry.getTimestampToStreamOffsetFunction()
+                    .timestampToStreamOffset(node, null) : resumeOffset;
+            capture.consumer = StreamReadConsumer.create((events, currentOffset) -> {
+                if (!events.isEmpty()) {
+                    TapEvent last = events.get(events.size() - 1);
+                    if (last instanceof TapInsertRecordEvent) {
+                        businessToken.set(currentOffset);
+                    } else if (last instanceof HeartbeatEvent && businessToken.get() != null) {
+                        heartbeatToken.compareAndSet(null, currentOffset);
+                    }
+                }
+                capture.lastOffset.set(currentOffset);
+                capture.events.addAll(events);
+            });
+            capture.thread = new Thread(() -> {
+                try {
+                    registry.getStreamReadFunction().streamRead(node, new ArrayList<>(tables), offset, 100, capture.consumer);
+                } catch (Throwable failure) {
+                    capture.error.set(failure);
+                }
+            }, "mongo-capability-it");
+            capture.thread.setDaemon(true);
+            capture.thread.start();
+        }
+
+        @Override
+        public void close() throws Exception {
+            capture.stop();
+            try {
+                connector.onStop(node);
+            } catch (Throwable failure) {
+                throw new AssertionError("Failed to close MongoDB reader", failure);
+            }
+            capture.thread.join(5000);
+            assertFalse(capture.thread.isAlive());
+        }
+    }
+
     private TapDeleteRecordEvent captureSingleDeleteWithNodeConfig(
             String collectionName, DataMap nodeConfig, String docId, String transId) throws Throwable {
         String dbName = context.getConfig().getString("database");
@@ -323,7 +690,7 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
 
             isolatedConnector.onStart(isolatedContext);
             Object offset = isolatedFunctions.getTimestampToStreamOffsetFunction()
-                    .timestampToStreamOffset(isolatedContext, System.currentTimeMillis());
+                    .timestampToStreamOffset(isolatedContext, null);
 
             capture = new Capture();
             final Capture activeCapture = capture;
@@ -482,6 +849,12 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
         ConnectorFunctions functions = new ConnectorFunctions();
         TapCodecsRegistry codecRegistry = TapCodecsRegistry.create();
         connector.registerCapabilities(functions, codecRegistry);
+        // ConnectorIT supplies the runner's wall clock for "now". Translate that clock
+        // only in this fixture, keeping the real connector's explicit timestamp path.
+        TimestampToStreamOffsetFunction timestampOffset = functions.getTimestampToStreamOffsetFunction();
+        assertNotNull(timestampOffset, "MongoDB must register timestampToStreamOffset");
+        functions.supportTimestampToStreamOffset((node, runnerTime) ->
+                timestampOffset.timestampToStreamOffset(node, runnerTime == null ? null : mongoTime(runnerTime)));
         ConnectorTestContext testContext = ConnectorTestContext.builder()
                 .connector(connector)
                 .nodeContext(nodeContext)
@@ -665,18 +1038,35 @@ public class MongoDBConnectorIT extends TpccConnectorIT {
     }
 
     private Object currentOffset() throws Throwable {
-        return functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), System.currentTimeMillis());
+        return functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), null);
+    }
+
+    private long mongoTime(long runnerTime) {
+        MongoDatabase db = directClient().getDatabase(context.getConfig().getString("database"));
+        long before = System.currentTimeMillis();
+        Date serverTime = db.runCommand(new Document("isMaster", 1)).getDate("localTime");
+        long after = System.currentTimeMillis();
+        assertNotNull(serverTime, "MongoDB must report localTime");
+        // The sample was taken between before and after. Use the lower bound so
+        // network latency cannot move the start past an immediately following write.
+        System.out.printf("[IT] MongoDB clock: runnerMinusServerMs=[%d,%d]%n",
+                before - serverTime.getTime(), after - serverTime.getTime());
+        return serverTime.getTime() - (after - runnerTime);
     }
 
     private MongoClient client() {
         return MongoClients.create(context.getConfig().getString("uri"));
     }
 
-    private MongoCollection<Document> collection() {
+    private MongoClient directClient() {
         if (directClient == null) {
             directClient = client();
         }
-        return collection(directClient);
+        return directClient;
+    }
+
+    private MongoCollection<Document> collection() {
+        return collection(directClient());
     }
 
     private MongoCollection<Document> collection(MongoClient client) {

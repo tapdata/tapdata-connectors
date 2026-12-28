@@ -121,7 +121,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         this.hasInitedSlot = false;
     }
 
-    private ServerInfo.ReplicationSlot getSlotInfo() throws SQLException, InterruptedException {
+    ServerInfo.ReplicationSlot getSlotInfo() throws SQLException, InterruptedException {
         try (PostgresConnection connection = new PostgresConnection(originalConfig)) {
             return connection.readReplicationSlotInfo(slotName, plugin.getPostgresPluginName());
         }
@@ -243,6 +243,11 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         try {
             // there's no info for this plugin and slot so create a new slot
             if (shouldCreateSlot) {
+                // PostgresConnectorConfig.jdbcConfig() strips the database. prefix before building this connection.
+                if (originalConfig.getBoolean("tapdata.require.existing.slot", false)) {
+                    throw new SQLException("PG410008: Missing replication slot " + slotName
+                            + ". Re-snapshot before resuming CDC.");
+                }
                 this.createReplicationSlot();
             }
 

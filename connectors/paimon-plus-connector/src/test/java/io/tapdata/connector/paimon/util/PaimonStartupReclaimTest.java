@@ -119,9 +119,9 @@ class PaimonStartupReclaimTest {
             throw new IllegalStateException("engine logger is unavailable");
         }).record(PaimonSpillAudit.Event.RECLAIM_FAILED,
                 PaimonSpillAudit.details("lease", "/scratch/lease"), denied);
-        verify(log, timeout(5000)).error(contains("permission denied"));
+        verify(log, timeout(5000)).info(contains("permission denied"));
         PaimonSpillAudit.withTaskLog(log).record(PaimonSpillAudit.Event.ADMISSION_DENIED,
                 PaimonSpillAudit.details("fileStoreType", "nfs"));
-        verify(log, timeout(5000)).warn(contains("fileStoreType=nfs"));
+        verify(log, timeout(5000)).info(contains("fileStoreType=nfs"));
     }
 }

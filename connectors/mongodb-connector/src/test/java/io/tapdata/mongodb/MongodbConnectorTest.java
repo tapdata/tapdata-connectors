@@ -316,6 +316,17 @@ class MongodbConnectorTest {
 
             doCallRealMethod().when(mongodbConnector).doStreamRead(streamReader, connectorContext, tableList, offset, eventBatchSize, consumer);
         }
+
+        @Test
+        void deniedWatchIsAReadFailure() throws Exception {
+            ReflectionTestUtils.setField(mongodbConnector, "exceptionCollector", new MongodbExceptionCollector());
+            doThrow(new com.mongodb.MongoException(13, "not authorized to watch"))
+                    .when(streamReader).read(connectorContext, tableList, offset, eventBatchSize, consumer);
+            Assertions.assertThrows(io.tapdata.exception.TapPdkReadMissingPrivilegesEx.class,
+                    () -> mongodbConnector.doStreamRead(streamReader, connectorContext, tableList, offset, eventBatchSize, consumer));
+            verify(streamReader).onDestroy();
+        }
+
         @Test
         void testNormal() throws Exception {
             Assertions.assertDoesNotThrow(() -> mongodbConnector.doStreamRead(streamReader, connectorContext, tableList, offset, eventBatchSize, consumer));

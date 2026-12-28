@@ -27,6 +27,13 @@ import io.tapdata.it.tpcc.TpccAdapter;
 import io.tapdata.it.tpcc.TpccConnectorIT;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
+import io.tapdata.pdk.apis.entity.cdc.CdcBeforeImage;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesRequest;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapabilitiesResult;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventCapability;
+import io.tapdata.pdk.apis.entity.cdc.CdcEventEmission;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPosition;
+import io.tapdata.pdk.apis.entity.cdc.CdcStartPositionKind;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.AfterAll;
@@ -126,6 +133,60 @@ public class MySQLConnectorIT extends TpccConnectorIT {
     }
 
     @Test
+    @UnderTest(value = "newField", requiresVerifier = true)
+    void replayAfterCommittedAddBeforeCheckpoint() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name) + " (ID BIGINT PRIMARY KEY)");
+        TapNewFieldEvent add = new TapNewFieldEvent().field(new TapField("F3", "decimal(5,2)"));
+        add.setTableId(name);
+        add.setExactlyOnceId("300_test_1");
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        execute("INSERT INTO " + qualified(name) + " VALUES (1, 12.34)");
+        // A restart from the old source offset delivers the same event again.
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SELECT F3 FROM " + qualified(name) + " WHERE ID=1")) {
+            assertTrue(rows.next());
+            assertEquals(new BigDecimal("12.34"), rows.getBigDecimal(1));
+        }
+        TapNewFieldEvent conflict = new TapNewFieldEvent().field(new TapField("F3", "decimal(8,2)"));
+        conflict.setTableId(name);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> functions().getNewFieldFunction().newField(nodeContext(), conflict));
+    }
+
+    @Test
+    @UnderTest(value = "newField", requiresVerifier = true)
+    void replayDecimalWithScaledDefault() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name) + " (ID BIGINT PRIMARY KEY)");
+        TapField field = new TapField("C2", "decimal(20,8)");
+        field.setNullable(true);
+        field.setDefaultValue("123");
+        TapNewFieldEvent add = new TapNewFieldEvent().field(field);
+        add.setTableId(name);
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        execute("INSERT INTO " + qualified(name) + " (ID) VALUES (1)");
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SHOW COLUMNS FROM " + qualified(name) + " LIKE 'C2'")) {
+            assertTrue(rows.next());
+            assertEquals("decimal(20,8)", rows.getString("Type"));
+            assertEquals("YES", rows.getString("Null"));
+            assertEquals("123.00000000", rows.getString("Default"));
+        }
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+        field.setDefaultValue("124");
+        IllegalStateException conflict = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> functions().getNewFieldFunction().newField(nodeContext(), add));
+        assertEquals("Conflicting target column " + name + ".C2", conflict.getMessage());
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SELECT C2 FROM " + qualified(name) + " WHERE ID=1")) {
+            assertTrue(rows.next());
+            assertEquals(new BigDecimal("123.00000000"), rows.getBigDecimal(1));
+        }
+    }
+
+    @Test
     @UnderTest(value = "discoverSchema", requiresVerifier = true)
     @UnderTest(value = "batchRead", requiresVerifier = true)
     @UnderTest(value = "writeRecord", requiresVerifier = true)
@@ -222,6 +283,115 @@ public class MySQLConnectorIT extends TpccConnectorIT {
             assertNotNull(capture.lastOffset.get(), "stream callback should provide a resumable offset");
         } finally {
             capture.stop();
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    @UnderTest(value = "cdcEventCapabilities", requiresVerifier = true)
+    void should_probe_before_start_and_compare_with_real_changes() throws Throwable {
+        String table = spec.getTableName();
+        String other = table + "_Other";
+        createTransactionTable(table);
+        createTransactionTable(other);
+        try {
+            ConnectorFunctions cold = new ConnectorFunctions();
+            new MysqlConnector().registerCapabilities(cold, TapCodecsRegistry.create());
+            assertNotNull(cold.getCdcEventCapabilitiesFunction());
+            DataMap config = DataMap.create();
+            config.putAll(context.getConfig());
+            TapConnectorContext input = new TapConnectorContext(loadSpecification("mysql-spec.json"),
+                    config, DataMap.create(), new TapLog());
+            List<String> tables = List.of(table, other);
+            CdcStartPosition latest = new CdcStartPosition(CdcStartPositionKind.LATEST, null, null);
+            CdcEventCapabilitiesRequest request = new CdcEventCapabilitiesRequest(tables, CdcEventCapabilitiesRequest.STREAM_READ, latest, Map.of());
+            CdcEventCapabilitiesResult both = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertEquals(1, both.getSchemaVersion());
+            assertTrue(both.getTableOverrides().isEmpty());
+            assertEvidence(both.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            try (Connection db = connection()) {
+                if (db.getMetaData().getDatabaseMajorVersion() >= 8) {
+                    execute("ALTER TABLE " + qualified(other) + " ADD COLUMN doc JSON");
+                    CdcEventCapabilitiesResult withJson = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+                    assertEvidence(withJson.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+                    Map<String, CdcEventCapability> json = withJson.getTableOverrides().get(other);
+                    assertNotNull(json);
+                    assertEquals(CdcEventEmission.UNKNOWN, json.get("UPDATE").getEmission());
+                    assertEquals(CdcEventEmission.SUPPORTED, json.get("DELETE").getEmission());
+                    assertEquals(CdcBeforeImage.UNKNOWN, json.get("UPDATE").getBefore());
+                    assertEquals(CdcBeforeImage.UNKNOWN, json.get("DELETE").getBefore());
+                }
+            }
+            execute("DROP TABLE " + qualified(other));
+            execute("CREATE TABLE " + qualified(other) + " (tenant_id INT, order_no INT, PRIMARY KEY(tenant_id,order_no))");
+            CdcEventCapabilitiesResult keys = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertEvidence(keys.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            assertEquals(Set.of(other), keys.getTableOverrides().keySet());
+            for (String op : List.of("UPDATE", "DELETE")) {
+                CdcEventCapability event = keys.getTableOverrides().get(other).get(op);
+                assertEquals(CdcEventEmission.SUPPORTED, event.getEmission());
+                assertEquals(CdcBeforeImage.FULL, event.getBefore());
+            }
+            execute("ALTER TABLE " + qualified(other) + " ADD COLUMN label VARCHAR(50)");
+            CdcEventCapabilitiesResult changed = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertTrue(changed.getTableOverrides().isEmpty());
+            assertEvidence(changed.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            execute("DROP TABLE " + qualified(other));
+            CdcEventCapabilitiesResult mixed = cold.getCdcEventCapabilitiesFunction().probe(input, request);
+            assertEvidence(mixed.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+            assertEquals(Set.of(other), mixed.getTableOverrides().keySet());
+            assertEvidence(mixed.getTableOverrides().get(other), CdcEventEmission.UNKNOWN);
+            CdcEventCapabilitiesResult missing = cold.getCdcEventCapabilitiesFunction().probe(input,
+                    new CdcEventCapabilitiesRequest(List.of(other), request.getReadVariant(), latest, Map.of()));
+            assertEvidence(missing.getDefaultCapabilities(), CdcEventEmission.UNKNOWN);
+            assertTrue(missing.getTableOverrides().isEmpty());
+            for (CdcStartPosition position : List.of(new CdcStartPosition(CdcStartPositionKind.EARLIEST, null, null),
+                    new CdcStartPosition(CdcStartPositionKind.TIMESTAMP, 0L, null))) {
+                assertEvidence(cold.getCdcEventCapabilitiesFunction().probe(input, new CdcEventCapabilitiesRequest(
+                        List.of(table), request.getReadVariant(), position, Map.of())).getDefaultCapabilities(),
+                        CdcEventEmission.SUPPORTED);
+            }
+            assertTrue(input.getNodeConfig().isEmpty());
+            assertEquals(context.getConfig(), config);
+
+            TapTable model = transactionTable(table);
+            registerTable(model);
+            execute("INSERT INTO " + qualified(table) + " VALUES (101, 'u-old'), (102, 'd-old')");
+            Object start = functions().getTimestampToStreamOffsetFunction().timestampToStreamOffset(nodeContext(), null);
+            Capture capture = startCapture(model, start);
+            try {
+                execute("UPDATE " + qualified(table) + " SET value='changed' WHERE id=101");
+                execute("DELETE FROM " + qualified(table) + " WHERE id=102");
+                execute("INSERT INTO " + qualified(table) + " VALUES (103, 'marker')");
+                waitForIds(capture, 103L);
+                TapUpdateRecordEvent update = eventForRow(capture, TapUpdateRecordEvent.class, 101L);
+                TapDeleteRecordEvent delete = eventForRow(capture, TapDeleteRecordEvent.class, 102L);
+                assertNotNull(update);
+                assertNotNull(delete);
+                assertEquals("u-old", value(update.getBefore(), "value"));
+                assertEquals("d-old", value(delete.getBefore(), "value"));
+                Object saved = capture.lastOffset.get();
+                assertNotNull(saved);
+                CdcStartPosition resume = new CdcStartPosition(CdcStartPositionKind.RESUME, null, saved);
+                for (Map<String, Object> options : List.of(Map.<String, Object>of(),
+                        Map.<String, Object>of("cutoffEpochMillis", System.currentTimeMillis()))) {
+                    CdcEventCapabilitiesResult result = cold.getCdcEventCapabilitiesFunction().probe(input,
+                            new CdcEventCapabilitiesRequest(List.of(table), request.getReadVariant(), resume, options));
+                    assertEvidence(result.getDefaultCapabilities(), CdcEventEmission.SUPPORTED);
+                }
+            } finally {
+                capture.stop();
+            }
+        } finally {
+            execute("DROP TABLE IF EXISTS " + qualified(other));
+        }
+    }
+
+    private static void assertEvidence(Map<String, CdcEventCapability> events, CdcEventEmission emission) {
+        assertEquals(Set.of("UPDATE", "DELETE"), events.keySet());
+        for (CdcEventCapability event : events.values()) {
+            assertEquals(emission, event.getEmission());
+            assertEquals(CdcBeforeImage.UNKNOWN, event.getBefore());
         }
     }
 
@@ -476,6 +646,137 @@ public class MySQLConnectorIT extends TpccConnectorIT {
         return new TapTable(tableName)
                 .add(new TapField("id", "BIGINT").tapType(TapSimplify.tapNumber().bit(64)).isPrimaryKey(true).primaryKeyPos(1))
                 .add(new TapField("value", "VARCHAR(100)").tapType(TapSimplify.tapString()));
+    }
+
+    @Test
+    @UnderTest(value = "newField", requiresVerifier = true)
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_preserve_model_history_and_rows_after_add_default() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name)
+                + " (ID BIGINT PRIMARY KEY, NAME VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, C1 INT NOT NULL)");
+        execute("INSERT INTO " + qualified(name) + " VALUES (1, 'A_1', 1)");
+        TapField column = new TapField("C2", "INT").tapType(TapSimplify.tapNumber().bit(32)).defaultValue(123);
+        TapNewFieldEvent add = new TapNewFieldEvent().field(column);
+        add.setTableId(name);
+        functions().getNewFieldFunction().newField(nodeContext(), add);
+
+        List<TapTable> tables = new ArrayList<>();
+        ((MysqlConnector) context.getConnector()).discoverSchema(connectionContext(),
+                Collections.singletonList(name), 100, tables::addAll);
+        TapTable table = tables.get(0);
+        assertEquals("utf8mb4_bin", table.getTableAttr().get(MysqlMaker.columnCollationKey("NAME")));
+        assertHistoryKeys(table);
+        registerTable(table);
+        List<Map<String, Object>> inserts = new ArrayList<>();
+        for (long id = 100; id < 200; id++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("ID", id);
+            row.put("NAME", "A_1");
+            row.put("C1", 1);
+            row.put("C2", 111);
+            inserts.add(row);
+        }
+        assertEquals(100L, writeInsertEventsViaEngineCodec(inserts, table));
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet rows = sql.executeQuery("SELECT ID, NAME, C1, C2 FROM " + qualified(name) + " ORDER BY ID")) {
+            for (int i = 0; i <= 100; i++) {
+                assertTrue(rows.next());
+                assertEquals(i == 0 ? 1 : 99 + i, rows.getLong(1));
+                assertEquals("A_1", rows.getString(2));
+                assertEquals(1, rows.getInt(3));
+                assertEquals(i == 0 ? 123 : 111, rows.getInt(4));
+            }
+            assertFalse(rows.next());
+        }
+    }
+
+    private static void assertHistoryKeys(TapTable table) {
+        assertNotNull(table.getTableAttr());
+        for (String key : table.getTableAttr().keySet()) {
+            assertFalse(key.contains(".") || key.startsWith("$"), "Unsafe model history key " + key);
+        }
+    }
+
+    @Test
+    @UnderTest(value = "discoverSchema", requiresVerifier = true)
+    void preservesColumnCollations() throws Throwable {
+        String source = spec.getTableName();
+        String target = source + "_copy";
+        try {
+            execute("CREATE TABLE " + qualified(source) + " (id INT PRIMARY KEY, "
+                    + "`a.b` VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_bin, "
+                    + "a_b VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci)");
+            List<TapTable> tables = new ArrayList<>();
+            ((MysqlConnector) context.getConnector()).discoverSchema(connectionContext(),
+                    Collections.singletonList(source), 100, tables::addAll);
+            TapTable table = tables.get(0);
+            assertHistoryKeys(table);
+            table.setId(target);
+            io.tapdata.entity.event.ddl.table.TapCreateTableEvent create = new io.tapdata.entity.event.ddl.table.TapCreateTableEvent();
+            create.setTable(table);
+            try (Connection db = connection(); Statement sql = db.createStatement()) {
+                sql.execute(new MysqlMaker().createTable(nodeContext(), create, db.getMetaData().getDatabaseProductVersion())[0]);
+                try (java.sql.ResultSet rows = sql.executeQuery("SELECT CHARACTER_SET_NAME, COLLATION_NAME "
+                        + "FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='" + target
+                        + "' AND column_name IN ('a.b','a_b') ORDER BY ordinal_position")) {
+                    assertTrue(rows.next());
+                    assertEquals("latin1", rows.getString(1));
+                    assertEquals("latin1_bin", rows.getString(2));
+                    assertTrue(rows.next());
+                    assertEquals("utf8mb4", rows.getString(1));
+                    assertEquals("utf8mb4_unicode_ci", rows.getString(2));
+                }
+            }
+        } finally {
+            execute("DROP TABLE IF EXISTS " + qualified(target));
+            execute("DROP TABLE IF EXISTS " + qualified(source));
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    void rejectsPartialJsonBeforeMarker() throws Throwable {
+        String name = spec.getTableName();
+        try (Connection db = connection(); Statement sql = db.createStatement()) {
+            org.junit.jupiter.api.Assumptions.assumeTrue(db.getMetaData().getDatabaseMajorVersion() == 8
+                    && !db.getMetaData().getDatabaseProductVersion().contains("MariaDB"));
+            sql.execute("CREATE TABLE " + qualified(name) + " (id BIGINT PRIMARY KEY, label JSON)");
+            sql.execute("INSERT INTO " + qualified(name) + " VALUES (101,JSON_OBJECT('a',1,'b',2))");
+            List<TapTable> tables = new ArrayList<>();
+            ((MysqlConnector) context.getConnector()).discoverSchema(connectionContext(),
+                    Collections.singletonList(name), 100, tables::addAll);
+            registerTable(tables.get(0));
+            Capture capture = startCapture(tables.get(0), currentOffset());
+            try {
+                sql.execute("SET SESSION binlog_row_image='FULL'");
+                sql.execute("SET SESSION binlog_row_value_options='PARTIAL_JSON'");
+                String other = qualified(name + "_other");
+                try {
+                    sql.execute("CREATE TABLE " + other + " LIKE " + qualified(name));
+                    sql.execute("INSERT INTO " + other + " SELECT * FROM " + qualified(name));
+                    sql.execute("UPDATE " + other + " SET label=JSON_SET(label,'$.a',4) WHERE id=101");
+                    sql.execute("INSERT INTO " + qualified(name) + " VALUES (333,NULL)");
+                    waitForIds(capture, 333L);
+                } finally {
+                    sql.execute("DROP TABLE IF EXISTS " + other);
+                }
+                sql.execute("UPDATE " + qualified(name) + " SET label=JSON_SET(label,'$.a',5) WHERE id=101");
+                sql.execute("INSERT INTO " + qualified(name) + " VALUES (777,NULL)");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(streamReadTimeoutSeconds());
+                while (capture.error.get() == null && !capture.ids.contains(777L) && System.nanoTime() < deadline) {
+                    Thread.sleep(100);
+                }
+                assertFalse(capture.ids.contains(777L), "Reader skipped partial update");
+                Throwable error = capture.error.get();
+                while (error != null && !String.valueOf(error.getMessage()).contains("PARTIAL_JSON")) {
+                    error = error.getCause();
+                }
+                assertNotNull(error, "Expected explicit PARTIAL_JSON error, received " + capture.error.get());
+            } finally {
+                capture.stop();
+            }
+        }
     }
 
     private Capture startCapture(TapTable table, Object offset) throws InterruptedException {

@@ -38,6 +38,24 @@ import static org.mockito.Mockito.*;
 
 public class MysqlReaderTest {
 
+    @Test
+    void requireBinlogTls() {
+        MysqlConfig config = mock(MysqlConfig.class);
+        when(config.getUseSSL()).thenReturn(true);
+        Properties properties = new Properties();
+        when(config.getProperties()).thenReturn(properties);
+        io.debezium.config.Configuration.Builder builder = io.debezium.config.Configuration.create();
+        MysqlReader.configureTls(builder, config);
+        assertEquals("required", builder.build().getString("database.ssl.mode"));
+        properties.setProperty("verifyServerCertificate", "true");
+        properties.setProperty("trustCertificateKeyStoreUrl", "file:/tmp/test.jks");
+        properties.setProperty("trustCertificateKeyStorePassword", "test");
+        MysqlReader.configureTls(builder, config);
+        assertEquals("verify_ca", builder.build().getString("database.ssl.mode"));
+        assertEquals("/tmp/test.jks", builder.build().getString("database.ssl.truststore"));
+    }
+
+
     @Nested
     class WrapDMLTest {
         private MysqlReader mysqlReader;

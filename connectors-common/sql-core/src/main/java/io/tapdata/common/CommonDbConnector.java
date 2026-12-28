@@ -137,7 +137,7 @@ public abstract class CommonDbConnector extends ConnectorBase {
             columnList.stream().filter(col -> table.equals(col.getString("tableName")))
                     .forEach(col -> {
                         try {
-                            TapField tapField = makeTapField(col);
+                            TapField tapField = makeTapField(tapTable, col);
                             if (null == tapField) return;
                             tapField.setPos(keyPos.incrementAndGet());
                             tapField.setPrimaryKey(primaryKey.contains(tapField.getName()));
@@ -167,6 +167,10 @@ public abstract class CommonDbConnector extends ConnectorBase {
             }
             tapIndexList.add(makeTapIndex(key, value));
         });
+    }
+
+    protected TapField makeTapField(TapTable table, DataMap dataMap) {
+        return makeTapField(dataMap);
     }
 
     protected TapField makeTapField(DataMap dataMap) {
@@ -767,7 +771,7 @@ public abstract class CommonDbConnector extends ConnectorBase {
         jdbcContext.query(sql, resultSet -> {
             List<TapEvent> tapEvents = list();
             //get all column names
-            List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet);
+            List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet, tapTable.getNameFieldMap().keySet());
             try {
                 while (isAlive() && resultSet.next()) {
                     DataMap dataMap = DbKit.getRowFromResultSet(resultSet, columnNames);
@@ -866,7 +870,7 @@ public abstract class CommonDbConnector extends ConnectorBase {
                                     jdbcContext.query(splitSql, resultSet -> {
                                         List<TapEvent> tapEvents = list();
                                         //get all column names
-                                        List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet);
+                                        List<String> columnNames = DbKit.getColumnsFromResultSet(resultSet, tapTable.getNameFieldMap().keySet());
                                         while (resultSet.next()) {
                                             if (!isAlive()) {
                                                 return;

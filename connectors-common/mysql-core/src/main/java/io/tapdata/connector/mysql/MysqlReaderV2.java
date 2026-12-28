@@ -1,6 +1,7 @@
 package io.tapdata.connector.mysql;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import io.tapdata.connector.mysql.util.MysqlBinlogPositionUtil;
 import com.github.shyiko.mysql.binlog.event.*;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
 import com.google.common.collect.Lists;
@@ -56,6 +57,9 @@ import static io.tapdata.base.ConnectorBase.list;
 public class MysqlReaderV2 {
 
     private static final String DDL_IDENTIFIER = "(?:`(?:``|[^`])+`|\"(?:\"\"|[^\"])+\"|\\[(?:\\]\\]|[^\\]])+\\]|[\\w$]+)";
+    private static final Pattern ALTER_TABLE_TARGET = Pattern.compile(
+            "(?iuU)^\\s*ALTER\\s+(?:IGNORE\\s+)?TABLE\\s+(?:(" + DDL_IDENTIFIER
+                    + ")\\s*\\.\\s*)?(" + DDL_IDENTIFIER + ")");
     private static final Pattern ADD_COLUMN_POSITION = Pattern.compile(
             "(?is)\\bADD\\s+(?:COLUMN\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?(" + DDL_IDENTIFIER + ")\\s+(.*)");
     // Quoted values/identifiers and comments must be consumed before delimiters.
@@ -121,6 +125,7 @@ public class MysqlReaderV2 {
 
     public void startMiner(Supplier<Boolean> isAlive) throws Throwable {
         BinaryLogClient client = new BinaryLogClient(mysqlConfig.getHost(), mysqlConfig.getPort(), mysqlConfig.getUser(), mysqlConfig.getPassword());
+        MysqlBinlogPositionUtil.configureClient(client, MysqlBinlogPositionUtil.connectionProperties(mysqlConfig));
         AtomicReference<List<TapEvent>> events = new AtomicReference<>(list());
         AtomicReference<String> currentBinlogFile = new AtomicReference<>();
 
@@ -130,6 +135,9 @@ public class MysqlReaderV2 {
             eventDeserializer.setCompatibilityMode(
                     EventDeserializer.CompatibilityMode.DATE_AND_TIME_AS_LONG_MICRO
             );
+            // Partial updates share the six-byte table id prefix with ordinary row events.
+            eventDeserializer.setEventDataDeserializer(EventType.PARTIAL_UPDATE_ROWS_EVENT,
+                    input -> tableMapEventByTableId.get(input.readLong(6)));
             client.setEventDeserializer(eventDeserializer);
             client.setHeartbeatInterval(3000);
             // 设置起始位置
@@ -147,6 +155,18 @@ public class MysqlReaderV2 {
             client.registerEventListener(event -> {
                 // 更新当前 binlog 位置
                 EventType eventType = event.getHeader().getEventType();
+                if (exception.get() != null) {
+                    return;
+                }
+                if (eventType == EventType.PARTIAL_UPDATE_ROWS_EVENT) {
+                    TableMapEventData source = event.getData();
+                    if (source != null && !isTableInObservation(source.getDatabase(), source.getTable())) {
+                        return;
+                    }
+                    exception.compareAndSet(null, new UnsupportedOperationException(
+                            "Unsupported PARTIAL_JSON binlog update. Disable binlog_row_value_options=PARTIAL_JSON and resnapshot affected data."));
+                    return;
+                }
                 switch (eventType) {
                     case ROTATE:
                         RotateEventData rotateEventData = (RotateEventData) EventDeserializer.EventDataWrapper.internal(event.getData());
@@ -159,9 +179,6 @@ public class MysqlReaderV2 {
                     case QUERY:
                         ScanEvent queryEvent = new ScanEvent(event, currentBinlogFile.get());
                         queryEvent.setDdlEvents(parseDdlEvents(event));
-                        String ddlDatabase = ((QueryEventData) EventDeserializer.EventDataWrapper.internal(event.getData()))
-                                .getDatabase();
-                        queryEvent.getDdlEvents().forEach(e -> applyDdlToCachedSchema((TapDDLEvent) e, ddlDatabase));
                         concurrentProcessor.runAsyncWithBlocking(queryEvent, this::emit);
                         return;
                     case XID:
@@ -203,7 +220,7 @@ public class MysqlReaderV2 {
                     client.connect();
                 } catch (Exception e) {
                     tapLogger.warn("Error connecting to MySQL: {}", e.getMessage(), e);
-                    exception.set(e);
+                    exception.compareAndSet(null, e);
                 }
             });
             t.setName("MysqlReader-Connector");
@@ -302,7 +319,20 @@ public class MysqlReaderV2 {
             return Collections.emptyList();
         }
         long eventTime = event.getHeader().getTimestamp();
-        String ddl = StringKit.removeSqlNote(((QueryEventData) event.getData()).getSql());
+        QueryEventData query = (QueryEventData) EventDeserializer.EventDataWrapper.internal(event.getData());
+        String ddl = StringKit.removeSqlNote(query.getSql());
+        String database = query.getDatabase();
+        // A target on the same server writes ALTERs back into the source binlog.
+        // Resolve the qualified name before the DDL parser reduces it to a table id.
+        Matcher target = ALTER_TABLE_TARGET.matcher(ddl);
+        if (target.find()) {
+            if (target.group(1) != null) {
+                database = unquoteDdlIdentifier(target.group(1));
+            }
+            if (!isTableInObservation(database, unquoteDdlIdentifier(target.group(2)))) {
+                return Collections.emptyList();
+            }
+        }
         List<TapEvent> ddlEvents = new ArrayList<>();
         try {
             DDLFactory.ddlToTapDDLEvent(ddlParserType, ddl, DDL_WRAPPER_CONFIG, tableMap, tapDDLEvent -> {
@@ -318,6 +348,9 @@ public class MysqlReaderV2 {
             tapDDLEvent.setReferenceTime(eventTime);
             tapDDLEvent.setOriginDDL(ddl);
             ddlEvents.add(tapDDLEvent);
+        }
+        for (TapEvent ddlEvent : ddlEvents) {
+            applyDdlToCachedSchema((TapDDLEvent) ddlEvent, database);
         }
         return ddlEvents;
     }
@@ -405,7 +438,7 @@ public class MysqlReaderV2 {
             return;
         }
         String tableKey = tableId;
-        if (withSchema && EmptyKit.isNotBlank(database) && !dataTypeMap.containsKey(tableKey)) {
+        if (withSchema && EmptyKit.isNotBlank(database)) {
             tableKey = escapeDatabaseAndTable(database, tableId);
         }
         LinkedHashMap<String, String> current = dataTypeMap.get(tableKey);

@@ -243,7 +243,7 @@ public class NormalRecordWriter {
                 escapeChar + "c2" + escapeChar + " = '" + UUID.randomUUID() + "' where " + escapeChar + "c1" + escapeChar + " = '1'";
     }
 
-    public boolean closeConstraintCheck() {
+    public boolean closeConstraintCheck() throws SQLException {
         String sql = getCloseConstraintCheckSql();
         if (EmptyKit.isNotBlank(sql)) {
             try (Statement statement = connection.createStatement()) {

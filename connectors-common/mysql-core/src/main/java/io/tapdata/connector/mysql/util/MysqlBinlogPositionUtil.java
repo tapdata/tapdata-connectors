@@ -1,6 +1,17 @@
 package io.tapdata.connector.mysql.util;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import com.github.shyiko.mysql.binlog.network.DefaultSSLSocketFactory;
+import com.github.shyiko.mysql.binlog.network.SSLMode;
+import io.tapdata.connector.mysql.config.MysqlConfig;
+
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import com.github.shyiko.mysql.binlog.event.EventType;
 import io.tapdata.connector.mysql.entity.MysqlBinlogPosition;
 import org.slf4j.Logger;
@@ -31,7 +42,27 @@ public class MysqlBinlogPositionUtil implements AutoCloseable {
     private final BinaryLogClient client;
 
     public MysqlBinlogPositionUtil(String host, int port, String username, String password) throws SQLException {
-        try (Connection conn = getConnection(host, port, username, password)) {
+        this(host, port, username, password, new Properties());
+    }
+
+    public MysqlBinlogPositionUtil(MysqlConfig config) throws SQLException {
+        this(config.getHost(), config.getPort(), config.getUser(), config.getPassword(), connectionProperties(config));
+    }
+
+    public static Properties connectionProperties(MysqlConfig config) {
+        Properties props = new Properties();
+        if (Boolean.TRUE.equals(config.getUseSSL())) {
+            props.putAll(config.getProperties());
+            props.setProperty("useSSL", "true");
+            props.setProperty("requireSSL", "true");
+            props.setProperty("sslMode", Boolean.parseBoolean(props.getProperty("verifyServerCertificate"))
+                    ? "VERIFY_CA" : "REQUIRED");
+        }
+        return props;
+    }
+
+    private MysqlBinlogPositionUtil(String host, int port, String username, String password, Properties props) throws SQLException {
+        try (Connection conn = getConnection(host, port, username, password, props)) {
             boolean lowVersion = !MysqlVersionUtil.usesBinaryLogStatus(conn.getMetaData());
             String firstBinlogFilename = queryOneString(conn, "show binlog events limit 1");
             if (null == firstBinlogFilename) throw new RuntimeException("not found first binlog filename.");
@@ -45,6 +76,7 @@ public class MysqlBinlogPositionUtil implements AutoCloseable {
         }
 
         this.client = new BinaryLogClient(host, port, username, password);
+        configureClient(client, props);
         this.client.setServerId(MysqlUtil.randomServerId());
         this.client.setKeepAliveInterval(KEEP_ALIVE_INTERVAL);
         this.client.setHeartbeatInterval((long) (KEEP_ALIVE_INTERVAL * 0.8));
@@ -140,11 +172,48 @@ public class MysqlBinlogPositionUtil implements AutoCloseable {
         client.disconnect();
     }
 
-    private static Connection getConnection(String host, int port, String username, String password) throws SQLException {
+    public static void configureClient(BinaryLogClient client, Properties props) {
+        String mode = props.getProperty("sslMode");
+        if (mode == null) {
+            return;
+        }
+        client.setSSLMode(SSLMode.valueOf(mode));
+        if ("VERIFY_CA".equals(mode)) {
+            client.setSslSocketFactory(new DefaultSSLSocketFactory() {
+                @Override
+                protected void initSSLContext(SSLContext context) throws GeneralSecurityException {
+                    TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+                    trust.init(loadStore(props, "trustCertificateKeyStore"));
+                    KeyManagerFactory keys = null;
+                    if (props.containsKey("clientCertificateKeyStoreUrl")) {
+                        keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+                        keys.init(loadStore(props, "clientCertificateKeyStore"),
+                                props.getProperty("clientCertificateKeyStorePassword").toCharArray());
+                    }
+                    context.init(keys == null ? null : keys.getKeyManagers(), trust.getTrustManagers(), null);
+                }
+            });
+        }
+    }
+
+    private static KeyStore loadStore(Properties props, String prefix) throws GeneralSecurityException {
+        String url = props.getProperty(prefix + "Url");
+        if (url == null) {
+            return null;
+        }
+        KeyStore store = KeyStore.getInstance("JKS");
+        try (FileInputStream input = new FileInputStream(url.replaceFirst("^file:", ""))) {
+            store.load(input, props.getProperty(prefix + "Password").toCharArray());
+            return store;
+        } catch (IOException e) {
+            throw new GeneralSecurityException("Unable to load MySQL TLS store", e);
+        }
+    }
+
+    private static Connection getConnection(String host, int port, String username, String password, Properties props) throws SQLException {
         String jdbcUrl = String.format("jdbc:mysql://%s:%d", host, port);
         Driver driver = DriverManager.getDriver(jdbcUrl);
 
-        Properties props = new Properties();
         Optional.ofNullable(username).ifPresent(s -> props.put("user", s));
         Optional.ofNullable(password).ifPresent(s -> props.put("password", s));
 

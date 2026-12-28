@@ -1,40 +1,49 @@
 package io.tapdata.connector.doris.streamload;
 
-import org.apache.http.entity.ByteArrayEntity;
+import org.apache.http.entity.AbstractHttpEntity;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.SequenceInputStream;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.stream.Collectors;
 
-/** One extra batch-sized buffer, released after execute; redirects reuse exactly the same bytes. */
-final class ReplayableStreamLoadEntity extends ByteArrayEntity {
+/** Redirects replay the same serialized segments without copying the entire payload. */
+final class ReplayableStreamLoadEntity extends AbstractHttpEntity {
     private final StreamLoadDiagnostics diagnostics;
+    private final byte[][] segments;
+    private final long length;
 
-    ReplayableStreamLoadEntity(RecordStream stream, StreamLoadDiagnostics diagnostics) throws IOException {
-        super(snapshot(stream));
+    ReplayableStreamLoadEntity(DorisBatch batch, StreamLoadDiagnostics diagnostics) {
+        this.segments = batch.snapshot();
+        this.length = batch.getContentLength();
         this.diagnostics = diagnostics;
         setContentEncoding("UTF-8");
         setContentType("application/json");
     }
 
-    private static byte[] snapshot(RecordStream stream) throws IOException {
-        long length = stream.getContentLength();
-        if (length < 0 || length > Integer.MAX_VALUE) {
-            throw new IOException("Stream load batch is too large to replay");
-        }
-        byte[] data = new byte[(int) length];
-        byte[] buffer = new byte[8192];
-        int offset = 0;
-        int read;
-        // Use read(byte[]): RecordStream's offset/length overload does not obey InputStream's contract.
-        while ((read = stream.read(buffer)) != -1) {
-            if (read <= 0 || read > data.length - offset) {
-                throw new IOException("Stream load batch length mismatch");
-            }
-            System.arraycopy(buffer, 0, data, offset, read);
-            offset += read;
-        }
-        if (offset != data.length) throw new IOException("Stream load batch length mismatch");
-        return data;
+    @Override
+    public boolean isRepeatable() {
+        return true;
+    }
+
+    @Override
+    public boolean isStreaming() {
+        return false;
+    }
+
+    @Override
+    public long getContentLength() {
+        return length;
+    }
+
+    @Override
+    public InputStream getContent() {
+        return new SequenceInputStream(Collections.enumeration(Arrays.stream(segments)
+                .map(ByteArrayInputStream::new).collect(Collectors.toList())));
     }
 
     @Override
@@ -44,11 +53,13 @@ final class ReplayableStreamLoadEntity extends ByteArrayEntity {
                 + (diagnostics.elapsedMs() - diagnostics.requestStartedMs));
         if (diagnostics.firstBodyMs < 0) diagnostics.firstBodyMs = diagnostics.elapsedMs();
         // Count bytes accepted by the socket stream; this does not imply a committed Doris load.
-        for (int offset = 0; offset < content.length; ) {
-            int size = Math.min(8192, content.length - offset);
-            out.write(content, offset, size);
-            diagnostics.bytesWritten += size;
-            offset += size;
+        for (byte[] segment : segments) {
+            for (int offset = 0; offset < segment.length; ) {
+                int size = Math.min(8192, segment.length - offset);
+                out.write(segment, offset, size);
+                diagnostics.bytesWritten += size;
+                offset += size;
+            }
         }
         out.flush();
     }

@@ -372,7 +372,7 @@ public class MysqlConnectionTest extends CommonDbTest {
 
     protected enum CdcPrivilege {
         ALL_PRIVILEGES("ALL PRIVILEGES ON *.*", true),
-        REPLICATION_CLIENT("REPLICATION CLIENT|SUPER", false),
+        REPLICATION_CLIENT("REPLICATION CLIENT|BINLOG MONITOR|SUPER", false),
         REPLICATION_SLAVE("REPLICATION SLAVE", false);
         //		LOCK_TABLES("LOCK TABLES|ALL", false),
 //    RELOAD("RELOAD", false);

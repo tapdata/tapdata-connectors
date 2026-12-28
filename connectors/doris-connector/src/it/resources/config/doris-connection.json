@@ -1,0 +1,9 @@
+{
+  "host": "192.168.1.200",
+  "port": 29030,
+  "database": "test",
+  "user": "root",
+  "password": "Gotapd8!",
+  "dorisHttp": "192.168.1.200:28030",
+  "backendNum": 1
+}

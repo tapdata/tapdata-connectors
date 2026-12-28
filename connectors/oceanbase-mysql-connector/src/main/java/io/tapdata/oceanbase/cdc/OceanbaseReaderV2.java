@@ -1,5 +1,6 @@
 package io.tapdata.oceanbase.cdc;
 
+import io.grpc.ManagedChannel;
 import io.grpc.netty.shaded.io.grpc.netty.NegotiationType;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.netty.util.BooleanSupplier;
@@ -34,6 +35,7 @@ import io.tapdata.util.DateUtil;
 
 import java.io.UnsupportedEncodingException;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 
 
@@ -59,6 +61,8 @@ public class OceanbaseReaderV2 {
     private final Map<String, String> dataTypeMap = new ConcurrentHashMap<>();
     private final Map<String, String> dataFormatMap = new ConcurrentHashMap<>();
     protected final String connectorId;
+    private ManagedChannel readChannel;
+    private volatile boolean stopped;
     private ObReadLogServerGrpc.ObReadLogServerBlockingStub blockingStub;
     protected final AtomicBoolean ddlStop = new AtomicBoolean(false);
     private DDLParserType ddlParserType = DDLParserType.MYSQL_CCJ_SQL_PARSER;
@@ -81,9 +85,10 @@ public class OceanbaseReaderV2 {
     }
 
     protected void initSource() {
-        blockingStub = ObReadLogServerGrpc.newBlockingStub(NettyChannelBuilder.forAddress(oceanbaseConfig.getRawLogServerHost(), oceanbaseConfig.getRawLogServerPort())
+        readChannel = NettyChannelBuilder.forAddress(oceanbaseConfig.getRawLogServerHost(), oceanbaseConfig.getRawLogServerPort())
                 .maxInboundMessageSize(Integer.MAX_VALUE)
-                .negotiationType(NegotiationType.PLAINTEXT).build());
+                .negotiationType(NegotiationType.PLAINTEXT).build();
+        blockingStub = ObReadLogServerGrpc.newBlockingStub(readChannel);
     }
 
     protected void generateDataTypeMap(KVReadOnlyMap<TapTable> tableMap) {
@@ -148,6 +153,9 @@ public class OceanbaseReaderV2 {
     }
 
     public void start(BooleanSupplier isAlive) throws Throwable {
+        if (stopped || !isAlive.get()) {
+            return;
+        }
         Iterator<ReadLogResponse> iterator = blockingStub.startReadLog(ReadLogRequest.newBuilder().setSource(
                 ReaderSource.newBuilder()
                         .setRootserverList(oceanbaseConfig.getRootServerList())
@@ -307,9 +315,16 @@ public class OceanbaseReaderV2 {
         return new MessageEvent(tapEvents, payload);
     }
 
-    public void stop() {
-        if (blockingStub != null) {
-            blockingStub.stopReadLog(StopReadLogRequest.newBuilder().setTaskId(connectorId).build());
+    public synchronized void stop() {
+        if (stopped || blockingStub == null) {
+            return;
+        }
+        stopped = true;
+        try {
+            blockingStub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                    .stopReadLog(StopReadLogRequest.newBuilder().setTaskId(connectorId).build());
+        } finally {
+            readChannel.shutdownNow();
         }
     }
 
@@ -354,7 +369,11 @@ public class OceanbaseReaderV2 {
         if (value.getIsNull()) {
             return null;
         }
-        String valueString = value.getValueString();
+        // The native helper chooses the oneof field by ASCII content, independently of SQL type.
+        if ("binary".equals(dataType) || "varbinary".equals(dataType)) {
+            return (value.hasValueBytes() ? value.getValueBytes() : value.getValueStringBytes()).toByteArray();
+        }
+        String valueString = value.hasValueBytes() ? value.getValueBytes().toStringUtf8() : value.getValueString();
         switch (dataType) {
             case "tinyint":
             case "smallint":
@@ -396,10 +415,7 @@ public class OceanbaseReaderV2 {
             case "text":
             case "mediumtext":
             case "longtext":
-                return new String(Base64.getDecoder().decode(valueString));
-            case "binary":
-            case "varbinary":
-                return value.getValueBytes().toByteArray();
+                return new String(Base64.getDecoder().decode(valueString), StandardCharsets.UTF_8);
             case "tinyblob":
             case "blob":
             case "mediumblob":

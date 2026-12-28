@@ -15,6 +15,8 @@
 
     <properties>
         <java.version>8</java.version>
+        <tapdata.pdk.api.version>2.0.12-SNAPSHOT</tapdata.pdk.api.version>
+        <tapdata.pdk.runner.version>2.12-SNAPSHOT</tapdata.pdk.runner.version>
         <postgres.driver.version>42.7.5</postgres.driver.version>
         <skipITs>true</skipITs>
         <it.groups></it.groups>

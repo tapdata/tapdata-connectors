@@ -18,6 +18,7 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.math.BigDecimal;
 import java.util.*;
+import java.util.function.Function;
 
 /**
  * @author samuel
@@ -29,9 +30,15 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
     protected final static String ALTER_TABLE_PREFIX = "alter table `%s`.`%s`";
     private static final String TAG = MysqlDDLSqlGenerator.class.getSimpleName();
     protected final String version;
+    private final Function<String, TapTable> loadTarget;
     protected KVReadOnlyMap<TapTable> tableMap;
 
     public MysqlDDLSqlGenerator(String version, KVReadOnlyMap<TapTable> tableMap) {
+        this(version, tableMap, ignored -> null);
+    }
+
+    public MysqlDDLSqlGenerator(String version, KVReadOnlyMap<TapTable> tableMap, Function<String, TapTable> loadTarget) {
+        this.loadTarget = loadTarget;
         this.version = version;
         this.tableMap = tableMap;
     }
@@ -159,6 +166,10 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         return Collections.singletonList(sql.toString());
     }
 
+    private TapField lookup(TapTable table, String name) {
+        return table == null || table.getNameFieldMap() == null ? null : table.getNameFieldMap().get(name);
+    }
+
     @Override
     public List<String> alterColumnName(CommonDbConfig config, TapAlterFieldNameEvent tapAlterFieldNameEvent) {
         if (null == tapAlterFieldNameEvent) {
@@ -186,15 +197,17 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
             return Collections.singletonList(sql + " rename column `" + before + "` to `" + after + "`");
         } else {
             TapTable tapTable = tableMap.get(tableId);
-            if (tapTable == null) {
-                throw new RuntimeException("Append alter column name ddl sql failed, tapTable is blank");
+            TapField field = lookup(tapTable, before);
+            if (field == null) {
+                // ADD may have succeeded on the target before the cached schema was updated.
+                field = lookup(loadTarget.apply(tableId), before);
             }
-            Optional<TapField> tapFieldOptional = tapTable.getNameFieldMap().entrySet().stream()
-                    .filter(e -> StringUtils.equals(e.getKey(), before)).map(Map.Entry::getValue).findFirst();
-            if (!tapFieldOptional.isPresent()) {
-                throw new RuntimeException("Append alter column name ddl sql failed, field is blank");
+            if (field == null) {
+                field = lookup(tapTable, after);
             }
-            TapField field = tapFieldOptional.get();
+            if (field == null || StringUtils.isBlank(field.getDataType())) {
+                throw new IllegalStateException("Missing column definition for " + tableId + "." + before + " -> " + after);
+            }
             sql += " change `" + before + "` " + "`" + after + "` " + field.getDataType();
             if (null != field.getAutoInc() && field.getAutoInc()) {
                 if (field.getPrimaryKeyPos() == 1) {
