@@ -1,7 +1,5 @@
 package io.tapdata.connector.doris.streamload;
 
-import io.tapdata.entity.logger.TapLogger;
-
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
@@ -14,7 +12,6 @@ import java.util.concurrent.LinkedBlockingDeque;
  * @Date 7/14/22
  */
 public class RecordBuffer {
-    private static final String TAG = RecordBuffer.class.getSimpleName();
     BlockingQueue<ByteBuffer> writeQueue;
     BlockingQueue<ByteBuffer> readQueue;
     int bufferCapacity;
@@ -23,7 +20,6 @@ public class RecordBuffer {
     ByteBuffer currentReadBuffer;
 
     public RecordBuffer(int capacity, int queueSize) {
-        TapLogger.info(TAG, "init RecordBuffer capacity {}, count {}", capacity, queueSize);
         assert capacity > 0;
         assert queueSize > 1;
         this.bufferCapacity = capacity;

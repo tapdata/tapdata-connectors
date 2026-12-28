@@ -65,3 +65,11 @@ SELECT host,user,Grant_priv,Super_priv FROM Doris.user where user='username';
 UPDATE Doris.user SET Grant_priv='Y' WHERE user='username';
 FLUSH PRIVILEGES;
 ```
+
+## 同列更新仅保留每个主键的最后一条
+
+默认关闭。仅在 JSON 部分更新、物理主键校验通过且整个窗口均为同列 UPDATE 时，每个主键只发送最后一条。中间值不会送到 Doris 校验。
+
+需要逐条校验或观察中间值、使用逻辑删除、依赖写入副作用或有其他并发写入时，请保持关闭。窗口内出现 INSERT、DELETE、主键变化或目标列集合不一致时，沿用原写入计划。显式 NULL 会覆盖旧值，未传列保留原值。
+
+写入标准 JS 标记列 `is_delete` 或目标表包含 `ON UPDATE` 时也沿用原计划。其他自定义逻辑删除标记无法可靠识别。

@@ -65,3 +65,11 @@ SELECT host,user,Grant_ priv,Super_ priv FROM Doris.user where user='username';
 UPDATE Doris.user SET Grant_ priv='Y' WHERE user='username';
 FLUSH PRIVILEGES;
 ```
+
+## Keep only the last same-column update per key
+
+Off by default. For JSON partial updates with verified keys, a window of UPDATE events with identical target columns sends only the last row per key. Intermediate values skip Doris validation.
+
+Leave this off if you require every intermediate state or error, use soft deletes, depend on side effects, or have concurrent writers. A window containing an INSERT, DELETE, changed key, or different column sets keeps the original write plan. Explicit nulls overwrite previous values. Omitted columns remain unchanged.
+
+Windows that write the standard JS `is_delete` column or target a table with `ON UPDATE` also keep the original plan. Custom soft-delete markers cannot be detected reliably.
