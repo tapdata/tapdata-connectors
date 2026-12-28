@@ -92,6 +92,12 @@ public class PostgresConnectorIT extends TpccConnectorIT {
         return true;
     }
 
+    @Override
+    protected String sourceDdlInterleaveDropFieldStatement(String table) {
+        String qualifiedTable = "\"public\".\"" + table.replace("\"", "\"\"") + "\"";
+        return "ALTER TABLE " + qualifiedTable + " DROP COLUMN c_ddl_probe";
+    }
+
     protected List<String> sourceDdlStatements(String table) {
         // PostgreSQL 需要 schema.table 格式的完整表名
         String qualifiedTable = "\"public\".\"" + table.replace("\"", "\"\"") + "\"";
