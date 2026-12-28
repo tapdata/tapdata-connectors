@@ -35,6 +35,7 @@ final class PostgresCdcCapabilityProbe {
     private static final CdcEventCapability UNKNOWN = new CdcEventCapability(CdcEventEmission.UNKNOWN, CdcBeforeImage.UNKNOWN);
     private static final CdcEventCapability OFF = new CdcEventCapability(CdcEventEmission.UNSUPPORTED, CdcBeforeImage.UNKNOWN);
     private static final CdcEventCapability ON = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.UNKNOWN);
+    private static final CdcEventCapability FULL = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
     private static final CdcEventCapability KEY = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.PARTIAL);
     private static final CdcEventCapability POSSIBLE_KEY = new CdcEventCapability(CdcEventEmission.UNKNOWN, CdcBeforeImage.PARTIAL);
     private static final Map<String, CdcEventCapability> UNRESOLVED = Map.of(UPDATE, UNKNOWN, DELETE, UNKNOWN);
@@ -163,11 +164,25 @@ final class PostgresCdcCapabilityProbe {
         String schemaMember = major < 15 ? "" : " OR EXISTS (SELECT FROM pg_publication_namespace pn "
                 + "WHERE pn.pnpubid=p.oid AND pn.pnnspid=n.oid)";
         String publication = "p.pubupdate, p.pubdelete, " + membership
+                + "s.confirmed_flush_lsn >= pg_current_wal_insert_lsn() AS slot_caught_up, "
                 + "(p.puballtables OR r.prrelid IS NOT NULL" + schemaMember + ") AS member, ";
+        // Generated fields are absent from pgoutput. Scalar strings can collide with the
+        // reader's unavailable-value marker even when the source logged the entire row.
+        String generated = major >= 12 ? "a.attgenerated <> '' OR " : "";
+        // A text[] declaration also permits nested arrays, which the reader flattens incorrectly.
+        // Match only an enforced, validated one-dimensional check on this column.
+        String vector = "a.atttypid='text[]'::regtype AND EXISTS (SELECT FROM pg_constraint ck "
+                + "WHERE ck.conrelid=c.oid AND ck.contype='c' AND ck.convalidated "
+                + "AND ck.conkey=ARRAY[a.attnum] AND pg_get_expr(ck.conbin,ck.conrelid) "
+                + "=format('(array_ndims(%I) = 1)',a.attname))";
+        String shape = "NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 "
+                + "AND NOT a.attisdropped AND (" + generated
+                + "(a.atttypid NOT IN ('int4'::regtype,'int8'::regtype) AND NOT (" + vector + ")))) "
+                + "AS full_shape, ";
         String binding = "JOIN pg_replication_slots s ON s.slot_name=? AND NOT s.active AND NOT s.temporary "
                 + (major >= 13 ? "AND s.wal_status IN ('reserved','extended') " : "")
                 + (major >= 17 ? "AND s.invalidation_reason IS NULL AND NOT s.failover AND NOT s.synced " : "");
-        return "SELECT c.relname, c.relreplident, " + (pgOutput(config) ? publication : "")
+        return "SELECT c.relname, c.relreplident, " + (pgOutput(config) ? publication + shape : "")
                 + "k.indexrelid IS NOT NULL AS has_pk, EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=c.oid "
                 + "AND a.attnum>0 AND NOT a.attisdropped AND NOT a.attnum=ANY(k.indkey)) AS nonkey "
                 + "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -210,9 +225,12 @@ final class PostgresCdcCapabilityProbe {
         if ("n".equals(identity) || "i".equals(identity)) {
             return UNRESOLVED;
         }
-        // The reader uses the record key for non-FULL tables. A FULL flag alone does not prove
-        // all old fields survive projection, TOAST handling and conversion.
         CdcEventCapability image = "d".equals(identity) && row.getBoolean("nonkey") ? KEY : ON;
+        // Pending WAL can contain partial old rows recorded before the switch to FULL.
+        if ("f".equals(identity) && !row.getBoolean("filtered") && row.getBoolean("full_shape")
+                && row.getBoolean("slot_caught_up")) {
+            image = FULL;
+        }
         if (row.getBoolean("projected") && image != KEY) {
             image = UNKNOWN;
         }
