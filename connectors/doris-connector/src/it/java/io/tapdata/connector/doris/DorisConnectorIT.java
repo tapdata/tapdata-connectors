@@ -147,7 +147,7 @@ public class DorisConnectorIT extends ConnectorIT {
     @Test
     @UnderTest(value = "createTableV2", requiresVerifier = true)
     void should_preserve_empty_table_comments() throws Throwable {
-        checkTableComments(false, null, "", "   ", "  订单表  ");
+        checkTableComments(false, null, "", "   ", "  订单表  ", "OLAP");
     }
 
     private void checkTableComments(boolean noBackslashEscapes, String... comments) throws Throwable {
@@ -167,6 +167,14 @@ public class DorisConnectorIT extends ConnectorIT {
         Map<String, String> expected = new LinkedHashMap<>();
         session.getConnector().init(node);
         try (Statement statement = sql.createStatement()) {
+            // Older Doris releases expose the engine name for a table with no COMMENT.
+            // Use a table created directly through JDBC as the independent control.
+            String defaultComment = null;
+            if (Arrays.stream(comments).anyMatch(value -> value == null || value.isEmpty())) {
+                String control = spec.getTableName() + "_no_comment";
+                create(control);
+                defaultComment = readTableComment(statement, control);
+            }
             for (String comment : comments) {
                 String name = spec.getTableName() + "_comment_" + created.size();
                 TapTable table = schema(name);
@@ -174,12 +182,8 @@ public class DorisConnectorIT extends ConnectorIT {
                 assertFalse(session.getConnectorFunctions().getCreateTableV2Function()
                         .createTable(node, new TapCreateTableEvent().table(table)).getTableExists());
                 created.add(name);
-                expected.put(name, comment == null ? "" : comment);
-                try (ResultSet rows = statement.executeQuery("SELECT TABLE_COMMENT FROM information_schema.tables "
-                        + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" + name + "'")) {
-                    assertTrue(rows.next(), name);
-                    assertEquals(expected.get(name), rows.getString(1), name);
-                }
+                expected.put(name, comment == null || comment.isEmpty() ? defaultComment : comment);
+                assertEquals(expected.get(name), readTableComment(statement, name), name);
             }
             Map<String, String> actual = new HashMap<>();
             session.getConnector().discoverSchema(node, new ArrayList<>(expected.keySet()), expected.size(),
@@ -187,6 +191,14 @@ public class DorisConnectorIT extends ConnectorIT {
             assertEquals(expected, actual);
         } finally {
             session.getConnector().stop(node);
+        }
+    }
+
+    private static String readTableComment(Statement statement, String name) throws Exception {
+        try (ResultSet rows = statement.executeQuery("SELECT TABLE_COMMENT FROM information_schema.tables "
+                + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" + name + "'")) {
+            assertTrue(rows.next(), name);
+            return rows.getString(1);
         }
     }
 
@@ -1357,6 +1369,11 @@ public class DorisConnectorIT extends ConnectorIT {
         Process child = builder.inheritIO().redirectInput(ProcessBuilder.Redirect.PIPE).start();
         try {
             new ObjectMapper().writeValue(child.getOutputStream(), context.getConfig());
+            // JVM startup and connector initialization precede the first PUT. Only then
+            // start the separate timeout for the merge or second request.
+            assertTrue(gate.awaitFirstRequest(), () -> child.isAlive()
+                    ? "Child did not send the first Stream Load"
+                    : "Child exited before the first Stream Load, exit code " + child.exitValue());
             if ("overlap".equals(mode) || "async".equals(mode)) {
                 assertTrue(gate.awaitMerged(), "Child did not send a merged Stream Load");
             } else {

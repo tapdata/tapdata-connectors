@@ -39,7 +39,6 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.Date;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -47,6 +46,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -260,8 +260,8 @@ public class DorisConnector extends CommonDbConnector {
         String createTableSql = buildCreateTableSql(tapTable);
         try {
             tapLogger.info("Create table sql: [{}]", createTableSql);
-            if (StringUtils.containsAny(tapTable.getComment(), "'\\\0\b\n\r\t\032")) {
-                executeEscapedCommentDdl(createTableSql);
+            if (StringUtils.isNotEmpty(tapTable.getComment())) {
+                executeCommentDdl(createTableSql, tapTable.getComment());
             } else {
                 dorisJdbcContext.execute(createTableSql);
             }
@@ -272,33 +272,63 @@ public class DorisConnector extends CommonDbConnector {
         }
     }
 
-    // Doris parses backslash escapes in table comments, but NO_BACKSLASH_ESCAPES
-    // changes how the lexer recognizes the closing quote. Use the DDL connection.
-    private void executeEscapedCommentDdl(String sql) throws SQLException {
+    private void executeCommentDdl(String sql, String comment) throws SQLException {
         try (Connection connection = dorisJdbcContext.getConnection();
              Statement statement = connection.createStatement()) {
             String mode;
-            try (ResultSet result = statement.executeQuery("SELECT @@sql_mode")) {
-                mode = result.next() ? result.getString(1) : null;
-                if (mode == null) {
-                    throw new SQLException("Cannot determine Doris SQL mode for table comment");
+            String version;
+            try (ResultSet result = statement.executeQuery("SELECT @@version_comment, @@sql_mode")) {
+                if (!result.next() || result.getString(2) == null) {
+                    throw new SQLException("Cannot determine Doris session settings for table comment");
                 }
+                version = result.getString(1);
+                mode = result.getString(2);
             }
-            boolean restore = mode.contains("NO_BACKSLASH_ESCAPES");
-            if (restore) {
-                statement.execute("SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+            boolean restoreMode = mode.contains("NO_BACKSLASH_ESCAPES")
+                    && StringUtils.containsAny(comment, "'\\\0\b\n\r\t\032");
+            if (restoreMode) {
+                // Doris 2.1.0 only accepts a literal in SET, not a REPLACE expression.
+                String escapedMode = Arrays.stream(mode.split(","))
+                        .filter(value -> !"NO_BACKSLASH_ESCAPES".equals(value.trim()))
+                        .collect(Collectors.joining(","));
+                setSqlMode(statement, escapedMode);
             }
             try {
-                statement.execute(sql);
+                executeWithCommentParser(statement, sql, version);
                 connection.commit();
             } finally {
-                if (restore) {
-                    try (PreparedStatement reset = connection.prepareStatement("SET SESSION sql_mode = ?")) {
-                        reset.setString(1, mode);
-                        reset.execute();
-                    }
-                }
+                if (restoreMode) setSqlMode(statement, mode);
             }
+        }
+    }
+
+    private void setSqlMode(Statement statement, String mode) throws SQLException {
+        // With NO_BACKSLASH_ESCAPES, Connector/J can bind strings as x'...'.
+        // Doris 2.1.0 rejects that syntax in SET. Allow only mode names and separators.
+        if (!mode.matches("[A-Za-z0-9_, ]*")) {
+            throw new SQLException("Unexpected Doris SQL mode format");
+        }
+        statement.execute("SET SESSION sql_mode = '" + mode + "'");
+    }
+
+    // Doris 2.1.0's Nereids parser silently drops table comments (apache/doris#31869).
+    // Restore the original planner before returning the DDL connection to the pool.
+    private void executeWithCommentParser(Statement statement, String sql, String version) throws SQLException {
+        boolean switchPlanner = false;
+        if (version != null && version.matches(".*\\bdoris-2\\.1\\.0\\b.*")) {
+            try (ResultSet result = statement.executeQuery("SELECT @@enable_nereids_planner")) {
+                switchPlanner = result.next() && result.getBoolean(1);
+            }
+        }
+        if (!switchPlanner) {
+            statement.execute(sql);
+            return;
+        }
+        statement.execute("SET SESSION enable_nereids_planner = false");
+        try {
+            statement.execute(sql);
+        } finally {
+            statement.execute("SET SESSION enable_nereids_planner = true");
         }
     }
 
