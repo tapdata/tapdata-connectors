@@ -99,11 +99,11 @@ public class MysqlAlterColumnAttrsDDLWrapper extends MysqlDDLWrapper {
                 TapField originField = Objects.requireNonNull(tapTable).getNameFieldMap().get(alterExpression.getColumnOldName());
                 if (null != originField && originField.getDataType().equals(dataType)) {
                     if (EmptyKit.isNotNull(tapAlterFieldAttributesEvent.getNullableChange())
-                            && Objects.equals(originField.getNullable(), tapAlterFieldAttributesEvent.getNullableChange().getAfter()
+                            && Objects.equals(originField.getNullable(), tapAlterFieldAttributesEvent.getNullableChange().getAfter())
                             && EmptyKit.isNotNull(tapAlterFieldAttributesEvent.getDefaultChange())
                             && Objects.equals(originField.getDefaultValue(), tapAlterFieldAttributesEvent.getDefaultChange().getAfter())
                             && EmptyKit.isNotNull(tapAlterFieldAttributesEvent.getCommentChange())
-                            && Objects.equals(originField.getComment(), tapAlterFieldAttributesEvent.getCommentChange().getAfter()))) {
+                            && Objects.equals(originField.getComment(), tapAlterFieldAttributesEvent.getCommentChange().getAfter())) {
                         continue;
                     }
                 }
