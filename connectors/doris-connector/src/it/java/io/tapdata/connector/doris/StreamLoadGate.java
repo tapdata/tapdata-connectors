@@ -25,6 +25,7 @@ final class StreamLoadGate implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService workers = Executors.newFixedThreadPool(10);
     private final Map<String, Integer> requests = new ConcurrentHashMap<>();
+    private final CountDownLatch firstRequest = new CountDownLatch(1);
     private final CountDownLatch arrived = new CountDownLatch(1);
     private final CountDownLatch merged = new CountDownLatch(1);
     private final CountDownLatch resume = new CountDownLatch(1);
@@ -70,6 +71,10 @@ final class StreamLoadGate implements AutoCloseable {
         return requests.getOrDefault(table, 0);
     }
 
+    boolean awaitFirstRequest() throws InterruptedException {
+        return firstRequest.await(45, TimeUnit.SECONDS);
+    }
+
     boolean awaitBlocked() throws InterruptedException {
         return arrived.await(capture ? 25 : 10, TimeUnit.SECONDS);
     }
@@ -98,6 +103,7 @@ final class StreamLoadGate implements AutoCloseable {
                 while (in.read(buf) != -1) { /* The connector must replay the PUT to Doris. */ }
             }
             int index = requests.merge(path[3], 1, Integer::sum);
+            if (path[3].equals(blockedTable) && index == 1) firstRequest.countDown();
             if (path[3].equals(blockedTable) && (blockedRequest == 0 || index == blockedRequest)) {
                 arrived.countDown();
                 if (!resume.await(45, TimeUnit.SECONDS)) {

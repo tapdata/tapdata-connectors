@@ -7,6 +7,7 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
+import io.tapdata.entity.event.ddl.table.TapCreateTableEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
@@ -133,6 +134,72 @@ public class DorisConnectorIT extends ConnectorIT {
     @Override
     protected void createTableIfNeeded() throws Exception {
         create(spec.getTableName());
+    }
+
+    @Test
+    @UnderTest(value = "createTableV2", requiresVerifier = true)
+    void should_round_trip_table_comment() throws Throwable {
+        String special = " 订单's \"note\" \\n\\'\n\t\r\b\0\032 ; -- /* */ %_ ";
+        checkTableComments(false, special, "尾部反斜杠\\");
+        checkTableComments(true, special, "尾部反斜杠\\");
+    }
+
+    @Test
+    @UnderTest(value = "createTableV2", requiresVerifier = true)
+    void should_preserve_empty_table_comments() throws Throwable {
+        checkTableComments(false, null, "", "   ", "  订单表  ", "OLAP");
+    }
+
+    private void checkTableComments(boolean noBackslashEscapes, String... comments) throws Throwable {
+        DataMap config = DataMap.create();
+        config.putAll(context.getConfig());
+        if (noBackslashEscapes) {
+            config.put("extParams", "&sessionVariables=sql_mode='NO_BACKSLASH_ESCAPES'");
+        }
+        ConnectorTestContext session = newContext(config, null);
+        prepareContext(session);
+        TapConnectorContext node = session.getNodeContext();
+        LinkedHashMap<String, String> replicas = new LinkedHashMap<>();
+        replicas.put("propKey", "replication_num");
+        replicas.put("propValue", "1");
+        node.getNodeConfig().put("tableProperties", Collections.singletonList(replicas));
+        if (sql == null) sql = dataSource().getConnection();
+        Map<String, String> expected = new LinkedHashMap<>();
+        session.getConnector().init(node);
+        try (Statement statement = sql.createStatement()) {
+            // Older Doris releases expose the engine name for a table with no COMMENT.
+            // Use a table created directly through JDBC as the independent control.
+            String defaultComment = null;
+            if (Arrays.stream(comments).anyMatch(value -> value == null || value.isEmpty())) {
+                String control = spec.getTableName() + "_no_comment";
+                create(control);
+                defaultComment = readTableComment(statement, control);
+            }
+            for (String comment : comments) {
+                String name = spec.getTableName() + "_comment_" + created.size();
+                TapTable table = schema(name);
+                table.setComment(comment);
+                assertFalse(session.getConnectorFunctions().getCreateTableV2Function()
+                        .createTable(node, new TapCreateTableEvent().table(table)).getTableExists());
+                created.add(name);
+                expected.put(name, comment == null || comment.isEmpty() ? defaultComment : comment);
+                assertEquals(expected.get(name), readTableComment(statement, name), name);
+            }
+            Map<String, String> actual = new HashMap<>();
+            session.getConnector().discoverSchema(node, new ArrayList<>(expected.keySet()), expected.size(),
+                    tables -> tables.forEach(table -> actual.put(table.getId(), table.getComment())));
+            assertEquals(expected, actual);
+        } finally {
+            session.getConnector().stop(node);
+        }
+    }
+
+    private static String readTableComment(Statement statement, String name) throws Exception {
+        try (ResultSet rows = statement.executeQuery("SELECT TABLE_COMMENT FROM information_schema.tables "
+                + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" + name + "'")) {
+            assertTrue(rows.next(), name);
+            return rows.getString(1);
+        }
     }
 
     private TapTable create(String name) throws Exception {
@@ -1302,6 +1369,11 @@ public class DorisConnectorIT extends ConnectorIT {
         Process child = builder.inheritIO().redirectInput(ProcessBuilder.Redirect.PIPE).start();
         try {
             new ObjectMapper().writeValue(child.getOutputStream(), context.getConfig());
+            // JVM startup and connector initialization precede the first PUT. Only then
+            // start the separate timeout for the merge or second request.
+            assertTrue(gate.awaitFirstRequest(), () -> child.isAlive()
+                    ? "Child did not send the first Stream Load"
+                    : "Child exited before the first Stream Load, exit code " + child.exitValue());
             if ("overlap".equals(mode) || "async".equals(mode)) {
                 assertTrue(gate.awaitMerged(), "Child did not send a merged Stream Load");
             } else {

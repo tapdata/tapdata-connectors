@@ -33,14 +33,20 @@ import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.apis.functions.connection.RetryOptions;
 import io.tapdata.pdk.apis.functions.connection.TableInfo;
 import io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.http.impl.client.CloseableHttpClient;
 
 import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -254,11 +260,100 @@ public class DorisConnector extends CommonDbConnector {
         String createTableSql = buildCreateTableSql(tapTable);
         try {
             tapLogger.info("Create table sql: [{}]", createTableSql);
-            dorisJdbcContext.execute(createTableSql);
+            if (StringUtils.isNotEmpty(tapTable.getComment())) {
+                executeCommentDdl(createTableSql, tapTable.getComment());
+            } else {
+                dorisJdbcContext.execute(createTableSql);
+            }
             return createTableOptions;
         } catch (Exception e) {
             exceptionCollector.collectWritePrivileges("createTable", Collections.emptyList(), e);
             throw new RuntimeException("Create Table " + tapTable.getId() + " Failed | Error: " + e.getMessage() + " | Sql: " + createTableSql, e);
+        }
+    }
+
+    private void executeCommentDdl(String sql, String comment) throws SQLException {
+        try (Connection connection = dorisJdbcContext.getConnection();
+             Statement statement = connection.createStatement()) {
+            String mode;
+            String version;
+            try (ResultSet result = statement.executeQuery("SELECT @@version_comment, @@sql_mode")) {
+                if (!result.next() || result.getString(2) == null) {
+                    throw new SQLException("Cannot determine Doris session settings for table comment");
+                }
+                version = result.getString(1);
+                mode = result.getString(2);
+            }
+            long originalMode = mode.contains("NO_BACKSLASH_ESCAPES")
+                    && StringUtils.containsAny(comment, "'\\\0\b\n\r\t\032") ? sqlModeMask(mode) : 0L;
+            if (originalMode != 0) {
+                setSqlMode(connection, originalMode & ~SqlMode.NO_BACKSLASH_ESCAPES.mask);
+            }
+            try {
+                executeWithCommentParser(statement, sql, version);
+                connection.commit();
+            } finally {
+                if (originalMode != 0) setSqlMode(connection, originalMode);
+            }
+        }
+    }
+
+    // Bit positions from Apache Doris SqlModeHelper. Composite modes are expanded by Doris.
+    private enum SqlMode {
+        DEFAULT(0), PIPES_AS_CONCAT(1), ANSI_QUOTES(2), IGNORE_SPACE(3), NOT_USED(4),
+        ONLY_FULL_GROUP_BY(5), NO_UNSIGNED_SUBTRACTION(6), NO_DIR_IN_CREATE(7),
+        ANSI(18), NO_AUTO_VALUE_ON_ZERO(19), NO_BACKSLASH_ESCAPES(20), STRICT_TRANS_TABLES(21),
+        STRICT_ALL_TABLES(22), NO_ZERO_IN_DATE(23), NO_ZERO_DATE(24), INVALID_DATES(25),
+        ERROR_FOR_DIVISION_BY_ZERO(26), TRADITIONAL(27), HIGH_NOT_PRECEDENCE(29),
+        NO_ENGINE_SUBSTITUTION(30), PAD_CHAR_TO_FULL_LENGTH(31), TIME_TRUNCATE_FRACTIONAL(32),
+        REAL_AS_FLOAT(34);
+
+        private final long mask;
+
+        SqlMode(int bit) {
+            this.mask = 1L << bit;
+        }
+    }
+
+    static long sqlModeMask(String mode) throws SQLException {
+        long mask = 0;
+        try {
+            for (String name : mode.split(",")) {
+                mask |= SqlMode.valueOf(name.trim()).mask;
+            }
+        } catch (IllegalArgumentException e) {
+            throw new SQLException("Unrecognized Doris SQL mode, cannot safely restore the session", e);
+        }
+        return mask;
+    }
+
+    private void setSqlMode(Connection connection, long mode) throws SQLException {
+        // Connector/J 8.0.33 binds strings as hex under NO_BACKSLASH_ESCAPES.
+        // Doris 2.1 rejects hex in SET but accepts the numeric mode mask.
+        try (PreparedStatement statement = connection.prepareStatement("SET SESSION sql_mode = ?")) {
+            statement.setLong(1, mode);
+            statement.execute();
+        }
+    }
+
+    // Doris 2.1.0's Nereids parser silently drops table comments (apache/doris#31869).
+    // Restore the original planner before returning the DDL connection to the pool.
+    private void executeWithCommentParser(Statement statement, String sql, String version) throws SQLException {
+        boolean switchPlanner = false;
+        if (version != null && version.matches(".*\\bdoris-2\\.1\\.0\\b.*")) {
+            try (ResultSet result = statement.executeQuery("SELECT @@enable_nereids_planner")) {
+                switchPlanner = result.next() && result.getBoolean(1);
+            }
+        }
+        if (!switchPlanner) {
+            statement.execute(sql);
+            return;
+        }
+        statement.execute("SET SESSION enable_nereids_planner = false");
+        try {
+            statement.execute(sql);
+        } finally {
+            statement.execute("SET SESSION enable_nereids_planner = true");
         }
     }
 
@@ -300,7 +395,14 @@ public class DorisConnector extends CommonDbConnector {
         } else {
             stringBuilder.append(String.join("`,`", primaryKeys));
         }
-        stringBuilder.append("`) DISTRIBUTED BY HASH(`");
+        stringBuilder.append("`)");
+        String comment = tapTable.getComment();
+        if (EmptyKit.isNotEmpty(comment)) {
+            stringBuilder.append(" COMMENT '").append(comment.replace("\\", "\\\\").replace("'", "\\'")
+                    .replace("\0", "\\0").replace("\b", "\\b").replace("\n", "\\n")
+                    .replace("\r", "\\r").replace("\t", "\\t").replace("\032", "\\Z")).append("'");
+        }
+        stringBuilder.append(" DISTRIBUTED BY HASH(`");
         //generate distributed key
         if (EmptyKit.isEmpty(dorisConfig.getDistributedKey(tapTable.getId()))) {
             if (EmptyKit.isEmpty(primaryKeys)) {
@@ -323,11 +425,12 @@ public class DorisConnector extends CommonDbConnector {
         return stringBuilder.toString();
     }
 
-//    @Override
-
     @Override
     protected void singleThreadDiscoverSchema(List<DataMap> subList, Consumer<List<TapTable>> consumer) throws SQLException {
-        List<TapTable> tapTableList = dorisJdbcContext.queryTablesDesc(subList.stream().map(v -> v.getString("tableName")).collect(Collectors.toList()));
+        Map<String, String> comments = new LinkedHashMap<>();
+        subList.forEach(row -> comments.put(row.getString("tableName"), row.getString("tableComment")));
+        List<TapTable> tapTableList = dorisJdbcContext.queryTablesDesc(new ArrayList<>(comments.keySet()));
+        tapTableList.forEach(table -> table.setComment(comments.get(table.getId())));
         syncSchemaSubmit(tapTableList, consumer);
     }
 
