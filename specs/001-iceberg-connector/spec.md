@@ -779,7 +779,7 @@ spec.json 声明 configOptions.capabilities 必须包含 { "id": "flush_offset_c
 | 事件 | 处理 |
 | --- | --- |
 | `TapInsertRecordEvent` | 取 after 镜像写一行 |
-| `TapUpdateRecordEvent` | 主键未变更：V2/V3 取 after 镜像写一行 + 一次按主键删除，V1 取 after 镜像写一行并标记 `U`。若携带 before 镜像且主键值变更：V2/V3 拆为按旧主键删除 + 按新主键写入；V1 拆为旧主键 `D`（before 镜像）+ 新主键 `I`（after 镜像）两行 |
+| `TapUpdateRecordEvent` | 先合并 before 与 after（以 after 为准），以下 after 指合并结果。主键未变更：V2/V3 取 after 镜像写一行 + 一次按主键删除，V1 取 after 镜像写一行并标记 `U`。若携带 before 镜像且主键值变更：V2/V3 拆为按旧主键删除 + 按新主键写入；V1 拆为旧主键 `D`（before 镜像）+ 新主键 `I`（after 镜像）两行 |
 | `TapDeleteRecordEvent` | V2/V3：从 before 镜像提取全部主键列写一次 equality delete；V1：取完整 before 镜像写一行，标记 `D` |
 | `TapCreateTableEvent` | 建库（如需）+ 建表（§11.1） |
 | `TapDropTableEvent` | 删表。删之前必须先完成该表所有未决提交（§9.5），删后清理该表缓存与提交状态 |
@@ -792,7 +792,7 @@ spec.json 声明 configOptions.capabilities 必须包含 { "id": "flush_offset_c
 1. 一个批次只能属于同一张物理表（否则 `ICEBERG_BATCH_INVALID`）。
 2. 一个批次不能同时含初始同步事件和 CDC 事件，且 `syncStage` 必须为 `INITIAL_SYNC` 或 `CDC`（以 `TapRecordEvent` info 里的 `INFO_KEY_SYNC_STAGE` 判定，否则 `ICEBERG_BATCH_INVALID`）。
 3. CDC 事件 `info` 必须携带非空 `nodeIds`（`nodeIds[0]` 为 `sourceLane`）；若携带 `streamOffset`，则 `sourceTime` 必须为 `Long` 且 `flushOffsetCallback` 已绑定；心跳缺少 `info`、`syncStage` 或 `streamOffset`，以及处于全量阶段时直接忽略。带位点的 CDC 心跳缺少 `nodeIds`、`Long sourceTime` 或回调绑定时抛 `ICEBERG_OFFSET_MISSING`。
-4. 镜像完整：`TapUpdateRecordEvent` 必须有 after 镜像；V1 的 `TapDeleteRecordEvent` 必须有完整 before 镜像；V2/V3 的 `TapDeleteRecordEvent` 的 before 镜像必须包含全部主键列；缺失抛 `ICEBERG_IMAGE_MISSING`。
+4. 镜像完整：`TapUpdateRecordEvent` 必须有 after 镜像。按列用 `after` 覆盖 `before`，显式 NULL 生效。合并后必须包含所有非系统列（含可空列），否则在写入前以 `ICEBERG_IMAGE_MISSING` 拒绝整批。V1 的 `TapDeleteRecordEvent` 必须有完整 before 镜像；V2/V3 的 `TapDeleteRecordEvent` 的 before 镜像必须包含全部主键列；缺失抛 `ICEBERG_IMAGE_MISSING`。
 5. 主键：取目标表 `identifier-field-ids`；没有则取连接配置里该表的主键字段列表；都没有抛 `ICEBERG_PRIMARY_KEY_MISSING`，若主键列为浮点型或复合嵌套类型抛 `ICEBERG_PRIMARY_KEY_INVALID`。初始同步阶段同样校验主键（用于建表登记 `identifier-field-ids` 及在启动期提前拦截缺主键，见 FR-025）。
 6. 写入 schema 与目标表 schema 兼容（`TypeUtil.validateWriteSchema`，不兼容抛 `ICEBERG_BATCH_INVALID`）。
 

@@ -7,6 +7,8 @@ import io.tapdata.connector.iceberg.commit.CommitStateStore;
 import io.tapdata.connector.iceberg.commit.MicroBatchCoordinator;
 import io.tapdata.connector.iceberg.commit.TableCommitter;
 import io.tapdata.connector.iceberg.config.IcebergConfig;
+import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
+import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.schema.TapTable;
 import org.apache.iceberg.PartitionSpec;
@@ -19,14 +21,69 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CdcUpsertTest {
+
+    @Test
+    void partialUpdatesPreserveOmittedColumnsButAllowExplicitNull(@TempDir Path dir) throws Exception {
+        for (int version : List.of(1, 2, 3)) {
+            CatalogHandle catalog = TestFixtures.newLocalHadoopCatalog(dir, "db");
+            String name = "partial_v" + version;
+            TapTable tapTable = TestFixtures.simpleTapTable(name);
+            Schema schema = new Schema(List.of(
+                    Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "name", Types.StringType.get())), Set.of(1));
+            Table table = TestFixtures.createTableWithVersion(
+                    catalog, "db", name, schema, PartitionSpec.unpartitioned(), version, Map.of());
+            CommitStateStore store = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            String user = store.commitUser();
+            List<Object> callbacks = new ArrayList<>();
+            IcebergService service = new IcebergService(
+                    TestFixtures.newTestConfig(dir, "db", 1, 60_000), catalog, store,
+                    new TableCommitter(new CommitPlanner(user), user),
+                    new MicroBatchCoordinator(1, 60_000), callbacks::add, null);
+            try {
+                Map<String, Object> before = Map.of("id", 1L, "name", "Alice");
+                Map<String, Object> clear = new HashMap<>();
+                clear.put("name", null);
+                service.writeRecords(null, List.of(
+                        TestFixtures.cdcUpdate(name, before, Map.of("id", 1L), "s", "1", 1L),
+                        TestFixtures.cdcUpdate(name, Map.of("id", 2L, "name", "Bob"), clear, "s", "2", 2L),
+                        TestFixtures.cdcUpdate(name, Map.of("id", 3L, "name", "Eve"),
+                                Map.of("id", 4L), "s", "3", 3L)), tapTable);
+                Map<Long, Object> values = new HashMap<>();
+                for (Record row : TestFixtures.readAllRows(table)) {
+                    values.put((Long) row.getField("id"), row.getField("name"));
+                }
+                assertEquals("Alice", values.get(1L));
+                assertTrue(values.containsKey(2L));
+                assertNull(values.get(2L));
+                assertEquals("Eve", values.get(4L));
+                assertEquals(3, callbacks.size());
+
+                long snapshot = table.currentSnapshot().snapshotId();
+                var failure = assertThrows(IcebergConnectorException.class, () -> service.writeRecords(null,
+                        List.of(TestFixtures.cdcInsert(name, before, "s", "4", 4L),
+                                TestFixtures.cdcUpdate(name, Map.of("id", 1L),
+                                        Map.of("id", 1L), "s", "5", 5L)), tapTable));
+                assertEquals(IcebergErrorCode.ICEBERG_IMAGE_MISSING, failure.getErrorCode());
+                table.refresh();
+                assertEquals(snapshot, table.currentSnapshot().snapshotId());
+                assertEquals(3, callbacks.size());
+            } finally {
+                service.stop();
+            }
+        }
+    }
 
     @Test
     void upsertsAcrossV2AndV3HandlesDeleteReinsertAndPkModification(@TempDir Path tempDir)

@@ -92,6 +92,7 @@ public final class WriteAdmissionValidator {
         PrimaryKeyResolution pkRes = resolveAndValidatePrimaryKeys(tableHandle, tapTable);
         validateWriteSchemaCompatibility(tapTable, tableHandle, formatVersion);
 
+        Set<String> systemColumns = OperationMarkerColumn.systemColumns(config.getWriteOptions(), formatVersion);
         Boolean isCdc = null;
         Set<String> sourceLanes = new LinkedHashSet<>();
 
@@ -153,12 +154,25 @@ public final class WriteAdmissionValidator {
                             "TapInsertRecordEvent missing after image");
                 }
             } else if (event instanceof TapUpdateRecordEvent) {
-                if (((TapUpdateRecordEvent) event).getAfter() == null) {
+                TapUpdateRecordEvent update = (TapUpdateRecordEvent) event;
+                Map<String, Object> after = update.getAfter();
+                Map<String, Object> before = update.getBefore();
+                if (after == null) {
                     throw rejectBatch(
                             tableHandle.id(),
                             events.size(),
                             IcebergErrorCode.ICEBERG_IMAGE_MISSING,
                             "TapUpdateRecordEvent missing after image");
+                }
+                // An omitted nullable field is unknown. Only an explicit mapping can mean SQL NULL.
+                for (Types.NestedField field : tableHandle.schema().columns()) {
+                    String name = field.name();
+                    if (!systemColumns.contains(name) && !after.containsKey(name)
+                            && (before == null || !before.containsKey(name))) {
+                        throw rejectBatch(
+                                tableHandle.id(), events.size(), IcebergErrorCode.ICEBERG_IMAGE_MISSING,
+                                "Update column '" + name + "' missing from both before and after images");
+                    }
                 }
             } else if (event instanceof TapDeleteRecordEvent) {
                 Map<String, Object> before = ((TapDeleteRecordEvent) event).getBefore();

@@ -12,6 +12,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.Record;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -52,6 +53,19 @@ public final class EventRecordWriter {
         this.v1SysCols = v1SysCols;
     }
 
+    private static Map<String, Object> updateImage(TapUpdateRecordEvent update) {
+        Map<String, Object> after = update.getAfter();
+        Map<String, Object> before = update.getBefore();
+        if (before == null || after.keySet().containsAll(before.keySet())) {
+            return after;
+        }
+        // Keep the input event intact. Explicit nulls in after must replace old values too.
+        // https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/Map.html#putAll(java.util.Map)
+        Map<String, Object> merged = new HashMap<>(before);
+        merged.putAll(after);
+        return merged;
+    }
+
     /** Appends the {@code after} image of an INITIAL_SYNC event. */
     public void writeInitial(TapRecordEvent event, WriteStrategy strategy, Counts counts)
             throws IOException {
@@ -59,7 +73,7 @@ public final class EventRecordWriter {
         if (event instanceof TapInsertRecordEvent) {
             after = ((TapInsertRecordEvent) event).getAfter();
         } else if (event instanceof TapUpdateRecordEvent) {
-            after = ((TapUpdateRecordEvent) event).getAfter();
+            after = updateImage((TapUpdateRecordEvent) event);
         } else {
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_BATCH_INVALID,
@@ -95,7 +109,7 @@ public final class EventRecordWriter {
         } else if (event instanceof TapUpdateRecordEvent) {
             TapUpdateRecordEvent upd = (TapUpdateRecordEvent) event;
             Map<String, Object> before = upd.getBefore();
-            Map<String, Object> after = upd.getAfter();
+            Map<String, Object> after = updateImage(upd);
             if (rowMapper.isPrimaryKeyChanged(tableHandle, primaryKeyNames, before, after)) {
                 Record deleteRow = rowMapper.toRecord(tableHandle, before, v1SysCols);
                 strategy.write(WriteEnvelope.delete(deleteRow, null));
@@ -149,7 +163,7 @@ public final class EventRecordWriter {
         } else if (event instanceof TapUpdateRecordEvent) {
             TapUpdateRecordEvent upd = (TapUpdateRecordEvent) event;
             Map<String, Object> before = upd.getBefore();
-            Map<String, Object> after = upd.getAfter();
+            Map<String, Object> after = updateImage(upd);
             if (rowMapper.isPrimaryKeyChanged(tableHandle, primaryKeyNames, before, after)) {
                 strategy.write(
                         WriteEnvelope.delete(

@@ -148,7 +148,7 @@ WHERE rn = 1 AND _tapdata_op <> 'D';
 1. **必须定期运行外部表维护（特别是 V2/V3 持续 CDC）**：本连接器采用 merge-on-read 写入 Equality Delete，高频更新会产生大量小文件与删除文件，长期不维护会拖慢下游查询。请使用 Spark、Flink 或 Apache Amoro 定期执行 Compaction、Snapshot 过期与孤儿文件清理（V3 还可将历史 Equality Delete 压缩为 Deletion Vector）。
 2. **初始同步不覆盖已有主键**：初始同步阶段采用纯追加写；重新全量同步前请先清表（`CLEAR TABLE`）或删表，否则会产生重复主键。
 3. **写 Schema 兼容性严格校验**：写入已有表前连接器会按字段名比对源表与目标表的类型兼容性（允许合法提升如 `INT -> LONG`、`FLOAT -> DOUBLE`），若存在不兼容类型（如源 `VARCHAR` 写目标 `INT`）或缺失必填列，任务会在写入前报 `ICEBERG_BATCH_INVALID` 并粘性失败。
-4. **未提供 `before` 镜像时的主键修改限制**：若源端 `UPDATE` 事件修改了主键值但未携带 `before` 镜像，连接器无法识别旧主键，会导致目标表遗留旧主键行（V2/V3）或缺少旧主键 `D` 记录（V1）。请确保源端 CDC 开启完整前镜像（如 MySQL `binlog_row_image=FULL`、PostgreSQL `REPLICA IDENTITY FULL`）。
+4. **未提供 `before` 镜像时的主键修改限制**：若源端 `UPDATE` 事件修改了主键值但未携带 `before` 镜像，连接器无法识别旧主键，会导致目标表遗留旧主键行（V2/V3）或缺少旧主键 `D` 记录（V1）。请确保源端 CDC 开启完整前镜像（如 MySQL `binlog_row_image=FULL`、PostgreSQL `REPLICA IDENTITY FULL`）。 更新时，`after` 中未提供的列沿用 `before` 中的值，显式 NULL 会清空该列。如果任一非系统列在两份镜像中均缺失，则整批写入失败（`ICEBERG_IMAGE_MISSING`）。
 5. **对象存储上 `HadoopCatalog` 仅支持单写者**：`HadoopCatalog` 依赖原子重命名，在 S3 等对象存储上不具备多写者并发安全保证；多任务并发写同一表请使用 `HiveCatalog`。
 6. **AWS S3 与 MinIO 的 `pathStyleAccess` 差异**：`pathStyleAccess` 默认为 `true` 以开箱适配 MinIO 等自建对象存储；连接标准 AWS S3 虚拟主机风格端点时请手动设为 `false`。
 7. **新建表时间戳纳秒截断与时区注意**：连接器新建表时统一映射为微秒精度（`timestamp` / `timestamptz`），亚微秒部分会被截断；已存在的 V3 `timestamp_ns` / `timestamptz_ns` 列会保留纳秒精度。在非 UTC 时区部署同步无时区 `DATETIME` 列时，建议上线前先核对一次端到端时区结果。
