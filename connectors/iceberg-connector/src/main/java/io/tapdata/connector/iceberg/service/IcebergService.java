@@ -170,8 +170,8 @@ public class IcebergService {
     }
 
     public void stop() throws Exception {
-        shutdownTimedCommitScheduler();
         if (stopController == null) {
+            shutdownTimedCommitScheduler();
             if (sessions != null) {
                 sessions.abortAllQuietly();
             }
@@ -184,7 +184,10 @@ public class IcebergService {
             return;
         }
         stopController.executeStop(
-                () -> sessions.flushAllOpenTables(CommitTrigger.FINAL, callbackDispatcher),
+                () -> {
+                    shutdownTimedCommitScheduler();
+                    sessions.flushAllOpenTables(CommitTrigger.FINAL, callbackDispatcher);
+                },
                 sessions::abortAllQuietly,
                 () -> {
                     if (commitCoordinator != null) {

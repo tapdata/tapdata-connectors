@@ -2,6 +2,7 @@ package io.tapdata.connector.iceberg.exception;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -47,6 +48,30 @@ public final class SecretRedactor {
             result = result.replace(secret, REDACTED);
         }
         return redactStatic(result);
+    }
+
+    // printStackTrace includes causes and suppressed failures. Copy without mutating shared errors.
+    // https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/lang/Throwable.html#printStackTrace()
+    Throwable sanitizedCause(Throwable failure) {
+        return copy(failure, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private Throwable copy(Throwable failure, Set<Throwable> seen) {
+        if (failure == null || seen.size() >= 64 || !seen.add(failure)) {
+            return null;
+        }
+        String message = failure.getMessage();
+        Throwable safe = new Exception(failure.getClass().getName()
+                + (message == null ? "" : ": " + redact(message)));
+        safe.setStackTrace(failure.getStackTrace());
+        safe.initCause(copy(failure.getCause(), seen));
+        for (Throwable suppressed : failure.getSuppressed()) {
+            Throwable nested = copy(suppressed, seen);
+            if (nested != null) {
+                safe.addSuppressed(nested);
+            }
+        }
+        return safe;
     }
 
     public static String redactStatic(String message) {

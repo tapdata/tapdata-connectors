@@ -33,10 +33,58 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StopTest {
+
+    @Test
+    void cleanupSharesFinalCommitDeadlineEvenIfCloseIgnoresInterrupts() throws Exception {
+        StopController controller = new StopController(1, null);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        long start = System.nanoTime();
+        try {
+            IcebergConnectorException failure = assertThrows(IcebergConnectorException.class,
+                    () -> controller.executeStop(() -> Thread.sleep(600), null, null, () -> {
+                        try {
+                            release.await(3, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            release.await(3, TimeUnit.SECONDS);
+                        } finally {
+                            closed.countDown();
+                        }
+                    }));
+            assertEquals(IcebergErrorCode.ICEBERG_STOP_FAILED, failure.getErrorCode());
+            assertTrue(failure.getMessage().contains("timed out"));
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 1500);
+        } finally {
+            release.countDown();
+        }
+        assertTrue(closed.await(2, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void cleanupContinuesAfterFailureAndRedactsSuppressedErrors() {
+        StopController controller = new StopController(2, null);
+        List<String> calls = new ArrayList<>();
+        IcebergConnectorException failure = assertThrows(IcebergConnectorException.class,
+                () -> controller.executeStop(null,
+                        () -> calls.add("writers"),
+                        () -> {
+                            calls.add("committer");
+                            throw new IllegalStateException("password=fake-value");
+                        },
+                        () -> {
+                            calls.add("catalog");
+                            throw new IllegalStateException("token=fake-value");
+                        }));
+        assertEquals(List.of("committer", "writers", "catalog"), calls);
+        assertEquals(1, failure.getCause().getSuppressed().length);
+        assertFalse(failure.getCause().getMessage().contains("fake-value"));
+        assertFalse(failure.getCause().getSuppressed()[0].getMessage().contains("fake-value"));
+    }
 
     @Test
     void stopFlushesUncommittedDataConfirmsOffsetAndClosesCatalog(@TempDir Path tempDir)
@@ -102,14 +150,14 @@ class StopTest {
 
     @Test
     void stopFailsWhenFinalCommitExceedsStopTimeoutSeconds(@TempDir Path tempDir) throws Exception {
-        AtomicBoolean catalogClosed = new AtomicBoolean(false);
+        CountDownLatch catalogClosed = new CountDownLatch(1);
         CatalogHandle base = TestFixtures.newLocalHadoopCatalog(tempDir, "db");
         CatalogHandle trackedCatalog =
                 new CatalogHandle(
                         base.catalog(),
                         base.namespaces(),
                         () -> {
-                            catalogClosed.set(true);
+                            catalogClosed.countDown();
                             base.close();
                         });
 
@@ -165,7 +213,7 @@ class StopTest {
 
         assertEquals(IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN, ex.getErrorCode());
         assertTrue(elapsedMs < 5000, "Stop must time out around stopTimeoutSeconds=1s, elapsed=" + elapsedMs);
-        assertTrue(catalogClosed.get(), "CatalogHandle must still be closed even when stop times out");
+        assertTrue(catalogClosed.await(2, TimeUnit.SECONDS), "CatalogHandle must still be closed even when stop times out");
     }
 
     private static Table createV2Table(CatalogHandle catalog, IcebergConfig config, TapTable tapTable) {

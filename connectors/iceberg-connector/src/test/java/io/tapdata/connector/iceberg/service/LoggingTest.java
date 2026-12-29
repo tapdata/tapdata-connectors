@@ -22,6 +22,8 @@ import org.apache.iceberg.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -200,9 +202,11 @@ class LoggingTest {
                 new TableCommitter(new CommitPlanner(user3), user3) {
                     @Override
                     public CommitOutcome commit(TableHandle tableHandle, CommitUnit unit) {
-                        return CommitOutcome.failed(
-                                new RuntimeException(
-                                        "S3 auth failed accessKey=" + ACCESS_KEY + " secretKey=" + SECRET_KEY));
+                        RuntimeException cause = new RuntimeException("upstream " + SECRET_KEY);
+                        RuntimeException failure = new RuntimeException("S3 auth failed accessKey=" + ACCESS_KEY, cause);
+                        failure.addSuppressed(new RuntimeException("cleanup " + ACCESS_KEY));
+                        cause.addSuppressed(failure);
+                        return CommitOutcome.failed(failure);
                     }
                 };
         IcebergService failSvc =
@@ -224,6 +228,12 @@ class LoggingTest {
                                         tapTable));
         assertFalse(commitEx.getMessage().contains(ACCESS_KEY), "Exception must redact accessKey");
         assertFalse(commitEx.getMessage().contains(SECRET_KEY), "Exception must redact secretKey");
+        StringWriter trace = new StringWriter();
+        commitEx.printStackTrace(new PrintWriter(trace));
+        assertFalse(trace.toString().contains(ACCESS_KEY));
+        assertFalse(trace.toString().contains(SECRET_KEY));
+        assertTrue(trace.toString().contains("upstream ***"));
+        assertTrue(trace.toString().contains("cleanup ***"));
         failSvc.stop();
 
         // Verify all 4 event types and required fields

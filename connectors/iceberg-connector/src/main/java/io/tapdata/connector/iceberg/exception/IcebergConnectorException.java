@@ -15,8 +15,7 @@ public class IcebergConnectorException extends RuntimeException {
     }
 
     public IcebergConnectorException(IcebergErrorCode errorCode, String message, Throwable cause) {
-        super(formatMessage(errorCode, message), cause);
-        this.errorCode = Objects.requireNonNull(errorCode, "errorCode");
+        this(errorCode, message, cause, SecretRedactor.empty());
     }
 
     public IcebergConnectorException(
@@ -24,7 +23,8 @@ public class IcebergConnectorException extends RuntimeException {
             String message,
             Throwable cause,
             SecretRedactor redactor) {
-        super(formatMessage(errorCode, redactor == null ? message : redactor.redact(message)), cause);
+        super(formatMessage(errorCode, redactor == null ? message : redactor.redact(message)),
+                (redactor == null ? SecretRedactor.empty() : redactor).sanitizedCause(cause));
         this.errorCode = Objects.requireNonNull(errorCode, "errorCode");
     }
 

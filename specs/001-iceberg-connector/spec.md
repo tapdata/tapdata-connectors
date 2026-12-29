@@ -948,7 +948,7 @@ SELECT * FROM (
 
 #### 9.6 停止
 
-`onStop` 时：停止接收新事件 → 对每张有未提交数据的表执行一次最终提交（§9.3）→ 关闭所有打开的写入器、`CatalogHandle` 与文件系统客户端。最终提交失败时任务停止失败，`pending` 留给下次启动的 R3 清理。停止有总超时 `stopTimeoutSeconds`（默认 180），不可重置，超时即失败返回。
+`onStop` 时：停止接收新事件 → 对每张有未提交数据的表执行一次最终提交（§9.3）→ 关闭所有打开的写入器、`CatalogHandle` 与文件系统客户端。最终提交失败时任务停止失败，`pending` 留给下次启动的 R3 清理。停止有总超时 `stopTimeoutSeconds`（默认 180），不可重置，涵盖停止定时调度、最终提交及全部清理。超时即中断停止线程并失败返回。提交未确认时报 `ICEBERG_COMMIT_OUTCOME_UNKNOWN`，已提交但清理超时或失败时报 `ICEBERG_STOP_FAILED`。不响应中断的资源可能在返回后才完成关闭。
 
 ### 10. Catalog 层
 

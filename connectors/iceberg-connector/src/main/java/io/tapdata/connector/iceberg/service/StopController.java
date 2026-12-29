@@ -5,21 +5,19 @@ import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import io.tapdata.connector.iceberg.exception.SecretRedactor;
 
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Coordinates graceful connector shutdown within a single non-resettable {@code stopTimeoutSeconds}
- * budget (Spec FR-025).
+ * budget (Spec FR-017).
  *
  * <ol>
  *   <li>Stops accepting new ingress events immediately</li>
  *   <li>Flushes final commits across all open tables bounded by {@code stopTimeoutSeconds}</li>
- *   <li>Always closes writers, commit executor, and catalog handle</li>
+ *   <li>Runs cleanup under the same deadline, even when the final commit fails</li>
  * </ol>
  */
 public class StopController {
@@ -59,98 +57,47 @@ public class StopController {
             Runnable shutdownCommitterAction,
             AutoCloseable catalogHandle)
             throws Exception {
+        long started = System.nanoTime();
         stopping.set(true);
-
-        Exception stopFailure = null;
-        ExecutorService stopExecutor =
-                Executors.newSingleThreadExecutor(
-                        r -> {
-                            Thread t = new Thread(r, "iceberg-stop-controller");
-                            t.setDaemon(true);
-                            return t;
-                        });
+        AtomicBoolean committed = new AtomicBoolean(false);
+        FutureTask<Void> stop = new FutureTask<>(() -> {
+            // Close in reverse order and preserve subsequent failures as suppressed exceptions.
+            // https://docs.oracle.com/javase/tutorial/essential/exceptions/tryResourceClose.html
+            try (catalogHandle;
+                    AutoCloseable writers = closeWritersAction == null ? null : closeWritersAction::run;
+                    AutoCloseable committer = shutdownCommitterAction == null ? null : shutdownCommitterAction::run) {
+                if (finalCommitAction != null) {
+                    finalCommitAction.run();
+                }
+                committed.set(true);
+            }
+            return null;
+        });
+        Thread worker = new Thread(stop, "iceberg-stop-controller");
+        worker.setDaemon(true);
+        worker.start();
         try {
-            if (finalCommitAction != null) {
-                Future<?> future =
-                        stopExecutor.submit(
-                                () -> {
-                                    finalCommitAction.run();
-                                    return null;
-                                });
-                try {
-                    future.get(stopTimeoutSeconds, TimeUnit.SECONDS);
-                } catch (TimeoutException e) {
-                    future.cancel(true);
-                    stopFailure =
-                            new IcebergConnectorException(
-                                    IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN,
-                                    "Final commit during stop timed out after "
-                                            + stopTimeoutSeconds
-                                            + "s",
-                                    e,
-                                    redactor);
-                } catch (InterruptedException e) {
-                    future.cancel(true);
-                    Thread.currentThread().interrupt();
-                    stopFailure =
-                            new IcebergConnectorException(
-                                    IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN,
-                                    "Interrupted while waiting for final commit during stop",
-                                    e,
-                                    redactor);
-                } catch (ExecutionException e) {
-                    Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    if (cause instanceof Exception) {
-                        stopFailure = (Exception) cause;
-                    } else {
-                        stopFailure =
-                                new IcebergConnectorException(
-                                        IcebergErrorCode.ICEBERG_COMMIT_FAILED,
-                                        "Final commit during stop failed: " + cause.getMessage(),
-                                        cause,
-                                        redactor);
-                    }
-                }
+            // https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/FutureTask.html#get(long,java.util.concurrent.TimeUnit)
+            long remaining = TimeUnit.SECONDS.toNanos(stopTimeoutSeconds) - (System.nanoTime() - started);
+            stop.get(remaining, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException | InterruptedException e) {
+            // Interrupt the worker rather than racing its cleanup on the caller thread.
+            boolean cleanup = committed.get();
+            worker.interrupt();
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
             }
-        } finally {
-            stopExecutor.shutdownNow();
-            if (shutdownCommitterAction != null) {
-                try {
-                    shutdownCommitterAction.run();
-                } catch (Exception e) {
-                    if (stopFailure == null) {
-                        stopFailure = e;
-                    } else {
-                        stopFailure.addSuppressed(e);
-                    }
-                }
-            }
-            if (closeWritersAction != null) {
-                try {
-                    closeWritersAction.run();
-                } catch (Exception e) {
-                    if (stopFailure == null) {
-                        stopFailure = e;
-                    } else {
-                        stopFailure.addSuppressed(e);
-                    }
-                }
-            }
-            if (catalogHandle != null) {
-                try {
-                    catalogHandle.close();
-                } catch (Exception e) {
-                    if (stopFailure == null) {
-                        stopFailure = e;
-                    } else {
-                        stopFailure.addSuppressed(e);
-                    }
-                }
-            }
-        }
-
-        if (stopFailure != null) {
-            throw stopFailure;
+            String reason = e instanceof TimeoutException
+                    ? "timed out after " + stopTimeoutSeconds + "s" : "was interrupted";
+            throw new IcebergConnectorException(
+                    cleanup ? IcebergErrorCode.ICEBERG_STOP_FAILED : IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN,
+                    (cleanup ? "Resource cleanup" : "Final commit") + " during stop " + reason, e, redactor);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            IcebergErrorCode code = cause instanceof IcebergConnectorException connectorFailure
+                    ? connectorFailure.getErrorCode()
+                    : committed.get() ? IcebergErrorCode.ICEBERG_STOP_FAILED : IcebergErrorCode.ICEBERG_COMMIT_FAILED;
+            throw new IcebergConnectorException(code, cause.getMessage(), cause, redactor);
         }
     }
 }

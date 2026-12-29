@@ -24,6 +24,7 @@
 | `ICEBERG_WRITE_FAILED` | 写数据文件或删除文件失败 | 运行中 |
 | `ICEBERG_COMMIT_FAILED` | 提交被明确拒绝 | 运行中 |
 | `ICEBERG_COMMIT_OUTCOME_UNKNOWN` | 提交结果未知（含等待超时） | 运行中 |
+| `ICEBERG_STOP_FAILED` | 最终提交完成后，资源清理失败或超出停止总预算 | 停止时 |
 | `ICEBERG_OFFSET_CALLBACK_FAILED` | 位点回调失败 | 运行中 |
 | `ICEBERG_STATE_CORRUPTED` | 连接器状态无法解析、版本不匹配、提交者变化或序号倒退 | 启动、运行中 |
 
