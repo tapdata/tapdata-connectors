@@ -1,12 +1,9 @@
 package io.tapdata.connector.iceberg.write;
 
-import io.tapdata.connector.iceberg.commit.OffsetReplayFilter;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import io.tapdata.connector.iceberg.record.RowMapper;
-import io.tapdata.connector.iceberg.schema.WriteAdmissionValidator;
 import io.tapdata.connector.iceberg.table.TableHandle;
-import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
@@ -27,7 +24,6 @@ public final class EventRecordWriter {
     /** Outcome of {@link #writeCdc} for a single event. */
     public enum CdcResult {
         WRITTEN,
-        REPLAY_SKIPPED,
         ROLL_REQUIRED
     }
 
@@ -82,20 +78,13 @@ public final class EventRecordWriter {
             TapRecordEvent event,
             WriteStrategy strategy,
             Set<String> primaryKeyNames,
-            OffsetReplayFilter replayFilter,
             Counts counts)
             throws IOException {
+        // FR-016: a source offset may span multiple events, tables and commits.
+        // Replay all V1 rows in arrival order, including the final delete.
         if (rowLevelUpsert) {
             writeCdcV2V3(event, strategy, primaryKeyNames, counts);
             return CdcResult.WRITTEN;
-        }
-        Map<String, Object> info = event.getInfo();
-        String lane =
-                WriteAdmissionValidator.extractFirstSourceLane(
-                        info.get(TapCallbackOffset.KEY_NODE_IDS));
-        Object streamOffset = info.get(TapCallbackOffset.KEY_STREAM_OFFSET);
-        if (replayFilter != null && replayFilter.alreadyCommitted(lane, streamOffset)) {
-            return CdcResult.REPLAY_SKIPPED;
         }
         if (event instanceof TapInsertRecordEvent) {
             Record row =

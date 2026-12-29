@@ -70,15 +70,15 @@ class V1CdcTest {
 
             service.writeRecords(null, List.of(
                     TestFixtures.cdcInsert("t", Map.of("id", 2L), "lane", "2", 2L),
-                    TestFixtures.cdcInsert("t", Map.of("id", 3L), "lane", "3", 3L)), tapTable);
+                    TestFixtures.cdcInsert("t", Map.of("id", 3L), "lane", "2", 3L)), tapTable);
             assertEquals(1, coordinator.captureCommitTarget(TableIdentifier.of("db", "t")).getBufferedRecords());
             assertEquals(List.of("1"), seen);
             service.writeRecords(null, List.of(TestFixtures.initialInsert("t", Map.of("id", 4L))), tapTable);
-            assertEquals(List.of("1", "2", "3"), seen);
+            assertEquals(List.of("1", "2", "2"), seen);
             service.writeRecords(null, List.of(
                     TestFixtures.cdcInsert("t", Map.of("id", 5L), "lane", "5", 5L)), tapTable);
             service.afterInitialSync(null, tapTable);
-            assertEquals(List.of("1", "2", "3", "5"), seen);
+            assertEquals(List.of("1", "2", "2", "5"), seen);
             assertEquals(5, TestFixtures.readAllRows(table).size());
         } finally {
             service.stop();
@@ -139,7 +139,7 @@ class V1CdcTest {
         // Simulated restart with fresh CatalogHandle reusing same stateMap -> _tapdata_op_ts MUST stay strictly greater
         try (CatalogHandle handle2 = TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {
             IcebergService svc2 = newService(config, handle2, sharedState, callbacks);
-            // Replay offset 12 (already committed -> filtered, no duplicate row!) + new INSERT id=2 + PK-changing UPDATE (2 -> 3)
+            // Replay offset 12 (append the delete again) + new INSERT id=2 + PK-changing UPDATE (2 -> 3)
             svc2.writeRecords(
                     null,
                     List.of(
@@ -159,8 +159,8 @@ class V1CdcTest {
         try (CatalogHandle reader = TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {
             Table table = reader.catalog().loadTable(TableIdentifier.of("db", "v1_orders"));
             List<Record> all = TestFixtures.readAllRows(table);
-            // 3 (commit 1) + 0 (replayed offset 12 filtered) + 1 (insert id=2) + 2 (PK update 2->3 split into D + I) = 6 rows
-            assertEquals(6, all.size());
+            // 3 original rows + replayed delete + insert + two rows for the PK change
+            assertEquals(7, all.size());
             all.sort(Comparator.comparingLong(r -> (Long) r.getField("_tapdata_op_ts")));
             assertTrue((Long) all.get(3).getField("_tapdata_op_ts") > maxTsBeforeRestart);
 

@@ -26,7 +26,7 @@
 | **一致性与故障恢复** | V2/V3 端到端 **Exactly-Once**；V1 **At-Least-Once** | 基于多表共享 `sourceLane` 位点栅栏（`flush_offset_callback`）按到达顺序回调；重启后沿快照父链恢复最大 `tapdata.commit-seq` 并清理未提交 `pending` 文件；超时提交按结果未知处理且绝不盲目重试或删文件。 |
 | **表管理** | 自动建库建表、清表、删表（含数据清理）、忽略建索引 | 建表支持自定义主键、分区（`identity`/`years`/`months`/`days`/`hours`/`bucket`/`truncate`）、表属性与路径；新建表自动开启元数据历史限制（保留最近 100 个版本）。 |
 | **类型映射与准入校验** | 基础类型、Decimal(1..38)、`BIGINT UNSIGNED`、`YEAR`、`UUID`、时间/时区、V3 纳秒时间戳、`BINARY`/`FIXED`、`LIST`/`MAP`/`STRUCT` | 写入前校验源表与目标表写 Schema 兼容性、主键类型及 V2/V3 分区主键约束，不兼容在写入任何行之前失败。 |
-| **停止控制与可观测性** | 不可重置停止超时预算（`stopTimeoutSeconds`）、结构化日志与全链路脱敏 | 输出提交、提交失败、启动恢复、写入拒绝、V1 重放过滤绕过等结构化日志；自动脱敏 AK/SK、URI 凭据与常见密钥字段。 |
+| **停止控制与可观测性** | 不可重置停止超时预算（`stopTimeoutSeconds`）、结构化日志与全链路脱敏 | 输出提交、提交失败、启动恢复、写入拒绝等结构化日志；自动脱敏 AK/SK、URI 凭据与常见密钥字段。 |
 
 ---
 
@@ -153,6 +153,6 @@ WHERE rn = 1 AND _tapdata_op <> 'D';
 6. **AWS S3 与 MinIO 的 `pathStyleAccess` 差异**：`pathStyleAccess` 默认为 `true` 以开箱适配 MinIO 等自建对象存储；连接标准 AWS S3 虚拟主机风格端点时请手动设为 `false`。
 7. **新建表时间戳纳秒截断与时区注意**：连接器新建表时统一映射为微秒精度（`timestamp` / `timestamptz`），亚微秒部分会被截断；已存在的 V3 `timestamp_ns` / `timestamptz_ns` 列会保留纳秒精度。在非 UTC 时区部署同步无时区 `DATETIME` 列时，建议上线前先核对一次端到端时区结果。
 8. **版本 2 / 3 分区表主键约束**：对 V2/V3 分区表做增量 Upsert 时，所有分区字段来源列必须包含在主键内，否则报 `ICEBERG_PARTITION_UPSERT_UNSUPPORTED`。
-9. **版本 1 增量语义为至少一次（At-Least-Once）**：V2/V3 依赖主键 Upsert 保证端到端 Exactly-Once；V1 为纯追加写且不同源连接器的 `streamOffset` 无统一全序，故障重放时仅对精确相等或纯整数标量位点去重，对 MySQL/PostgreSQL/MongoDB 等不透明源位点会输出 `iceberg_replay_filter_bypassed` 告警并放行（绝不丢数据）。使用上方窗口函数合并查询即可自动去重。
+9. **V1 CDC 提供至少一次交付**。多条事件可共享同一位点。重启后按到达顺序追加全部重放事件，可能出现重复行。完整有序重放后，按主键取最新操作，再排除删除记录。
 10. **不支持字段级 DDL 与粘性失败机制**：收到不支持的字段级 DDL 或任何写入/提交失败后，任务进入**粘性失败**状态，拒绝后续所有写入直至人工修复并重启任务，确保不会带着半批数据继续运行。
 11. **Java 17 要求**：Apache Iceberg 1.12.0 要求运行环境为 JDK 17 或更高版本。

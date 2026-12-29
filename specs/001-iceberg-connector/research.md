@@ -57,7 +57,7 @@
 
 ## R-6 Exactly-Once 在引擎里的形态
 
-**Decision**: 先提交、后确认位点。位点确认只通过 `TapConnectionContext.getFlushOffsetCallback()`，按事件顺序逐个调用。重启恢复分两种：版本 2、3 靠 upsert 幂等；版本 1 靠 `OffsetReplayFilter` 丢弃已提交位点之前的事件。
+**Decision**: 先提交、后确认位点。位点确认只通过 `TapConnectionContext.getFlushOffsetCallback()`，按事件顺序逐个调用。重启恢复分两种：版本 2、3 靠 upsert 幂等；版本 1 按源顺序完整重放，允许重复行。
 
 **Rationale**: 引擎没有检查点回调；可持久化的状态只有 `stateMap`（`KVMap<Object>`）。`PaimonService.executeCallbacks` 就是"提交成功后按保留顺序回调"的现成做法。
 
@@ -72,7 +72,7 @@
   - 源码证据：`../tapdata/iengine/iengine-common/src/main/java/io/tapdata/flow/engine/V2/entity/PdkStateMap.java:70-88,249-250` 经 `ConstructIMap` 写 Hazelcast `IMap`，`ExternalStorageUtil.java:56,140` 默认 `DEFAULT_WRITE_DELAY_SECONDS = 0`，`PersistenceStorage.java:139-144` 将 `MapStoreConfig.setWriteDelaySeconds(0)` 配为同步 write-through（直写 MongoDB / RocksDB / HttpTM）。
   - 风险边界：`PdkStateMap` 未强制覆盖 `writeDelaySeconds`，若运维将默认 `ExternalStorage` 配为 `memory` 或 `writeDelaySeconds > 0`（write-behind），`SIGKILL` 时内存态会丢失。
   - Failsafe 实测（`StateDurabilityIT`，1/1 通过，真实子 JVM `SIGKILL`）：write-through 下 `commitUser`/`nextSeq`/`pending`/`lane.offset` 全部存活；write-behind / `memory` 下全部丢失。
-- **影响与最终决策（T054 已由用户确认，2026-12-13）**：版本 2、3 不依赖 `OffsetReplayFilter`，仍完整满足 Exactly-Once；用户已确认版本 1 增量降级为**至少一次（At-Least-Once）**——仅对精确相等的已提交位点或严格可比较的纯整数标量位点执行过滤，对 MySQL/PostgreSQL/MongoDB 等不透明源位点输出 `iceberg_replay_filter_bypassed` 告警并放行（绝不误丢数据），下游按 `ROW_NUMBER() OVER (PARTITION BY <pk> ORDER BY _tapdata_op_ts DESC)` 合并仍天然幂等。Spec FR-016 的 O-2 待澄清标记已关闭。
+- **FR-016 修订**：跨批次同位点、共享通道交错提交和不透明位点的末尾删除均已在 `OffsetComparabilityIT` 复现。V1 采用完整重放，停用位点过滤和通道水位。
 
 ## R-7 版本 1 的标记列与排序辅助列
 

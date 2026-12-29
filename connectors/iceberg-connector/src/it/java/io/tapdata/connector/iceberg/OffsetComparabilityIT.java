@@ -1,96 +1,124 @@
 package io.tapdata.connector.iceberg;
 
+import io.tapdata.connector.iceberg.catalog.CatalogHandle;
+import io.tapdata.connector.iceberg.commit.CommitPlanner;
 import io.tapdata.connector.iceberg.commit.CommitStateStore;
-import io.tapdata.connector.iceberg.commit.OffsetReplayFilter;
+import io.tapdata.connector.iceberg.commit.MicroBatchCoordinator;
+import io.tapdata.connector.iceberg.commit.TableCommitter;
+import io.tapdata.connector.iceberg.service.IcebergService;
 import io.tapdata.entity.event.TapCallbackOffset;
+import io.tapdata.entity.event.dml.TapRecordEvent;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
-import java.util.LinkedHashMap;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
-import java.util.OptionalInt;
+import java.util.Set;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static io.tapdata.connector.iceberg.TestFixtures.*;
+import static org.junit.jupiter.api.Assertions.*;
 
-/**
- * T051 (Spec O-2 Precondition 1): Verifies {@link TapCallbackOffset#KEY_STREAM_OFFSET} ordering
- * behavior across scalar numeric offsets and heterogeneous Tapdata source connector offsets
- * ({@code MysqlStreamOffset}, {@code PostgresOffset}, {@code MongoV4StreamOffset}).
- *
- * <p>Per the closed O-2 decision (T054, FR-016):
- * <ul>
- *   <li>Strict integer scalar offsets and exact-equality duplicates are filtered.</li>
- *   <li>Opaque non-comparable source offsets return {@link OptionalInt#empty()} from
- *       {@link OffsetReplayFilter#tryStrictCompare} and bypass filtering (At-Least-Once) so newer
- *       events (e.g. MySQL {@code pos=100} after {@code pos=9}) are never falsely dropped.</li>
- * </ul>
- */
-public class OffsetComparabilityIT {
+/** V1 must replay every event, including events with equal or incomparable offsets (FR-016). */
+class OffsetComparabilityIT {
+    @TempDir Path dir;
+    private final MemoryKVMap state = new MemoryKVMap();
+    private final List<Object> callbacks = new ArrayList<>();
 
     @Test
-    void provesScalarNumericOffsetsAreComparableAndFiltered() {
-        CommitStateStore store = new CommitStateStore(new TestFixtures.MemoryKVMap());
-        store.commitUser();
-        OffsetReplayFilter filter = new OffsetReplayFilter(store);
-
-        TapCallbackOffset older = new TapCallbackOffset().streamOffset(9L);
-        TapCallbackOffset newer = new TapCallbackOffset().streamOffset(100L);
-
-        store.markOffsetCommitted("scalar-lane", older.get(TapCallbackOffset.KEY_STREAM_OFFSET));
-        assertTrue(filter.alreadyCommitted("scalar-lane", older.get(TapCallbackOffset.KEY_STREAM_OFFSET)));
-        assertFalse(filter.alreadyCommitted("scalar-lane", newer.get(TapCallbackOffset.KEY_STREAM_OFFSET)));
+    void distinctRowsSharingOneNumericOffsetSurviveSeparateCommits() throws Exception {
+        CatalogHandle catalog = newLocalHadoopCatalog(dir, "db");
+        Table table = create(catalog, "t");
+        IcebergService service = open(catalog, 1);
+        try {
+            for (long id : List.of(1L, 2L)) {
+                service.writeRecords(null, List.of(insert("t", id, 42L)), simpleTapTable("t"));
+            }
+            assertEquals(List.of(1L, 2L), readAllRows(table).stream()
+                    .map(row -> (Long) row.getField("id")).sorted().toList());
+            assertEquals(List.of(42L, 42L), callbacks);
+        } finally {
+            service.stop();
+        }
     }
 
     @Test
-    void provesHeterogeneousTapdataSourceOffsetsSafelyBypassFiltering() {
-        // Real MySQL Debezium offset shape (MysqlStreamOffset.offset Map<String, String>):
-        // pos=9 vs pos=100 in the same binlog file — generic string ordering puts "pos=100" < "pos=9".
-        Map<String, String> mysqlOlder = new LinkedHashMap<>();
-        mysqlOlder.put("file", "mysql-bin.000003");
-        mysqlOlder.put("pos", "9");
-        Map<String, String> mysqlNewer = new LinkedHashMap<>();
-        mysqlNewer.put("file", "mysql-bin.000003");
-        mysqlNewer.put("pos", "100");
-
-        assertFalse(mysqlOlder instanceof Comparable<?>, "Map-based MysqlStreamOffset is not Comparable");
-        assertTrue(
-                mysqlNewer.toString().compareTo(mysqlOlder.toString()) < 0,
-                "Raw string comparison would mis-order newer MySQL binlog pos=100 before pos=9");
-        assertEquals(
-                OptionalInt.empty(),
-                OffsetReplayFilter.tryStrictCompare(mysqlNewer, mysqlOlder),
-                "tryStrictCompare must refuse lexicographic ordering on opaque offsets");
-
-        CommitStateStore store = new CommitStateStore(new TestFixtures.MemoryKVMap());
-        store.commitUser();
-        store.markOffsetCommitted("mysql-lane", mysqlOlder);
-        OffsetReplayFilter filter = new OffsetReplayFilter(store);
-
-        // Exact duplicate suppressed; newer pos=100 safely passes through (At-Least-Once)
-        assertTrue(filter.alreadyCommitted("mysql-lane", mysqlOlder));
-        assertFalse(filter.alreadyCommitted("mysql-lane", mysqlNewer));
-
-        // Real MongoDB change stream resume token shape (MongoV4StreamOffset.resumeToken)
-        Map<String, String> mongoTokenA = Map.of("_data", "8265A1B2C3000000012B022C0100296E5A1004");
-        Map<String, String> mongoTokenB = Map.of("_data", "8265A1B2C3000000022B022C0100296E5A1004");
-        assertFalse(mongoTokenA instanceof Comparable<?>);
-        assertEquals(OptionalInt.empty(), OffsetReplayFilter.tryStrictCompare(mongoTokenB, mongoTokenA));
-
-        // Optional live capture check if ICEBERG_IT_LIVE_OFFSETS is supplied
-        String captured = System.getenv("ICEBERG_IT_LIVE_OFFSETS");
-        if (captured != null && !captured.trim().isEmpty()) {
-            String[] orderedOffsets = captured.split(",");
-            CommitStateStore liveStore = new CommitStateStore(new TestFixtures.MemoryKVMap());
-            liveStore.commitUser();
-            OffsetReplayFilter liveFilter = new OffsetReplayFilter(liveStore);
-            for (int i = 0; i < orderedOffsets.length - 1; i++) {
-                String older = orderedOffsets[i].trim();
-                String newer = orderedOffsets[i + 1].trim();
-                liveStore.markOffsetCommitted("live-lane", older);
-                assertTrue(liveFilter.alreadyCommitted("live-lane", older));
-                assertFalse(liveFilter.alreadyCommitted("live-lane", newer));
+    void replayIncludesTerminalOpaqueDelete() throws Exception {
+        CatalogHandle catalog = newLocalHadoopCatalog(dir, "db");
+        Table table = create(catalog, "t");
+        IcebergService service = open(catalog, 2);
+        Map<String, String> first = Map.of("file", "bin.003", "pos", "9");
+        Map<String, String> last = Map.of("file", "bin.003", "pos", "100");
+        try {
+            for (int i = 0; i < 2; i++) {
+                var delete = cdcDelete("t", Map.of("id", 1L, "name", "row"), "lane", null, 2L);
+                delete.addInfo(TapCallbackOffset.KEY_STREAM_OFFSET, last);
+                delete.addInfo(TapCallbackOffset.KEY_SOURCE_TIME, 2L);
+                service.writeRecords(null, List.of(insert("t", 1L, first), delete), simpleTapTable("t"));
             }
+            service.afterInitialSync(null, simpleTapTable("t"));
+            var rows = readAllRows(table);
+            rows.sort(Comparator.comparingLong(row -> (Long) row.getField("_tapdata_op_ts")));
+            assertEquals(List.of("I", "D", "I", "D"), rows.stream()
+                    .map(row -> row.getField("_tapdata_op")).toList());
+            assertEquals(List.of(first, last, first, last), callbacks);
+        } finally {
+            service.stop();
         }
+    }
+
+    @Test
+    void laterCommitOnSharedLaneCannotSuppressRecoveryOfEarlierTable() throws Exception {
+        CatalogHandle catalog = newLocalHadoopCatalog(dir, "db");
+        Table a = create(catalog, "a");
+        Table b = create(catalog, "b");
+        IcebergService service = open(catalog, 2);
+        try {
+            service.writeRecords(null, List.of(insert("a", 1L, 100L)), simpleTapTable("a"));
+            service.writeRecords(null, List.of(insert("b", 2L, 101L), insert("b", 3L, 102L)), simpleTapTable("b"));
+            assertTrue(callbacks.isEmpty());
+            assertTrue(readAllRows(a).isEmpty());
+            assertEquals(2, readAllRows(b).size());
+
+            // Recover the durable state before the original service can flush A on stop.
+            IcebergService restarted = open(newLocalHadoopCatalog(dir, "db"), 1);
+            try {
+                restarted.writeRecords(null, List.of(insert("a", 1L, 100L)), simpleTapTable("a"));
+                assertEquals(1, readAllRows(a).size());
+                assertEquals(List.of(100L), callbacks);
+            } finally {
+                restarted.stop();
+            }
+        } finally {
+            service.stop();
+        }
+    }
+
+    private Table create(CatalogHandle catalog, String name) {
+        Schema schema = new Schema(List.of(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "name", Types.StringType.get())), Set.of(1));
+        return createTableWithVersion(catalog, "db", name, schema, PartitionSpec.unpartitioned(), 1, Map.of());
+    }
+
+    private IcebergService open(CatalogHandle catalog, int size) {
+        CommitStateStore store = new CommitStateStore(state);
+        String user = store.commitUser();
+        return new IcebergService(newTestConfig(dir, "db", size, 60_000), catalog, store,
+                new TableCommitter(new CommitPlanner(user), user), new MicroBatchCoordinator(size, 60_000),
+                callback -> callbacks.add(((TapCallbackOffset) callback).get(TapCallbackOffset.KEY_STREAM_OFFSET)), null);
+    }
+
+    private TapRecordEvent insert(String name, long id, Object offset) {
+        var event = cdcInsert(name, Map.of("id", id, "name", "row"), "lane", null, id);
+        event.addInfo(TapCallbackOffset.KEY_STREAM_OFFSET, offset);
+        event.addInfo(TapCallbackOffset.KEY_SOURCE_TIME, id);
+        return event;
     }
 }

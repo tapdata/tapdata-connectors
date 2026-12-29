@@ -15,8 +15,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Persists stable commitUser, per-table nextSeq, per-table pending commit file manifests, and
- * per-lane V1 committed offsets in Tapdata's {@link KVMap} stateMap.
+ * Persists commitUser, per-table nextSeq and pending file manifests in Tapdata's {@link KVMap}.
  *
  * <p>Validates state schema version ({@value #STATE_VERSION}), commitUser immutability,
  * non-decreasing commit sequence numbers, and read-after-write integrity. Any violation throws
@@ -162,32 +161,6 @@ public class CommitStateStore {
         stateMap.remove(pendingKey(table));
     }
 
-    public synchronized Object committedOffset(String sourceLane) {
-        ensureCommitUserUnchanged();
-        Object raw = stateMap.get(laneOffsetKey(sourceLane));
-        if (raw == null) {
-            return null;
-        }
-        return decodeLaneOffset(raw);
-    }
-
-    public synchronized void markOffsetCommitted(String sourceLane, Object offset) {
-        if (sourceLane == null || sourceLane.trim().isEmpty()) {
-            throw new IcebergConnectorException(
-                    IcebergErrorCode.ICEBERG_STATE_CORRUPTED, "sourceLane cannot be blank");
-        }
-        ensureCommitUserUnchanged();
-        String key = laneOffsetKey(sourceLane);
-        String payload = encodeLaneOffset(offset);
-        stateMap.put(key, payload);
-        Object readBack = decodeLaneOffset(stateMap.get(key));
-        if (!Objects.equals(readBack, offset == null ? null : offset.toString())) {
-            throw new IcebergConnectorException(
-                    IcebergErrorCode.ICEBERG_STATE_CORRUPTED,
-                    "Read-after-write mismatch for committed offset of lane " + sourceLane);
-        }
-    }
-
     public synchronized void clearTableState(TableIdentifier table) {
         ensureCommitUserUnchanged();
         stateMap.remove(seqKey(table));
@@ -254,10 +227,6 @@ public class CommitStateStore {
             key.append(level.length()).append(':').append(level);
         }
         return key.append(table.name().length()).append(':').append(table.name()).toString();
-    }
-
-    public static String laneOffsetKey(String sourceLane) {
-        return "iceberg.lane." + sourceLane + ".offset";
     }
 
     private static String encodeCommitUser(String commitUser) {
@@ -335,19 +304,6 @@ public class CommitStateStore {
             files.add((String) item);
         }
         return new PendingCommitFiles(seq, files);
-    }
-
-    private static String encodeLaneOffset(Object offset) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("version", STATE_VERSION);
-        m.put("offset", offset == null ? null : offset.toString());
-        return toJson(m);
-    }
-
-    private static String decodeLaneOffset(Object raw) {
-        Map<String, Object> m = parseStateObject(raw, "offset");
-        Object val = m.get("offset");
-        return val == null ? null : val.toString();
     }
 
     @SuppressWarnings("unchecked")

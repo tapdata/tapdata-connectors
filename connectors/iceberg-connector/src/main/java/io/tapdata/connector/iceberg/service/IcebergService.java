@@ -9,7 +9,6 @@ import io.tapdata.connector.iceberg.commit.CommitPlanner;
 import io.tapdata.connector.iceberg.commit.CommitStateStore;
 import io.tapdata.connector.iceberg.commit.CommitTrigger;
 import io.tapdata.connector.iceberg.commit.MicroBatchCoordinator;
-import io.tapdata.connector.iceberg.commit.OffsetReplayFilter;
 import io.tapdata.connector.iceberg.commit.TableCommitter;
 import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
@@ -76,7 +75,6 @@ public class IcebergService {
     private CommitStateStore stateStore;
     private CommitCoordinator commitCoordinator;
     private MicroBatchCoordinator microBatchCoordinator;
-    private OffsetReplayFilter offsetReplayFilter;
     private StopController stopController;
     private TableSessionManager sessions;
     private OffsetCallbackDispatcher callbackDispatcher;
@@ -166,7 +164,6 @@ public class IcebergService {
                         config.getWriteOptions().getCommitTimeoutMs(),
                         log,
                         config.getSecretRedactor());
-        this.offsetReplayFilter = new OffsetReplayFilter(store, log);
         if (sessions != null) {
             sessions.bindCommitter(store, commitCoordinator);
         }
@@ -309,7 +306,6 @@ public class IcebergService {
                                     event,
                                     writerCtx.strategy,
                                     meta.getPrimaryKeyNames(),
-                                    offsetReplayFilter,
                                     counts);
                     if (outcome == EventRecordWriter.CdcResult.ROLL_REQUIRED) {
                         readyCallbacks.addAll(rollSegment(id, meta, counts));
@@ -318,9 +314,7 @@ public class IcebergService {
                                         tableHandle, stage, meta.getPrimaryKeyFieldIds(), readyCallbacks);
                         recordWriter.writePendingInsert(writerCtx.strategy, counts);
                     }
-                    if (outcome != EventRecordWriter.CdcResult.REPLAY_SKIPPED) {
-                        writerCtx.recordOffset(event);
-                    }
+                    writerCtx.recordOffset(event);
                 }
 
                 result.incrementInserted(counts.inserted);
@@ -547,21 +541,12 @@ public class IcebergService {
             }
             return Collections.emptyList();
         }
-        MicroBatchCoordinator.Decision decision =
-                counts.written > 0
-                        ? microBatchCoordinator.acceptCdc(
-                                tableKey,
-                                counts.written,
-                                meta.getSourceLanes(),
-                                System.currentTimeMillis())
-                        : new MicroBatchCoordinator.Decision(0L, 0L, false, false);
+        MicroBatchCoordinator.Decision decision = microBatchCoordinator.acceptCdc(
+                tableKey, counts.written, meta.getSourceLanes(), System.currentTimeMillis());
         callbackDispatcher.reserveCdcOffsets(events, tableName);
         if (decision.shouldCommit()) {
             CommitTrigger trigger = decision.isBySize() ? CommitTrigger.SIZE : CommitTrigger.TIME;
             return sessions.commitLocked(tableKey, trigger);
-        }
-        if (counts.written == 0) {
-            return microBatchCoordinator.drainReadyReservations();
         }
         return Collections.emptyList();
     }

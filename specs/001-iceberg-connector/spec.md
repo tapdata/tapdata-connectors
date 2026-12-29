@@ -83,7 +83,7 @@
 **Acceptance Scenarios**:
 
 1. **Given** 版本 2 或 3 的目标表，**When** 在"数据已提交、位点未确认"时崩溃并重启，**Then** 目标表没有重复行也没有丢失行
-2. **Given** 版本 1 的目标表，**When** 发生同样的崩溃并重启，**Then** 目标表新增的行数与源表事件数一致，没有因重放产生的重复行
+2. **Given** 版本 1 的目标表，**When** 发生同样的崩溃并重启，**Then** 允许出现重复追加行，完整有序重放后按主键取最新操作应与源表一致
 3. **Given** 一次提交正在进行中网络中断，**When** 网络恢复并重启任务，**Then** 任务自动恢复，没有重复提交，上一次未成功的提交留下的文件被清理掉
 4. **Given** 一次提交的结果无法确定，**When** 连接器发现这种情况，**Then** 任务报"提交结果未知"并停止，不确认位点，也不自行重试
 
@@ -197,7 +197,7 @@
 - **FR-013**: 每次提交 MUST 可被识别：提交记录里带有本任务的标识和单调递增的提交序号（从 1 开始），重启后能据此判断某次提交是否已经生效
 - **FR-014**: 提交失败或结果无法确定时，连接器 MUST NOT 确认该批位点，MUST 使任务失败并交给引擎重试；对"结果无法确定"的情况 MUST NOT 自行重试
 - **FR-015**: 写入中断、提交明确失败或任务重启后，连接器 MUST 按状态中记录的待提交文件清单清理本任务未成功提交留下的文件（无需全表遍历对象存储），且 MUST NOT 删除已生效快照引用的文件或不属于本任务的文件
-- **FR-016**: 对格式版本 1 的表，由于 Tapdata 引擎透传的源位点在不同源连接器间异构且无统一全序（O-2 已验证），连接器承诺**至少一次（At-Least-Once）**语义（绝不丢数据）：仅对精确相等的已提交位点或严格可比较的纯整数标量位点执行重放过滤；对 MySQL/PostgreSQL/MongoDB 等不透明源位点，连接器 MUST 记录结构化告警（`iceberg_replay_filter_bypassed`）并放行，避免误判导致静默丢数据；下游按文档中的 `ROW_NUMBER() OVER (PARTITION BY <pk> ORDER BY _tapdata_op_ts DESC)` 查询合并后仍与源表一致（版本 2、3 仍保持完整 Exactly-Once）
+- **FR-016**: V1 CDC 承诺至少一次。不得依据位点相等、顺序或其他表的提交过滤事件。完整有序重放后，按主键取最大 `_tapdata_op_ts` 的记录再排除删除操作。
 - **FR-017**: 任务停止时，连接器 MUST 先提交所有已接收的数据再返回；停止 MUST 有等待上限，超时以失败返回
 - **FR-018**: 一旦某批数据开始写入后发生任何错误，该任务后续的写入 MUST 直接以同一原因失败，MUST NOT 带着半批数据继续写入
 
@@ -267,7 +267,7 @@
 | # | 事项 | 当前取定 | 状态 |
 | --- | --- | --- | --- |
 | O-1 | 版本 1 表是否额外加排序辅助列 | 默认开启 | 见 FR-006 |
-| O-2 | 版本 1 重放过滤前提验证与降级决策 | 已验证不普遍成立；V1 增量降级为"至少一次"（精确相等与纯整数标量位点过滤，不透明位点告警放行），V2/V3 保持 Exactly-Once | 已关闭（用户确认，见 FR-016 & research.md R-6） |
+| O-2 | 版本 1 重放过滤前提验证与降级决策 | 已验证不普遍成立；V1 增量降级为"至少一次"（完整重放，允许重复行），V2/V3 保持 Exactly-Once | 已关闭（用户确认，见 FR-016 & research.md R-6） |
 | O-3 | 新建表的默认格式版本 | 2 | 已按假设处理 |
 | O-4 | 微批默认参数 | 5000 条 / 10 秒 | 已按假设处理，待压测 |
 | O-5 | 未显式配置格式时，是否跟随已有表的默认格式 | 跟随。注意这是一处行为变化：此前连接器一律写 Parquet，已有的 ORC 表里会被写入 Parquet 文件；此后写 ORC | 待用户确认，当前按"跟随"编写（FR-028、US8 场景 2） |
@@ -390,7 +390,7 @@ io.tapdata.connector.iceberg
 │                RecordAppendTaskWriter, RecordDeltaTaskWriter
 ├─ commit/       CommitCoordinator, CommitPlanner, TableCommitter,
 │                CommitUnit, CommitOutcome, CommitStatus,
-│                CommitStateStore, MicroBatchCoordinator, OffsetReplayFilter
+│                CommitStateStore, MicroBatchCoordinator
 ├─ service/      IcebergService（编排），StopController
 └─ exception/    IcebergErrorCode, IcebergConnectorException
 ```
@@ -661,10 +661,6 @@ public interface CommitStateStore {
     PendingCommitFiles pendingFiles(TableIdentifier table);
     void savePending(TableIdentifier table, long seq, List<String> filePaths);
     void clearPending(TableIdentifier table);
-
-    /** 源 lane 级：已提交位点（仅 V1 重放过滤使用，见 §9.4）。 */
-    Object committedOffset(String sourceLane);
-    void markOffsetCommitted(String sourceLane, Object offset);
 }
 ```
 
@@ -675,7 +671,6 @@ public interface CommitStateStore {
 | `iceberg.commit-user` | JSON：`{version, commitUser}` | 任务首次启动，`putIfAbsent` |
 | `<tablePrefix>.seq` | JSON：`{version, nextSeq}` | 每次提交成功后、位点回调前；启动恢复 R2 发现更大快照序号时同步 |
 | `<tablePrefix>.pending` | JSON：`{version, seq, files}` | `complete()` 后、`commit()` 前写入；`COMMITTED` 或 `FAILED` 删文件后清除；`OUTCOME_UNKNOWN` 保留 |
-| `iceberg.lane.<lane>.offset` | JSON：`{version, offset}` 或位点序列化形式 | 每次提交成功后、位点回调前（仅 V1） |
 
 内存中的表锁、写入器和微批栅栏均以 Iceberg `TableIdentifier` 为键。单层非空命名空间和表名都不含点时，`<tablePrefix>` 沿用 `iceberg.table.<namespace>.<table>`。其余标识使用 `iceberg.table-v2.` 加每层命名空间和表名的 `长度:原文`（Java UTF-16 长度），例如 `3:a.b1:c` 与 `1:a3:b.c`。升级时不读取或清理归属不明的旧键，按本表快照恢复序号。若历史快照已过期或存在旧 pending，升级前需核对每张表的序号和文件归属。
 
@@ -713,16 +708,9 @@ public interface MicroBatchCoordinator {
 
 接口形状与多表共享 `sourceLane` 位点栅栏模型对齐 `PaimonMicroBatchCoordinator`：无论单表还是多表共享同一 `sourceLane`，也无论数据事件还是心跳控制事件，任何位点都必须等待该 `sourceLane` 之前涉及的所有表全部提交成功后才按到达顺序释放。
 
-#### 4.10 V1 重放过滤
+#### 4.10 V1 重放
 
-```java
-public interface OffsetReplayFilter {
-    /** true 表示该位点的事件已被提交过，应丢弃其数据但保留其位点。 */
-    boolean alreadyCommitted(String sourceLane, Object offset);
-}
-```
-
-只在格式版本为 1 且阶段为 CDC 时启用。其正确性依赖 O-2 的验证结果。
+源位点可以由多表或多条记录共享。即使位点可比较，也不能证明该事件已经提交。V1 按到达顺序追加全部事件，保留原始位点回调和跨表栅栏。升级后忽略旧的 `iceberg.lane.<lane>.offset`，快照中的源位点只用于排障。
 
 #### 4.11 写入与提交的调用时序
 
@@ -768,7 +756,7 @@ sequenceDiagram
 | `IcebergFilesCommitter.notifyCheckpointComplete`：`commitUpToCheckpoint` | `CommitCoordinator.commit` |
 | 恢复：从状态取回未提交文件再提交 | 恢复：由引擎按位点重放，重新生成文件（§9.4） |
 
-第三、四行是本设计与 Flink 的**本质差异**：Flink 靠算子状态保住未提交文件，所以不需要重放；Tapdata 引擎靠位点重放，所以 V1 需要重放过滤，V2/V3 靠 upsert 幂等。
+第三、四行是本设计与 Flink 的**本质差异**：Flink 靠算子状态保住未提交文件，所以不需要重放；Tapdata 引擎靠位点重放，所以 V1 允许重复追加，V2/V3 靠 upsert 幂等。
 
 ### 5. 引擎能力注册
 
@@ -894,7 +882,7 @@ SELECT * FROM (
 2. **回调有序**：位点回调按各 `sourceLane` 事件到达顺序串行逐个发出，不并发、不乱序，且在释放表锁与协调器锁后执行。
 3. **提交幂等可判定**：每次提交都在快照摘要里写入提交者 ID 和提交序号（从 1 开始），重启后可据此判断某次提交是否已经生效。
 4. **失败不确认**：提交失败或结果未知时，该微批涉及的位点都不回调，任务进入粘性失败并交给引擎重试。
-5. **不静默丢事件**：任何没有写出数据的事件（V1 重放过滤丢弃的、不产生文件的控制事件）都必须进入对应 `sourceLane` 的位点保留队列。
+5. **不静默丢事件**：任何没有写出数据的事件（如心跳）都必须进入对应 `sourceLane` 的位点保留队列。
 
 #### 9.2 微批策略
 
@@ -941,7 +929,7 @@ SELECT * FROM (
 "提交成功但状态没写上"（第 5 步成功、第 6 步前崩溃）由 R2 修复（同时 R3 因 `pending.seq < startingSeq` 不会误删已生效文件）。"状态写上但回调没发完"会由引擎从旧位点重放，处理方式按格式版本不同：
 
 - **V2/V3**：重放的事件按主键覆盖，结果幂等，无需额外处理。
-- **V1**：由于引擎透传的源位点跨源连接器无统一全序（O-2 已验证），V1 增量承诺**至少一次（At-Least-Once）**。`CommitStateStore` 仍为每个源 lane 记录"已提交位点"（在提交成功后、发出回调前写入）：当重放位点与已提交位点精确相等、或两者均为严格整数标量且重放位点不大于已提交位点时丢弃该事件（位点仍进入保留队列）；对不透明源位点（如 MySQL binlog map、MongoDB resumeToken）记录 `iceberg_replay_filter_bypassed` 告警并放行，绝不误丢数据，下游按 `_tapdata_op_ts DESC` 合并视图仍幂等。
+- **V1**：按 §4.10 追加所有重放事件，允许重复。重放必须包含最后的更新或删除。
 
 > **O-2 结论（2026-12-13 已关闭）**：对照 `../tapdata` 源码与 Failsafe IT（`OffsetComparabilityIT`、`StateDurabilityIT`）验证：前提 1 不普遍成立；前提 2 在默认持久化外置存储 `writeDelaySeconds == 0`（write-through）下成立，在 `memory` 或 write-behind 配置下不成立。用户已确认 V1 增量按 FR-016 降级为 At-Least-Once，V2/V3 保持 Exactly-Once。
 

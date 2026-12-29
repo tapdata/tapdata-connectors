@@ -9,7 +9,6 @@ import io.tapdata.connector.iceberg.config.IcebergConfig;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.connector.iceberg.exception.IcebergErrorCode;
 import io.tapdata.connector.iceberg.schema.OperationMarkerColumn;
-import io.tapdata.connector.iceberg.schema.WriteAdmissionValidator;
 import io.tapdata.connector.iceberg.table.TableHandle;
 import io.tapdata.connector.iceberg.write.SyncStage;
 import io.tapdata.connector.iceberg.write.WriteStrategy;
@@ -23,7 +22,6 @@ import org.apache.iceberg.io.WriteResult;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,7 +38,6 @@ final class TableSessionManager {
         SyncStage stage;
         WriteStrategy strategy;
         String lastOffsetText;
-        final Map<String, Object> lastOffsetByLane = new LinkedHashMap<>();
 
         void recordOffset(TapRecordEvent event) {
             Map<String, Object> info = event.getInfo();
@@ -50,10 +47,6 @@ final class TableSessionManager {
             Object streamOffset = info.get(TapCallbackOffset.KEY_STREAM_OFFSET);
             if (streamOffset != null) {
                 lastOffsetText = streamOffset.toString();
-                String lane =
-                        WriteAdmissionValidator.extractFirstSourceLane(
-                                info.get(TapCallbackOffset.KEY_NODE_IDS));
-                lastOffsetByLane.put(lane, streamOffset);
             }
         }
     }
@@ -169,14 +162,6 @@ final class TableSessionManager {
                         trigger,
                         records);
         commitCoordinator.commit(ctx.tableHandle, unit);
-
-        if (ctx.stage == SyncStage.CDC
-                && ctx.tableHandle.formatVersion() == 1
-                && stateStore != null) {
-            for (Map.Entry<String, Object> laneOffset : ctx.lastOffsetByLane.entrySet()) {
-                stateStore.markOffsetCommitted(laneOffset.getKey(), laneOffset.getValue());
-            }
-        }
 
         return microBatchCoordinator.markCommitted(target);
     }

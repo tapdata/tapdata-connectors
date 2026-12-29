@@ -91,7 +91,7 @@ class CommitStateStoreTest {
     }
 
     @Test
-    void persistsCommitUserSeqPendingAndLaneOffset() {
+    void persistsCommitUserSeqAndPending() {
         InMemoryKVMap kv = new InMemoryKVMap();
         CommitStateStore store = new CommitStateStore(kv);
         TableIdentifier table = TableIdentifier.of("db", "orders");
@@ -111,9 +111,6 @@ class CommitStateStoreTest {
         store.clearPending(table);
         assertEquals(2L, store.nextSeq(table));
         assertNull(store.pendingFiles(table));
-
-        store.markOffsetCommitted("lane-1", "offset-100");
-        assertEquals("offset-100", store.committedOffset("lane-1"));
     }
 
     @Test

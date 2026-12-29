@@ -57,7 +57,6 @@
 | `iceberg.commit-user` | JSON `{version, commitUser}` | 任务首次启动，`putIfAbsent` | 每次启动 |
 | `<tablePrefix>.seq` | JSON `{version, nextSeq}` | 提交成功后、位点回调前；启动恢复若发现快照序号更大则同步 | 启动恢复 |
 | `<tablePrefix>.pending` | JSON `{version, seq, files: [path, ...]}` | `WriteStrategy.complete()` 后、`operation.commit()` 前写入；`COMMITTED` 时清除；`FAILED` 清理文件后清除；`OUTCOME_UNKNOWN` 保留 | 启动恢复 R3 |
-| `iceberg.lane.<lane>.offset` | JSON `{version, offset}` 或位点序列化形式 | 提交成功后、位点回调前；仅版本 1 | 重放过滤 |
 
 内存中的表锁、写入器和微批栅栏均以 Iceberg `TableIdentifier` 为键。单层非空命名空间和表名都不含点时，`<tablePrefix>` 沿用 `iceberg.table.<namespace>.<table>`。其余标识使用 `iceberg.table-v2.` 加每层命名空间和表名的 `长度:原文`（Java UTF-16 长度），例如 `3:a.b1:c` 与 `1:a3:b.c`。升级时不读取或清理归属不明的旧键，按本表快照恢复序号。若历史快照已过期或存在旧 pending，升级前需核对每张表的序号和文件归属。
 

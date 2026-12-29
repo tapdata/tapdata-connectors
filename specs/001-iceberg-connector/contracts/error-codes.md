@@ -49,4 +49,3 @@
 | `iceberg_file_format_mismatch` | `table`、`configuredFormat`、`tableFormat`；连接配置的格式与已有表的默认格式不一致，按配置写（2026-12-19 增补，告警） |
 | `iceberg_delete_format_ignored` | `table`、`deleteFormat`、`fileFormat`。新建或首次为写入加载表时遇到非空且冲突的删除格式，删除文件跟随数据文件格式（2026-12-19 增补，告警） |
 | `iceberg_file_format_overridden` | `table`、`propertyFormat`、`fileFormat`；新建表时显式配置的 `fileFormat` 盖过了 `tableProperties` 里的 `write.format.default`（2026-12-19 增补，告警） |
-| `iceberg_replay_filter_bypassed` | `sourceLane`、`reason`（`non_comparable_offset`，V1 遇到不透明源位点时按 FR-016 降级为 At-Least-Once 告警放行） |

@@ -142,7 +142,6 @@ public class StateDurabilityIT {
         TableIdentifier id = TableIdentifier.of("db", "durability_t");
         store.savePending(id, 1L, List.of("file:///tmp/a.parquet", "file:///tmp/b.parquet"));
         store.markCommitted(id, 1L);
-        store.markOffsetCommitted("lane-1", "100");
         System.out.println("READY:" + user);
         System.out.flush();
         // Block indefinitely until parent sends SIGKILL (destroyForcibly)
@@ -160,7 +159,6 @@ public class StateDurabilityIT {
         TableIdentifier id = TableIdentifier.of("db", "durability_t");
         assertEquals(childUser, recovered.commitUser(), "commitUser must survive SIGKILL in write-through mode");
         assertEquals(2L, recovered.nextSeq(id), "nextSeq must survive SIGKILL in write-through mode");
-        assertEquals("100", recovered.committedOffset("lane-1"), "V1 lane.offset must survive SIGKILL");
         PendingCommitFiles pending = recovered.pendingFiles(id);
         assertNotNull(pending, "pending manifest must survive SIGKILL in write-through mode");
         assertEquals(1L, pending.getSeq());
@@ -172,7 +170,6 @@ public class StateDurabilityIT {
 
         CommitStateStore lost = new CommitStateStore(new FileBackedKVMap(wbFile, true));
         assertEquals(1L, lost.nextSeq(id), "Write-behind/memory state is lost on SIGKILL");
-        assertNull(lost.committedOffset("lane-1"), "Write-behind/memory V1 offset is lost on SIGKILL");
         assertNull(lost.pendingFiles(id), "Write-behind/memory pending manifest is lost on SIGKILL");
     }
 

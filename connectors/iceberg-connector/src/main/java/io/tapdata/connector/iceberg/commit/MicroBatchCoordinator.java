@@ -257,10 +257,6 @@ public final class MicroBatchCoordinator {
         }
     }
 
-    /**
-     * Releases any already-satisfied reservations (e.g. V1 replay-filtered events that produced no
-     * files and have no uncommitted table generations ahead of them).
-     */
     public List<CallbackReservation> drainReadyReservations() {
         synchronized (lock) {
             return drainReadyReservationsLocked();

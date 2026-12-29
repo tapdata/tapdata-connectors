@@ -81,7 +81,7 @@ connectors/iceberg-connector/
     │                 DataFileFormat                      # 2026-12-19 增补：文件格式的解析与校验
     ├── commit/       CommitCoordinator, CommitPlanner, TableCommitter,
     │                 CommitUnit, CommitOutcome, CommitStatus,
-    │                 CommitStateStore, MicroBatchCoordinator, OffsetReplayFilter,
+    │                 CommitStateStore, MicroBatchCoordinator,
     │                 TimedCommitScheduler, OffsetCallbackDispatcher
     ├── service/      IcebergService, TableSessionManager, StopController, EventRecordWriter
     └── exception/    IcebergErrorCode, IcebergConnectorException
@@ -101,7 +101,6 @@ src/it/java/                                  # 集成测试（MinIO、Hive Meta
 | 设计点 | 为什么需要 | 被否决的更简单做法 |
 | --- | --- | --- |
 | 提交层拆成 `CommitPlanner` 与 `TableCommitter` | 计划（组织表操作）与执行（调用 `commit()`、映射异常）分开，前者可脱离真实 Catalog 做单元测试 | 一个大类同时负责两者 |
-| V1 重放过滤 `OffsetReplayFilter` | 追加写不幂等，没有它重启后会重复 | 接受重复行 |
 | 2026-12-19：文件格式的解析集中到 `DataFileFormat` | 决定规则有 8 种场景，还要区分已有表与新建表；分散在写入器里会各写一遍且容易漏掉预检 | 在两个写入器里各自读表属性 |
 | 2026-12-19：`TableHandle` 持有已解析的格式 | 运行期间格式必须不变（FR-028），而 `Table` 会被多次刷新 | 每次写文件时现读表属性 |
 
