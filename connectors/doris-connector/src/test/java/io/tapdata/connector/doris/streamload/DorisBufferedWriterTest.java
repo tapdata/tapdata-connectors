@@ -185,6 +185,48 @@ class DorisBufferedWriterTest {
         return event;
     }
 
+    @Test
+    void snapshotsAndUnknownStagesFlushOnlyTheirOwnTableBeforeSuccess() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            configure(new DataMap().kv("asyncCacheMode", mode).kv("flushTimeoutSeconds", 60));
+            sizes.clear();
+            submit(table("other"), row(1, "cold"));
+            submit(table, row(1, "first"));
+            TapRecordEvent snapshot = row(2, "snapshot");
+            snapshot.addInfo("syncStage", "INITIAL_SYNC");
+            writer.writeRecord(Collections.singletonList(snapshot), table,
+                    result -> assertEquals(Arrays.asList(1, 1), sizes));
+            TapRecordEvent untagged = new TapInsertRecordEvent().init().after(Collections.singletonMap("id", 3));
+            writer.writeRecord(Collections.singletonList(untagged), table,
+                    result -> assertEquals(Arrays.asList(1, 1, 1), sizes));
+            writer.writeRecord(Arrays.asList(row(4, "cdc"), snapshot), table,
+                    result -> assertEquals(Arrays.asList(1, 1, 1, 2), sizes));
+            writer.drain();
+            assertEquals(Arrays.asList(1, 1, 1, 2, 1), sizes);
+        }
+    }
+
+    @Test
+    void mixedStagesCannotCollapseUpdatesOrAcknowledgeFailedRequests() throws Throwable {
+        configure(new DataMap().kv("keepLastSameColumnUpdate", true));
+        when(jdbc.showCreateTable("orders")).thenReturn(BIGINT_DDL);
+        TapUpdateRecordEvent snapshot = update(1, "note");
+        snapshot.addInfo("syncStage", "INITIAL_SYNC");
+        writer.writeRecord(Arrays.asList(update(1, "note"), snapshot), table,
+                result -> assertEquals(Arrays.asList(1, 1), sizes));
+        failureResponse = VERSION_LIMIT_RESPONSE;
+        assertThrows(DorisTabletVersionLimitException.class, () -> writer.writeRecord(Collections.singletonList(snapshot), table,
+                result -> fail("Doris rejected this snapshot")));
+        coordinator.control(position(4), node.getFlushOffsetCallback());
+        assertTrue(confirmed.isEmpty());
+        failureResponse = null;
+        writer.drain();
+        assertEquals(3, sizes.size(), "Only the engine may retry the rejected snapshot");
+        submit(table, snapshot);
+        assertEquals(4, sizes.size());
+        assertEquals(4L, confirmed.poll());
+    }
+
     private static HeartbeatEvent position(long value) {
         HeartbeatEvent event = new HeartbeatEvent().init().referenceTime(value);
         event.addInfo("syncStage", "CDC");
