@@ -8,11 +8,14 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -78,6 +81,19 @@ public class DorisConnectorCreateTableSqlTest {
         String sql = connector.buildCreateTableSql(simpleTable("test_table"));
 
         assertTrue(sql.contains("PROPERTIES(\"replication_num\"=\"3\", \"storage_medium\"=\"SSD\")"), "sql should contain joined PROPERTIES clause, but was: " + sql);
+    }
+
+    @Test
+    void shouldEncodeDorisModesWithoutLosingOtherFlags() throws SQLException {
+        assertEquals(1048576L, DorisConnector.sqlModeMask("NO_BACKSLASH_ESCAPES"));
+        assertEquals(3145760L, DorisConnector.sqlModeMask(
+                "NO_BACKSLASH_ESCAPES, ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES"));
+        assertEquals(17179869184L, DorisConnector.sqlModeMask("REAL_AS_FLOAT"));
+    }
+
+    @Test
+    void shouldRejectUnknownModeBeforeChangingTheSession() {
+        assertThrows(SQLException.class, () -> DorisConnector.sqlModeMask("NO_BACKSLASH_ESCAPES,UNKNOWN_MODE"));
     }
 
     @Test

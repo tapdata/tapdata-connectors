@@ -39,6 +39,7 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.Date;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -46,7 +47,6 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -284,31 +284,56 @@ public class DorisConnector extends CommonDbConnector {
                 version = result.getString(1);
                 mode = result.getString(2);
             }
-            boolean restoreMode = mode.contains("NO_BACKSLASH_ESCAPES")
-                    && StringUtils.containsAny(comment, "'\\\0\b\n\r\t\032");
-            if (restoreMode) {
-                // Doris 2.1.0 only accepts a literal in SET, not a REPLACE expression.
-                String escapedMode = Arrays.stream(mode.split(","))
-                        .filter(value -> !"NO_BACKSLASH_ESCAPES".equals(value.trim()))
-                        .collect(Collectors.joining(","));
-                setSqlMode(statement, escapedMode);
+            long originalMode = mode.contains("NO_BACKSLASH_ESCAPES")
+                    && StringUtils.containsAny(comment, "'\\\0\b\n\r\t\032") ? sqlModeMask(mode) : 0L;
+            if (originalMode != 0) {
+                setSqlMode(connection, originalMode & ~SqlMode.NO_BACKSLASH_ESCAPES.mask);
             }
             try {
                 executeWithCommentParser(statement, sql, version);
                 connection.commit();
             } finally {
-                if (restoreMode) setSqlMode(statement, mode);
+                if (originalMode != 0) setSqlMode(connection, originalMode);
             }
         }
     }
 
-    private void setSqlMode(Statement statement, String mode) throws SQLException {
-        // With NO_BACKSLASH_ESCAPES, Connector/J can bind strings as x'...'.
-        // Doris 2.1.0 rejects that syntax in SET. Allow only mode names and separators.
-        if (!mode.matches("[A-Za-z0-9_, ]*")) {
-            throw new SQLException("Unexpected Doris SQL mode format");
+    // Bit positions from Apache Doris SqlModeHelper. Composite modes are expanded by Doris.
+    private enum SqlMode {
+        DEFAULT(0), PIPES_AS_CONCAT(1), ANSI_QUOTES(2), IGNORE_SPACE(3), NOT_USED(4),
+        ONLY_FULL_GROUP_BY(5), NO_UNSIGNED_SUBTRACTION(6), NO_DIR_IN_CREATE(7),
+        ANSI(18), NO_AUTO_VALUE_ON_ZERO(19), NO_BACKSLASH_ESCAPES(20), STRICT_TRANS_TABLES(21),
+        STRICT_ALL_TABLES(22), NO_ZERO_IN_DATE(23), NO_ZERO_DATE(24), INVALID_DATES(25),
+        ERROR_FOR_DIVISION_BY_ZERO(26), TRADITIONAL(27), HIGH_NOT_PRECEDENCE(29),
+        NO_ENGINE_SUBSTITUTION(30), PAD_CHAR_TO_FULL_LENGTH(31), TIME_TRUNCATE_FRACTIONAL(32),
+        REAL_AS_FLOAT(34);
+
+        private final long mask;
+
+        SqlMode(int bit) {
+            this.mask = 1L << bit;
         }
-        statement.execute("SET SESSION sql_mode = '" + mode + "'");
+    }
+
+    static long sqlModeMask(String mode) throws SQLException {
+        long mask = 0;
+        try {
+            for (String name : mode.split(",")) {
+                mask |= SqlMode.valueOf(name.trim()).mask;
+            }
+        } catch (IllegalArgumentException e) {
+            throw new SQLException("Unrecognized Doris SQL mode, cannot safely restore the session", e);
+        }
+        return mask;
+    }
+
+    private void setSqlMode(Connection connection, long mode) throws SQLException {
+        // Connector/J 8.0.33 binds strings as hex under NO_BACKSLASH_ESCAPES.
+        // Doris 2.1 rejects hex in SET but accepts the numeric mode mask.
+        try (PreparedStatement statement = connection.prepareStatement("SET SESSION sql_mode = ?")) {
+            statement.setLong(1, mode);
+            statement.execute();
+        }
     }
 
     // Doris 2.1.0's Nereids parser silently drops table comments (apache/doris#31869).
