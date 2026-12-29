@@ -5,6 +5,7 @@ import java.util.Map;
 
 final class DorisBatchOptions {
     final boolean disk;
+    final boolean keepLastSameColumnUpdate;
     final long flushSizeBytes;
     final int flushTimeoutSeconds;
     final long minuteLimitBytes;
@@ -13,6 +14,8 @@ final class DorisBatchOptions {
         Object value = node == null ? null : node.get("asyncCacheMode");
         String mode = value == null ? "" : value.toString().trim();
         disk = mode.isEmpty() || "disk".equals(mode);
+        keepLastSameColumnUpdate = node != null
+                && Boolean.parseBoolean(String.valueOf(node.get("keepLastSameColumnUpdate")));
         if (!disk && !"memory".equals(mode)) {
             throw new IllegalArgumentException("asyncCacheMode must be memory or disk");
         }
