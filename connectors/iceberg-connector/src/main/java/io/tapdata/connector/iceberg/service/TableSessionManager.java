@@ -60,10 +60,10 @@ final class TableSessionManager {
 
     private final IcebergConfig config;
     private final MicroBatchCoordinator microBatchCoordinator;
-    private final ConcurrentHashMap<String, Object> tableLocks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, OpenTableWriter> openWriters = new ConcurrentHashMap<>();
-    private final Set<String> recoveredTables = ConcurrentHashMap.newKeySet();
-    private final Set<String> verifiedV1MarkerTables = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<TableIdentifier, Object> tableLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<TableIdentifier, OpenTableWriter> openWriters = new ConcurrentHashMap<>();
+    private final Set<TableIdentifier> recoveredTables = ConcurrentHashMap.newKeySet();
+    private final Set<TableIdentifier> verifiedV1MarkerTables = ConcurrentHashMap.newKeySet();
 
     private volatile CommitStateStore stateStore;
     private volatile CommitCoordinator commitCoordinator;
@@ -79,11 +79,11 @@ final class TableSessionManager {
     }
 
     Object lockFor(TableIdentifier id) {
-        return tableLocks.computeIfAbsent(id.toString(), k -> new Object());
+        return tableLocks.computeIfAbsent(id, k -> new Object());
     }
 
     void ensureRecoveredLocked(TableHandle tableHandle) {
-        String key = tableHandle.id().toString();
+        TableIdentifier key = tableHandle.id();
         if (recoveredTables.contains(key)) {
             return;
         }
@@ -94,7 +94,8 @@ final class TableSessionManager {
         recoveredTables.add(key);
     }
 
-    void ensureV1MarkerColumnsLocked(TableHandle tableHandle, String tableKey, TapTable tapTable) {
+    void ensureV1MarkerColumnsLocked(TableHandle tableHandle, TapTable tapTable) {
+        TableIdentifier tableKey = tableHandle.id();
         if (tableHandle.formatVersion() != 1 || verifiedV1MarkerTables.contains(tableKey)) {
             return;
         }
@@ -111,7 +112,7 @@ final class TableSessionManager {
             SyncStage stage,
             Set<Integer> primaryKeyFieldIds,
             List<MicroBatchCoordinator.CallbackReservation> readyCallbacks) throws Exception {
-        String key = tableHandle.id().toString();
+        TableIdentifier key = tableHandle.id();
         OpenTableWriter existing = openWriters.get(key);
         if (existing != null) {
             if (existing.stage == stage) {
@@ -136,7 +137,7 @@ final class TableSessionManager {
     }
 
     List<MicroBatchCoordinator.CallbackReservation> commitLocked(
-            String tableKey, CommitTrigger trigger) throws Exception {
+            TableIdentifier tableKey, CommitTrigger trigger) throws Exception {
         OpenTableWriter ctx = openWriters.remove(tableKey);
         if (ctx == null || ctx.strategy == null) {
             return Collections.emptyList();
@@ -182,13 +183,9 @@ final class TableSessionManager {
 
     void flushAllOpenTables(CommitTrigger trigger, OffsetCallbackDispatcher callbacks)
             throws Exception {
-        for (String tableKey : new ArrayList<>(openWriters.keySet())) {
-            OpenTableWriter ctx = openWriters.get(tableKey);
-            if (ctx == null) {
-                continue;
-            }
+        for (TableIdentifier tableKey : new ArrayList<>(openWriters.keySet())) {
             List<MicroBatchCoordinator.CallbackReservation> ready;
-            synchronized (lockFor(ctx.tableHandle.id())) {
+            synchronized (lockFor(tableKey)) {
                 ready = commitLocked(tableKey, trigger);
             }
             callbacks.dispatch(ready);
@@ -197,17 +194,13 @@ final class TableSessionManager {
 
     void commitDueTables(OffsetCallbackDispatcher callbacks) throws Exception {
         long nowMs = System.currentTimeMillis();
-        for (String tableKey : new ArrayList<>(openWriters.keySet())) {
+        for (TableIdentifier tableKey : new ArrayList<>(openWriters.keySet())) {
             if (!microBatchCoordinator.shouldCommit(tableKey, nowMs)) {
-                continue;
-            }
-            OpenTableWriter ctx = openWriters.get(tableKey);
-            if (ctx == null) {
                 continue;
             }
             List<MicroBatchCoordinator.CallbackReservation> ready;
             try {
-                synchronized (lockFor(ctx.tableHandle.id())) {
+                synchronized (lockFor(tableKey)) {
                     if (!microBatchCoordinator.shouldCommit(tableKey, System.currentTimeMillis())) {
                         continue;
                     }
@@ -221,8 +214,7 @@ final class TableSessionManager {
         }
     }
 
-    void evictTable(TableIdentifier id) {
-        String tableKey = id.toString();
+    void evictTable(TableIdentifier tableKey) {
         openWriters.remove(tableKey);
         recoveredTables.remove(tableKey);
         verifiedV1MarkerTables.remove(tableKey);
@@ -230,11 +222,11 @@ final class TableSessionManager {
             microBatchCoordinator.removeTable(tableKey);
         }
         if (stateStore != null) {
-            stateStore.clearTableState(id);
+            stateStore.clearTableState(tableKey);
         }
     }
 
-    void abortQuietly(String tableKey) {
+    void abortQuietly(TableIdentifier tableKey) {
         OpenTableWriter ctx = openWriters.remove(tableKey);
         if (ctx != null && ctx.strategy != null) {
             try {
@@ -246,7 +238,7 @@ final class TableSessionManager {
     }
 
     void abortAllQuietly() {
-        for (String key : new ArrayList<>(openWriters.keySet())) {
+        for (TableIdentifier key : new ArrayList<>(openWriters.keySet())) {
             abortQuietly(key);
         }
     }

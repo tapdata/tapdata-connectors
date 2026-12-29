@@ -21,6 +21,7 @@ import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions;
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
@@ -29,6 +30,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -48,6 +50,46 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TableManagementTest {
+
+    @Test
+    void dottedIdentifiersKeepWritersAndCallbackBarriersSeparate(@TempDir Path dir) throws Exception {
+        CatalogHandle catalog = TestFixtures.newLocalHadoopCatalog(dir, "a.b");
+        catalog.namespaces().createNamespace(Namespace.of("a"));
+        Schema schema = new Schema(List.of(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "name", Types.StringType.get())), Set.of(1));
+        Table first = TestFixtures.createTableWithVersion(
+                catalog, "a.b", "c", schema, PartitionSpec.unpartitioned(), 2, Map.of());
+        Table second = TestFixtures.createTableWithVersion(
+                catalog, "a", "b.c", schema, PartitionSpec.unpartitioned(), 2, Map.of());
+        CommitStateStore store = new CommitStateStore(new TestFixtures.MemoryKVMap());
+        String user = store.commitUser();
+        List<Object> callbacks = new ArrayList<>();
+        IcebergService service = new IcebergService(
+                TestFixtures.newTestConfig(dir, "a.b", 10, 60_000), catalog, store,
+                new TableCommitter(new CommitPlanner(user), user),
+                new MicroBatchCoordinator(10, 60_000), callbacks::add, null);
+        TapTable a = TestFixtures.simpleTapTable("c");
+        TapTable b = TestFixtures.simpleTapTable("a.b.c");
+        try {
+            service.writeRecords(null, List.of(TestFixtures.cdcInsert(
+                    "c", Map.of("id", 1L, "name", "first"), "lane", "1", 1L)), a);
+            service.writeRecords(null, List.of(TestFixtures.cdcInsert(
+                    "a.b.c", Map.of("id", 2L, "name", "second"), "lane", "2", 2L)), b);
+
+            service.afterInitialSync(null, b);
+            assertEquals(List.of(2L), TestFixtures.readAllRows(second).stream()
+                    .map(row -> row.getField("id")).toList());
+            assertTrue(TestFixtures.readAllRows(first).isEmpty());
+            assertTrue(callbacks.isEmpty());
+            service.afterInitialSync(null, a);
+            assertEquals(List.of(1L), TestFixtures.readAllRows(first).stream()
+                    .map(row -> row.getField("id")).toList());
+            assertEquals(2, callbacks.size());
+        } finally {
+            service.stop();
+        }
+    }
 
     @Test
     void createsMissingNamespaceAndTableWithConfiguredVersionPkPartitionAndProperties(

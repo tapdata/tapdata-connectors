@@ -62,6 +62,35 @@ class CommitStateStoreTest {
     }
 
     @Test
+    void separatesDottedNamesAndNamespaceLevelsAcrossRestartAndClear() {
+        InMemoryKVMap kv = new InMemoryKVMap();
+        CommitStateStore store = new CommitStateStore(kv);
+        TableIdentifier first = TableIdentifier.of("a.b", "c");
+        TableIdentifier second = TableIdentifier.of("a", "b.c");
+        TableIdentifier nested = TableIdentifier.of("a", "b", "c");
+        assertEquals("iceberg.table.db.orders.seq", CommitStateStore.seqKey(TableIdentifier.of("db", "orders")));
+        // An older deployment may have persisted ambiguous state. Never claim its files.
+        kv.put("iceberg.table.a.b.c.pending", "legacy");
+        kv.put("iceberg.table.a.b.c.seq", "legacy");
+        assertNull(store.pendingFiles(first));
+        assertEquals(1, store.nextSeq(first));
+        store.markCommitted(first, 4);
+        store.savePending(first, 5, List.of("first"));
+        store.savePending(second, 1, List.of("second"));
+
+        CommitStateStore restarted = new CommitStateStore(kv);
+        assertEquals(1, restarted.nextSeq(second));
+        assertEquals(1, restarted.nextSeq(nested));
+        assertNull(restarted.pendingFiles(nested));
+        assertEquals(List.of("second"), restarted.pendingFiles(second).getFiles());
+        restarted.clearTableState(second);
+        assertEquals("legacy", kv.get("iceberg.table.a.b.c.pending"));
+        assertEquals("legacy", kv.get("iceberg.table.a.b.c.seq"));
+        assertEquals(5, restarted.nextSeq(first));
+        assertEquals(List.of("first"), restarted.pendingFiles(first).getFiles());
+    }
+
+    @Test
     void persistsCommitUserSeqPendingAndLaneOffset() {
         InMemoryKVMap kv = new InMemoryKVMap();
         CommitStateStore store = new CommitStateStore(kv);

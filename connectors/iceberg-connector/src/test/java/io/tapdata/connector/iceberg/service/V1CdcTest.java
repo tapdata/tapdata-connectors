@@ -15,6 +15,7 @@ import io.tapdata.entity.schema.TapTable;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
@@ -62,7 +63,7 @@ class V1CdcTest {
             Field writers = TableSessionManager.class.getDeclaredField("openWriters");
             writers.setAccessible(true);
             var writer = (TableSessionManager.OpenTableWriter)
-                    ((Map<?, ?>) writers.get(sessions.get(service))).get("db.t");
+                    ((Map<?, ?>) writers.get(sessions.get(service))).get(TableIdentifier.of("db", "t"));
             Field pending = AppendOnlyStrategy.class.getDeclaredField("pendingRecords");
             pending.setAccessible(true);
             pending.setLong(writer.strategy, OperationMarkerColumn.MAX_ROWS_PER_COMMIT - 1);
@@ -70,7 +71,7 @@ class V1CdcTest {
             service.writeRecords(null, List.of(
                     TestFixtures.cdcInsert("t", Map.of("id", 2L), "lane", "2", 2L),
                     TestFixtures.cdcInsert("t", Map.of("id", 3L), "lane", "3", 3L)), tapTable);
-            assertEquals(1, coordinator.captureCommitTarget("db.t").getBufferedRecords());
+            assertEquals(1, coordinator.captureCommitTarget(TableIdentifier.of("db", "t")).getBufferedRecords());
             assertEquals(List.of("1"), seen);
             service.writeRecords(null, List.of(TestFixtures.initialInsert("t", Map.of("id", 4L))), tapTable);
             assertEquals(List.of("1", "2", "3"), seen);
@@ -156,7 +157,7 @@ class V1CdcTest {
         }
 
         try (CatalogHandle reader = TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {
-            Table table = reader.catalog().loadTable(org.apache.iceberg.catalog.TableIdentifier.of("db", "v1_orders"));
+            Table table = reader.catalog().loadTable(TableIdentifier.of("db", "v1_orders"));
             List<Record> all = TestFixtures.readAllRows(table);
             // 3 (commit 1) + 0 (replayed offset 12 filtered) + 1 (insert id=2) + 2 (PK update 2->3 split into D + I) = 6 rows
             assertEquals(6, all.size());
@@ -215,7 +216,7 @@ class V1CdcTest {
             svc.stop();
         }
         try (CatalogHandle reader = TestFixtures.newLocalHadoopCatalog(tempDir, "db")) {
-            Table table = reader.catalog().loadTable(org.apache.iceberg.catalog.TableIdentifier.of("db", "v1_bulk"));
+            Table table = reader.catalog().loadTable(TableIdentifier.of("db", "v1_bulk"));
             assertEquals(1000, TestFixtures.readAllRows(table).size());
             assertEquals(1000, callbacks.size());
         }

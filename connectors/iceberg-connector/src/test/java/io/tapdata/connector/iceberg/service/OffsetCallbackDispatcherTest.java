@@ -4,6 +4,7 @@ import io.tapdata.connector.iceberg.commit.MicroBatchCoordinator;
 import io.tapdata.connector.iceberg.exception.IcebergConnectorException;
 import io.tapdata.entity.event.TapCallbackOffset;
 import io.tapdata.entity.event.control.HeartbeatEvent;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -26,23 +27,23 @@ class OffsetCallbackDispatcherTest {
         OffsetCallbackDispatcher dispatcher = new OffsetCallbackDispatcher(coordinator,
                 offset -> seen.add(((TapCallbackOffset) offset).get(TapCallbackOffset.KEY_STREAM_OFFSET)),
                 null, failure -> fail(failure));
-        coordinator.acceptCdc("a", 1, Set.of("lane"), 1);
+        coordinator.acceptCdc(TableIdentifier.of("a"), 1, Set.of("lane"), 1);
         coordinator.reserveCdcOffset("lane", new TapCallbackOffset().streamOffset("1"));
         CountDownLatch claimed = new CountDownLatch(1);
         CountDownLatch resume = new CountDownLatch(1);
         var executor = Executors.newSingleThreadExecutor();
         try {
             var first = executor.submit(() -> {
-                var ready = coordinator.markCommitted(coordinator.captureCommitTarget("a"));
+                var ready = coordinator.markCommitted(coordinator.captureCommitTarget(TableIdentifier.of("a")));
                 claimed.countDown();
                 assertTrue(resume.await(5, TimeUnit.SECONDS));
                 dispatcher.dispatch(ready);
                 return null;
             });
             assertTrue(claimed.await(5, TimeUnit.SECONDS));
-            coordinator.acceptCdc("b", 1, Set.of("lane"), 2);
+            coordinator.acceptCdc(TableIdentifier.of("b"), 1, Set.of("lane"), 2);
             coordinator.reserveCdcOffset("lane", new TapCallbackOffset().streamOffset("2"));
-            dispatcher.dispatch(coordinator.markCommitted(coordinator.captureCommitTarget("b")));
+            dispatcher.dispatch(coordinator.markCommitted(coordinator.captureCommitTarget(TableIdentifier.of("b"))));
             dispatcher.handleHeartbeat(heartbeat());
             assertTrue(seen.isEmpty(), seen.toString());
             resume.countDown();

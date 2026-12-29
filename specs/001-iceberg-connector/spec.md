@@ -673,9 +673,11 @@ public interface CommitStateStore {
 | 键 | 值 | 写入时机 |
 | --- | --- | --- |
 | `iceberg.commit-user` | JSON：`{version, commitUser}` | 任务首次启动，`putIfAbsent` |
-| `iceberg.table.<namespace>.<table>.seq` | JSON：`{version, nextSeq}` | 每次提交成功后、位点回调前；启动恢复 R2 发现更大快照序号时同步 |
-| `iceberg.table.<namespace>.<table>.pending` | JSON：`{version, seq, files}` | `complete()` 后、`commit()` 前写入；`COMMITTED` 或 `FAILED` 删文件后清除；`OUTCOME_UNKNOWN` 保留 |
+| `<tablePrefix>.seq` | JSON：`{version, nextSeq}` | 每次提交成功后、位点回调前；启动恢复 R2 发现更大快照序号时同步 |
+| `<tablePrefix>.pending` | JSON：`{version, seq, files}` | `complete()` 后、`commit()` 前写入；`COMMITTED` 或 `FAILED` 删文件后清除；`OUTCOME_UNKNOWN` 保留 |
 | `iceberg.lane.<lane>.offset` | JSON：`{version, offset}` 或位点序列化形式 | 每次提交成功后、位点回调前（仅 V1） |
+
+内存中的表锁、写入器和微批栅栏均以 Iceberg `TableIdentifier` 为键。单层非空命名空间和表名都不含点时，`<tablePrefix>` 沿用 `iceberg.table.<namespace>.<table>`。其余标识使用 `iceberg.table-v2.` 加每层命名空间和表名的 `长度:原文`（Java UTF-16 长度），例如 `3:a.b1:c` 与 `1:a3:b.c`。升级时不读取或清理归属不明的旧键，按本表快照恢复序号。若历史快照已过期或存在旧 pending，升级前需核对每张表的序号和文件归属。
 
 设计沿用本仓库 `PaimonCommitStateStore` 的做法：带 `version` 字段、读后校验、`save` 时检查提交者 ID 未变且序号没有倒退，异常或不一致一律抛 `ICEBERG_STATE_CORRUPTED`。
 
@@ -684,13 +686,13 @@ public interface CommitStateStore {
 ```java
 public interface MicroBatchCoordinator {
     /** 登记一批 CDC 事件及其涉及的 sourceLane 集合，更新各表世代并返回是否触发提交。 */
-    Decision acceptCdc(String tableKey, int recordCount, Set<String> sourceLanes, long nowMs);
+    Decision acceptCdc(TableIdentifier tableKey, int recordCount, Set<String> sourceLanes, long nowMs);
 
     /** 登记一批带位点的 CDC 事件对应的回调保留项（按 sourceLane 有序入队，绑定当前未决表世代栅栏）。 */
     void reserveCdcOffset(String sourceLane, TapCallbackOffset offset);
 
     /** 登记一批初始同步事件（初始同步只按条数触发，不参与位点栅栏）。 */
-    void acceptInitial(String tableKey, int recordCount);
+    void acceptInitial(TableIdentifier tableKey, int recordCount);
 
     /**
      * 登记一条不产生数据文件的控制事件位点（心跳等）。
@@ -700,12 +702,12 @@ public interface MicroBatchCoordinator {
     CallbackReservation registerControl(String sourceLane, TapCallbackOffset offset);
 
     /** 捕获当前表的提交世代快照（提交前调用）。 */
-    CommitTarget captureCommitTarget(String tableKey);
+    CommitTarget captureCommitTarget(TableIdentifier tableKey);
 
     /** 标记目标世代已提交，推进各 sourceLane 栅栏并返回当前已全部就绪的有序回调列表。 */
     List<CallbackReservation> markCommitted(CommitTarget target);
 
-    boolean shouldCommit(String tableKey, long nowMs);   // 供调度线程轮询
+    boolean shouldCommit(TableIdentifier tableKey, long nowMs);   // 供调度线程轮询
 }
 ```
 
@@ -911,7 +913,7 @@ SELECT * FROM (
 对物理表 T，提交序号 `seq = nextSeq(T)`：
 
 1. 取表锁；关闭 T 的打开文件写入器，得到 data 文件清单和 delete 文件清单（文件名经 `OutputFileFactory.builderFor(table, 0, seq).operationId(commitUser)` 生成，便于排障），并调用 `MicroBatchCoordinator.captureCommitTarget(T)` 捕获本表世代快照。
-2. 将本批待提交的全部 data/delete 文件路径及 `seq` 持久化到 `CommitStateStore` 的 `iceberg.table.<ns>.<table>.pending`（用于失败或重启后的 R3 清理）。
+2. 将本批待提交的全部 data/delete 文件路径及 `seq` 持久化到 `CommitStateStore` 的 `<tablePrefix>.pending`（用于失败或重启后的 R3 清理）。
 3. `table.refresh()`；由 `CommitPlanner.plan()`（§4.7）组织操作：无 delete 文件 → `table.newAppend()` 并逐个 `appendFile`；有 → `table.newRowDelta()` 并逐个 `addRows` / `addDeletes`。不调用任何 `validate*`。
 4. 设置快照摘要属性：
    - `tapdata.job-id` = 提交者 ID

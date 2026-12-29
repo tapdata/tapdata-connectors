@@ -1,6 +1,7 @@
 package io.tapdata.connector.iceberg.commit;
 
 import io.tapdata.entity.event.TapCallbackOffset;
+import org.apache.iceberg.catalog.TableIdentifier;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -56,17 +57,17 @@ public final class MicroBatchCoordinator {
     }
 
     public static final class CommitTarget {
-        private final String tableKey;
+        private final TableIdentifier tableKey;
         private final long targetGeneration;
         private final long bufferedRecords;
 
-        public CommitTarget(String tableKey, long targetGeneration, long bufferedRecords) {
+        public CommitTarget(TableIdentifier tableKey, long targetGeneration, long bufferedRecords) {
             this.tableKey = tableKey;
             this.targetGeneration = targetGeneration;
             this.bufferedRecords = bufferedRecords;
         }
 
-        public String getTableKey() {
+        public TableIdentifier getTableKey() {
             return tableKey;
         }
 
@@ -82,14 +83,14 @@ public final class MicroBatchCoordinator {
     public static final class CallbackReservation {
         private final String sourceLane;
         private final TapCallbackOffset payload;
-        private final Map<String, Long> requiredTableGenerations;
+        private final Map<TableIdentifier, Long> requiredTableGenerations;
         private final boolean controlEvent;
         private boolean inFlight; // guarded by the coordinator lock, only possible on a lane head
 
         CallbackReservation(
                 String sourceLane,
                 TapCallbackOffset payload,
-                Map<String, Long> requiredTableGenerations,
+                Map<TableIdentifier, Long> requiredTableGenerations,
                 boolean controlEvent) {
             this.sourceLane = sourceLane;
             this.payload = payload;
@@ -109,8 +110,8 @@ public final class MicroBatchCoordinator {
             return controlEvent;
         }
 
-        boolean isSatisfiedBy(Map<String, TableBatchState> tables) {
-            for (Map.Entry<String, Long> req : requiredTableGenerations.entrySet()) {
+        boolean isSatisfiedBy(Map<TableIdentifier, TableBatchState> tables) {
+            for (Map.Entry<TableIdentifier, Long> req : requiredTableGenerations.entrySet()) {
                 TableBatchState st = tables.get(req.getKey());
                 long committed = st == null ? Long.MAX_VALUE : st.committedGeneration;
                 if (committed < req.getValue()) {
@@ -133,7 +134,7 @@ public final class MicroBatchCoordinator {
     private final Object lock = new Object();
     private final int microBatchMaxRecords;
     private final long commitIntervalMs;
-    private final Map<String, TableBatchState> tables = new LinkedHashMap<>();
+    private final Map<TableIdentifier, TableBatchState> tables = new LinkedHashMap<>();
     private final Map<String, Deque<CallbackReservation>> laneQueues = new LinkedHashMap<>();
 
     public MicroBatchCoordinator(int microBatchMaxRecords, long commitIntervalMs) {
@@ -147,8 +148,8 @@ public final class MicroBatchCoordinator {
         this.commitIntervalMs = commitIntervalMs;
     }
 
-    public boolean acceptInitial(String tableKey, int recordCount) {
-        requireNonBlank(tableKey, "tableKey");
+    public boolean acceptInitial(TableIdentifier tableKey, int recordCount) {
+        Objects.requireNonNull(tableKey, "tableKey");
         if (recordCount < 0) {
             throw new IllegalArgumentException("recordCount must be >= 0");
         }
@@ -161,8 +162,8 @@ public final class MicroBatchCoordinator {
     }
 
     public Decision acceptCdc(
-            String tableKey, int recordCount, Set<String> sourceLanes, long nowMs) {
-        requireNonBlank(tableKey, "tableKey");
+            TableIdentifier tableKey, int recordCount, Set<String> sourceLanes, long nowMs) {
+        Objects.requireNonNull(tableKey, "tableKey");
         if (recordCount < 0) {
             throw new IllegalArgumentException("recordCount must be >= 0");
         }
@@ -202,7 +203,7 @@ public final class MicroBatchCoordinator {
         requireNonBlank(sourceLane, "sourceLane");
         Objects.requireNonNull(offset, "offset");
         synchronized (lock) {
-            Map<String, Long> barrier = snapshotLaneBarrierLocked(sourceLane);
+            Map<TableIdentifier, Long> barrier = snapshotLaneBarrierLocked(sourceLane);
             CallbackReservation reservation =
                     new CallbackReservation(sourceLane, offset, barrier, false);
             laneQueue(sourceLane).addLast(reservation);
@@ -220,7 +221,7 @@ public final class MicroBatchCoordinator {
         requireNonBlank(sourceLane, "sourceLane");
         Objects.requireNonNull(offset, "offset");
         synchronized (lock) {
-            Map<String, Long> barrier = snapshotLaneBarrierLocked(sourceLane);
+            Map<TableIdentifier, Long> barrier = snapshotLaneBarrierLocked(sourceLane);
             CallbackReservation reservation =
                     new CallbackReservation(sourceLane, offset, barrier, true);
             Deque<CallbackReservation> queue = laneQueue(sourceLane);
@@ -229,8 +230,8 @@ public final class MicroBatchCoordinator {
         }
     }
 
-    public CommitTarget captureCommitTarget(String tableKey) {
-        requireNonBlank(tableKey, "tableKey");
+    public CommitTarget captureCommitTarget(TableIdentifier tableKey) {
+        Objects.requireNonNull(tableKey, "tableKey");
         synchronized (lock) {
             TableBatchState state = table(tableKey);
             return new CommitTarget(tableKey, state.acceptedGeneration, state.bufferedRecordCount);
@@ -266,8 +267,8 @@ public final class MicroBatchCoordinator {
         }
     }
 
-    public boolean shouldCommit(String tableKey, long nowMs) {
-        requireNonBlank(tableKey, "tableKey");
+    public boolean shouldCommit(TableIdentifier tableKey, long nowMs) {
+        Objects.requireNonNull(tableKey, "tableKey");
         synchronized (lock) {
             TableBatchState state = tables.get(tableKey);
             if (state == null || state.bufferedRecordCount <= 0) {
@@ -281,7 +282,7 @@ public final class MicroBatchCoordinator {
         }
     }
 
-    public boolean hasBufferedRecords(String tableKey) {
+    public boolean hasBufferedRecords(TableIdentifier tableKey) {
         synchronized (lock) {
             TableBatchState state = tables.get(tableKey);
             return state != null && state.bufferedRecordCount > 0;
@@ -295,7 +296,7 @@ public final class MicroBatchCoordinator {
         }
     }
 
-    public void removeTable(String tableKey) {
+    public void removeTable(TableIdentifier tableKey) {
         synchronized (lock) {
             tables.remove(tableKey);
         }
@@ -337,9 +338,9 @@ public final class MicroBatchCoordinator {
         }
     }
 
-    private Map<String, Long> snapshotLaneBarrierLocked(String sourceLane) {
-        Map<String, Long> barrier = new LinkedHashMap<>();
-        for (Map.Entry<String, TableBatchState> entry : tables.entrySet()) {
+    private Map<TableIdentifier, Long> snapshotLaneBarrierLocked(String sourceLane) {
+        Map<TableIdentifier, Long> barrier = new LinkedHashMap<>();
+        for (Map.Entry<TableIdentifier, TableBatchState> entry : tables.entrySet()) {
             Long gen = entry.getValue().lastAcceptedGenerationByLane.get(sourceLane);
             if (gen != null && gen > entry.getValue().committedGeneration) {
                 barrier.put(entry.getKey(), gen);
@@ -348,7 +349,7 @@ public final class MicroBatchCoordinator {
         return barrier.isEmpty() ? Collections.emptyMap() : barrier;
     }
 
-    private TableBatchState table(String tableKey) {
+    private TableBatchState table(TableIdentifier tableKey) {
         return tables.computeIfAbsent(tableKey, k -> new TableBatchState());
     }
 

@@ -234,11 +234,26 @@ public class CommitStateStore {
     }
 
     public static String seqKey(TableIdentifier table) {
-        return "iceberg.table." + table.namespace() + "." + table.name() + ".seq";
+        return tablePrefix(table) + ".seq";
     }
 
     public static String pendingKey(TableIdentifier table) {
-        return "iceberg.table." + table.namespace() + "." + table.name() + ".pending";
+        return tablePrefix(table) + ".pending";
+    }
+
+    // TableIdentifier.toString() drops component boundaries. Keep unambiguous legacy keys.
+    // https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/api/src/main/java/org/apache/iceberg/catalog/TableIdentifier.java#L84-L108
+    private static String tablePrefix(TableIdentifier table) {
+        String[] levels = table.namespace().levels();
+        if (levels.length == 1 && !levels[0].isEmpty()
+                && !levels[0].contains(".") && !table.name().contains(".")) {
+            return "iceberg.table." + levels[0] + "." + table.name();
+        }
+        StringBuilder key = new StringBuilder("iceberg.table-v2.");
+        for (String level : levels) {
+            key.append(level.length()).append(':').append(level);
+        }
+        return key.append(table.name().length()).append(':').append(table.name()).toString();
     }
 
     public static String laneOffsetKey(String sourceLane) {

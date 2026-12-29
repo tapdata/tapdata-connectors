@@ -273,7 +273,6 @@ public class IcebergService {
             return new WriteListResult<>();
         }
         TableIdentifier id = tableResolver.identifierOf(tapTable.getName());
-        String tableKey = id.toString();
         List<MicroBatchCoordinator.CallbackReservation> readyCallbacks = new ArrayList<>();
         WriteListResult<TapRecordEvent> result = new WriteListResult<>();
 
@@ -282,7 +281,7 @@ public class IcebergService {
             try {
                 TableHandle tableHandle = tableResolver.load(id);
                 sessions.ensureRecoveredLocked(tableHandle);
-                sessions.ensureV1MarkerColumnsLocked(tableHandle, tableKey, tapTable);
+                sessions.ensureV1MarkerColumnsLocked(tableHandle, tapTable);
                 WriteAdmissionValidator.BatchMetadata meta =
                         admissionValidator.validate(
                                 events, tapTable, tableHandle, callbackDispatcher.isBound());
@@ -296,7 +295,7 @@ public class IcebergService {
 
                 for (TapRecordEvent event : events) {
                     if (writerCtx.strategy.requiresRollBeforeNextWrite()) {
-                        readyCallbacks.addAll(rollSegment(tableKey, meta, counts));
+                        readyCallbacks.addAll(rollSegment(id, meta, counts));
                         writerCtx =
                                 sessions.getOrCreateWriterLocked(
                                         tableHandle, stage, meta.getPrimaryKeyFieldIds(), readyCallbacks);
@@ -313,7 +312,7 @@ public class IcebergService {
                                     offsetReplayFilter,
                                     counts);
                     if (outcome == EventRecordWriter.CdcResult.ROLL_REQUIRED) {
-                        readyCallbacks.addAll(rollSegment(tableKey, meta, counts));
+                        readyCallbacks.addAll(rollSegment(id, meta, counts));
                         writerCtx =
                                 sessions.getOrCreateWriterLocked(
                                         tableHandle, stage, meta.getPrimaryKeyFieldIds(), readyCallbacks);
@@ -327,7 +326,7 @@ public class IcebergService {
                 result.incrementInserted(counts.inserted);
                 result.incrementModified(counts.updated);
                 result.incrementRemove(counts.deleted);
-                readyCallbacks.addAll(settleBatch(tableKey, events, tapTable.getName(), meta, counts));
+                readyCallbacks.addAll(settleBatch(id, events, tapTable.getName(), meta, counts));
             } catch (IOException e) {
                 IcebergConnectorException wrapped =
                         new IcebergConnectorException(
@@ -335,13 +334,13 @@ public class IcebergService {
                                 "Failed writing Iceberg data files for table " + id + ": " + e.getMessage(),
                                 e,
                                 config.getSecretRedactor());
-                failBatch(tableKey, events, wrapped);
+                failBatch(id, events, wrapped);
                 throw wrapped;
             } catch (IcebergConnectorException e) {
-                failBatch(tableKey, events, e);
+                failBatch(id, events, e);
                 throw e;
             } catch (RuntimeException e) {
-                failBatch(tableKey, events, e);
+                failBatch(id, events, e);
                 throw e;
             }
         }
@@ -378,7 +377,7 @@ public class IcebergService {
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         List<MicroBatchCoordinator.CallbackReservation> readyCallbacks;
         synchronized (sessions.lockFor(id)) {
-            readyCallbacks = sessions.commitLocked(id.toString(), CommitTrigger.DDL);
+            readyCallbacks = sessions.commitLocked(id, CommitTrigger.DDL);
             tableResolver.drop(id, true);
             sessions.evictTable(id);
         }
@@ -393,7 +392,7 @@ public class IcebergService {
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         List<MicroBatchCoordinator.CallbackReservation> readyCallbacks;
         synchronized (sessions.lockFor(id)) {
-            readyCallbacks = sessions.commitLocked(id.toString(), CommitTrigger.DDL);
+            readyCallbacks = sessions.commitLocked(id, CommitTrigger.DDL);
             TableHandle handle = tableResolver.load(id);
             handle.table().refresh();
             handle.table()
@@ -449,7 +448,7 @@ public class IcebergService {
         List<MicroBatchCoordinator.CallbackReservation> ready;
         synchronized (sessions.lockFor(id)) {
             checkStickyFailure();
-            ready = sessions.commitLocked(id.toString(), CommitTrigger.FINAL);
+            ready = sessions.commitLocked(id, CommitTrigger.FINAL);
         }
         callbackDispatcher.dispatch(ready);
     }
@@ -521,7 +520,7 @@ public class IcebergService {
     }
 
     private List<MicroBatchCoordinator.CallbackReservation> rollSegment(
-            String tableKey, WriteAdmissionValidator.BatchMetadata meta, EventRecordWriter.Counts counts)
+            TableIdentifier tableKey, WriteAdmissionValidator.BatchMetadata meta, EventRecordWriter.Counts counts)
             throws Exception {
         // A split PK change is counted only once, after its pending insert. Reserve offsets
         // for the full batch in settleBatch so no callback can acknowledge a partial event.
@@ -536,7 +535,7 @@ public class IcebergService {
     }
 
     private List<MicroBatchCoordinator.CallbackReservation> settleBatch(
-            String tableKey,
+            TableIdentifier tableKey,
             List<TapRecordEvent> events,
             String tableName,
             WriteAdmissionValidator.BatchMetadata meta,
@@ -567,7 +566,7 @@ public class IcebergService {
         return Collections.emptyList();
     }
 
-    private void failBatch(String tableKey, List<TapRecordEvent> events, Exception e) {
+    private void failBatch(TableIdentifier tableKey, List<TapRecordEvent> events, Exception e) {
         sessions.abortQuietly(tableKey);
         IcebergErrorCode code =
                 e instanceof IcebergConnectorException
@@ -575,7 +574,7 @@ public class IcebergService {
                         : IcebergErrorCode.ICEBERG_WRITE_FAILED;
         if (code != IcebergErrorCode.ICEBERG_COMMIT_FAILED
                 && code != IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN) {
-            logWriteRejected(tableKey, code, events.size(), e.getMessage());
+            logWriteRejected(tableKey.toString(), code, events.size(), e.getMessage());
         }
         recordStickyFailure(e);
     }
