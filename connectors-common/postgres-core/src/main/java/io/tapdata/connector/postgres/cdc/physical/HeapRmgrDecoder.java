@@ -18,11 +18,11 @@ import static io.tapdata.connector.postgres.cdc.physical.WalConstants.*;
  * one or more {@link NormalRedo} DML events, reproducing the WAL framing of
  * {@code heap_xlog_insert/update/delete} and {@code heap_xlog_multi_insert}.
  *
- * <p>Under {@code wal_level=replica} without {@code REPLICA IDENTITY FULL} the
+ * <p>Under {@code wal_level=replica} even with {@code REPLICA IDENTITY FULL} the
  * old tuple is not in WAL and UPDATE's new tuple is often prefix/suffix
  * compressed against it; both are recovered by using FPIs as anchors and a
  * {@link PageStateCache} that re-applies subsequent records to keep the page
- * image current. When the source already provides full tuples (RI FULL or
+ * image current. When the source already provides full tuples (
  * {@code wal_level=logical}), pass a null cache or set the bypass flag.</p>
  *
  * @author Jarad
@@ -51,8 +51,8 @@ public final class HeapRmgrDecoder {
             this.toastFetcher = toastFetcher;
         }
 
-        boolean trackingEnabled(RelationInfo rel) {
-            return cache != null && !walLevelLogical && !rel.replicaIdentityFull;
+        boolean trackingEnabled() {
+            return cache != null && !walLevelLogical;
         }
 
         void log(String fmt, Object... args) {
@@ -388,7 +388,7 @@ public final class HeapRmgrDecoder {
      * </ul>
      */
     private static CachedPage primePage(Ctx ctx, RelationInfo rel, XLogRecord.BlockRef b, boolean initFlag) {
-        if (b == null || !ctx.trackingEnabled(rel)) {
+        if (b == null || !ctx.trackingEnabled()) {
             return null;
         }
         if (b.hasImage) {
@@ -415,6 +415,11 @@ public final class HeapRmgrDecoder {
             CachedPage cp = ctx.cache.getOrCreate(b.relNumber, b.blockNumber);
             cp.clear();
             return cp;
+        }
+        // An inline INSERT or UPDATE can seed individual offsets on a cold page.
+        // Do not allocate pages for DELETEs that cannot contribute a tuple.
+        if (b.hasData && b.data.length > 0) {
+            return ctx.cache.getOrCreate(b.relNumber, b.blockNumber);
         }
         return ctx.cache.get(b.relNumber, b.blockNumber);
     }

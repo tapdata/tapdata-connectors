@@ -247,6 +247,39 @@ public class HeapRmgrDecoderTest {
     }
 
     @Test
+    void replicaLevelTracksKnownRowsEvenWithFullReplicaIdentity() {
+        RelationInfo full = new RelationInfo("public", "t", REL.columns, REL.keyColumns, true);
+        HeapRmgrDecoder.Ctx ctx = new HeapRmgrDecoder.Ctx(new PageStateCache(), false, null);
+        XLogRecord insert = new XLogRecord();
+        insert.rmid = RM_HEAP_ID;
+        insert.info = XLOG_HEAP_INSERT;
+        insert.mainData = new byte[]{2, 0, 0};
+        insert.blocks.add(block0(tuple(102, "old")));
+        HeapRmgrDecoder.decode(insert, full, ctx);
+
+        // A prefix-compressed UPDATE carries no copy of the four-byte key.
+        XLogRecord change = new XLogRecord();
+        change.rmid = RM_HEAP_ID;
+        change.info = XLOG_HEAP_UPDATE;
+        change.mainData = new byte[]{0, 0, 0, 0, 2, 0, 0, XLH_UPDATE_PREFIX_FROM_OLD, 0, 0, 0, 0, 3, 0};
+        byte[] updated = tuple(102, "new");
+        ByteArrayOutputStream delta = new ByteArrayOutputStream();
+        u16(delta, 4);
+        delta.write(updated, 0, 6);
+        delta.write(updated, 10, updated.length - 10);
+        change.blocks.add(block0(delta.toByteArray()));
+        NormalRedo result = HeapRmgrDecoder.decode(change, full, ctx).get(0);
+        assertEquals(102, result.getRedoRecord().get("a"));
+        assertEquals("new", result.getRedoRecord().get("b"));
+
+        NormalRedo deleted = HeapRmgrDecoder.decode(deleteWithoutOldTuple(42, 3), full, ctx).get(0);
+        assertNotNull(deleted.getUndoRecord());
+        assertEquals(102, deleted.getUndoRecord().get("a"));
+        NormalRedo unknown = HeapRmgrDecoder.decode(deleteWithoutOldTuple(43, 1), full, ctx).get(0);
+        assertTrue(unknown.getUndoRecord() == null || unknown.getUndoRecord().isEmpty());
+    }
+
+    @Test
     public void testInsert() {
         XLogRecord rec = new XLogRecord();
         rec.rmid = RM_HEAP_ID;
