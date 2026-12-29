@@ -263,7 +263,7 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
     private long pendingRedoCount;
     private long lastPendingWarnMs;
     /* Page-state cache for in-memory mini-redo: enables UPDATE/DELETE before/after
-     * recovery under wal_level=replica without REPLICA IDENTITY FULL. Touched
+     * recovery under wal_level=replica even with REPLICA IDENTITY FULL. Touched
      * only from the single consumer thread; see applyDecoded(). */
     private PageStateCache pageCache;
     private boolean walLevelLogical;
@@ -622,7 +622,7 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
                                 + "timeline's WAL segments are not named under the new timeline. UPDATE/DELETE "
                                 + "before-images on hot pages may be null until the first checkpoint on the new "
                                 + "timeline completes. For full before-image coverage after switchover, consider "
-                                + "REPLICA IDENTITY FULL or wal_level=logical on heavily-updated tables.",
+                                + "wal_level=logical with REPLICA IDENTITY FULL.",
                         savedTimeline, currentTimeline);
             } else {
                 // No checkpoint redo at or before the emit position is reachable: a
@@ -635,8 +635,8 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
                                 + "emit position {} is reachable (saved offset stranded behind a later checkpoint, a standby, "
                                 + "or pg_control_checkpoint() not granted). UPDATE/DELETE before-images on hot pages (e.g. "
                                 + "bmsql_district) stay null until the stream crosses the next checkpoint's fresh FPI. Grant "
-                                + "EXECUTE on pg_control_checkpoint() to the connection user (or add it to pg_monitor), set "
-                                + "REPLICA IDENTITY FULL on the source tables, or use wal_level=logical for immediate coverage.",
+                                + "EXECUTE on pg_control_checkpoint() to the connection user (or add it to pg_monitor), or use "
+                                + "wal_level=logical with REPLICA IDENTITY FULL for future changes.",
                         startLsn);
             }
         }
@@ -2326,7 +2326,7 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
                 continue;
             }
             RelationInfo rel = catalog.lookup(b.relNumber);
-            if (rel == null || rel.replicaIdentityFull || !allowed(rel)) {
+            if (rel == null || !allowed(rel)) {
                 continue;
             }
             byte[] page = PageImageExtractor.reconstructPage(b);
@@ -3419,15 +3419,15 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
                 tapLogger.warn("Physical WAL miner has emitted {} UPDATE/DELETE without a before-image due to "
                                 + "page-state cache misses under wal_level=replica. This affects large/cold tables whose "
                                 + "working set exceeds the page cache ({} pages) within a checkpoint cycle. Raise "
-                                + "TAPDATA_WAL_getPageCacheCapacity(), or set REPLICA IDENTITY FULL on those tables, or use "
-                                + "wal_level=logical, to restore full before-image coverage.",
+                                + "TAPDATA_WAL_getPageCacheCapacity(), or use "
+                                + "wal_level=logical with REPLICA IDENTITY FULL for future changes.",
                         nullImageCount, getPageCacheCapacity());
             } else {
                 tapLogger.warn("Physical WAL miner has emitted {} UPDATE/DELETE without a before-image under "
                                 + "wal_level=replica. The page cache is unbounded, so these are pages whose "
                                 + "post-checkpoint FPI falls outside the read window (rows last written before the warm-up "
-                                + "anchor, e.g. deletes on FIFO/queue tables). Set REPLICA IDENTITY FULL on those tables, "
-                                + "or use wal_level=logical, to restore full before-image coverage.",
+                                + "anchor, e.g. deletes on FIFO/queue tables). For future changes, "
+                                + "use wal_level=logical with REPLICA IDENTITY FULL.",
                         nullImageCount);
             }
         }
@@ -3484,7 +3484,10 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
                 || ("DELETE".equals(r.getOperation()) && (before == null || before.isEmpty())
                     && (after == null || after.isEmpty()))) {
             throw new IllegalStateException("Missing WAL row for " + r.getOperation() + " on "
-                    + r.getNameSpace() + "." + r.getTableName() + " at " + lsnStr(redoLsn(r)));
+                    + r.getNameSpace() + "." + r.getTableName() + " at " + lsnStr(redoLsn(r))
+                    + ". Do not skip this transaction. Retry from the last committed offset with retained WAL for page recovery."
+                    + " If reconstruction is impossible, resnapshot from a consistent position."
+                    + (walLevelLogical ? "" : " For future changes use wal_level=logical with REPLICA IDENTITY FULL."));
         }
         switch (NormalRedo.OperationEnum.valueOf(r.getOperation())) {
             case INSERT:
@@ -3830,7 +3833,7 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
         }
         if (after == null || after.get("attname") == null) {
             tapLogger.warn("Physical WAL miner could not decode a pg_attribute update for {}.{} (attnum={}); "
-                    + "the after-image is unavailable under wal_level=replica. Set REPLICA IDENTITY FULL or use "
+                    + "the after-image is unavailable under wal_level=replica. Use "
                     + "wal_level=logical for reliable ALTER/DROP/RENAME COLUMN capture.", t.schema, t.table, attnum);
             return;
         }
@@ -4882,7 +4885,7 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
         if (queryIsInRecovery()) {
             tapLogger.warn("Physical WAL miner is connected to a standby (hot recovery); CHECKPOINT here would not "
                     + "emit FPIs into the WAL stream. Run CHECKPOINT on the primary before starting the task to "
-                    + "ensure full UPDATE/DELETE before-image recovery, or set REPLICA IDENTITY FULL on the source tables.");
+                    + "ensure full UPDATE/DELETE before-image recovery, or use wal_level=logical with REPLICA IDENTITY FULL.");
             return false;
         }
         try {
@@ -4894,7 +4897,7 @@ public class PhysicalWalLogMiner extends AbstractWalLogMiner {
         } catch (Throwable e) {
             tapLogger.warn("Physical WAL miner could not issue seed CHECKPOINT ({}); before-image coverage will "
                     + "improve only after the next natural checkpoint. Grant pg_checkpoint role to the user, or "
-                    + "set REPLICA IDENTITY FULL on the source tables to avoid this.", e.getMessage());
+                    + "use wal_level=logical with REPLICA IDENTITY FULL for future changes.", e.getMessage());
             return false;
         }
     }
