@@ -24,10 +24,13 @@ import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -138,7 +141,13 @@ class CustomConnectorTest {
 		@Test
 		@Timeout(15)
 		@DisplayName("timeout should interrupt script thread instead of Thread.stop")
-		void timeoutShouldNotUseThreadStop() {
+		void timeoutShouldNotUseThreadStop() throws Throwable {
+			AtomicReference<Thread> runner = new AtomicReference<>();
+			doAnswer(invocation -> {
+				runner.set(Thread.currentThread());
+				return invocation.callRealMethod();
+			}).when(customConnector).onStart(any());
+
 			Log log = mock(Log.class);
 			TapConnectionContext connectionContext = new TapConnectionContext(mock(TapNodeSpecification.class), DataMap.create(), DataMap.create(), log);
 			CommandInfo commandInfo = new CommandInfo();
@@ -175,8 +184,14 @@ class CustomConnectorTest {
 			boolean timeoutLogged = logs.stream().anyMatch(item -> String.valueOf(item).contains("timed out")
 					|| String.valueOf(ReflectionTestUtils.getField(item, "message")).contains("timed out"));
 			assertTrue(timeoutLogged);
-			assertFalse(Thread.getAllStackTraces().keySet().stream()
-					.anyMatch(thread -> thread.getName() != null && thread.getName().startsWith("CustomConnector-Test-Runner-") && thread.isAlive()));
+			AtomicBoolean cancelled = (AtomicBoolean) ReflectionTestUtils.getField(customConnector, "testRunCancelled");
+			assertTrue(cancelled.get(), "Expected timeout to cancel the test run");
+
+			// The runner signals completion in finally, just before its thread terminates.
+			Thread thread = runner.get();
+			assertNotNull(thread, "Test runner did not start");
+			thread.join(2000);
+			assertFalse(thread.isAlive(), () -> thread + " still alive: " + Arrays.toString(thread.getStackTrace()));
 		}
 
 		@Test
