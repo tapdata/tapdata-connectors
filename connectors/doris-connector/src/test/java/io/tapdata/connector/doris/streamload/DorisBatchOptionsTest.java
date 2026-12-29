@@ -18,6 +18,7 @@ class DorisBatchOptionsTest {
         for (DataMap node : Arrays.asList(null, new DataMap(), new DataMap().kv("flushSizeMB", ""))) {
             DorisBatchOptions options = new DorisBatchOptions(node);
             assertTrue(options.disk);
+            assertFalse(options.keepLastSameColumnUpdate);
             assertEquals(100L << 20, options.flushSizeBytes);
             assertEquals(30, options.flushTimeoutSeconds);
             assertEquals(0, options.minuteLimitBytes);
@@ -40,6 +41,11 @@ class DorisBatchOptionsTest {
             checkField(spec, "flushTimeoutSeconds", 30, 1, 3600);
             checkField(spec, "minuteLimitMB", 0, 0, 10000);
             JsonNode fields = spec.at("/configOptions/node/properties");
+            JsonNode option = fields.required("keepLastSameColumnUpdate");
+            assertEquals("boolean", option.get("type").asText());
+            assertTrue(option.get("default").isBoolean());
+            assertFalse(option.get("default").asBoolean());
+            assertEquals("node_keepLastSameColumnUpdate", option.get("apiServerKey").asText());
             assertEquals(10240, fields.at("/writeByteBufferCapacity/default").asInt());
             for (String old : Arrays.asList("asyncBatchSizeMiB", "asyncFlushIntervalMs", "asyncBatchRows", "asyncUploadConcurrency")) {
                 assertFalse(fields.has(old));
