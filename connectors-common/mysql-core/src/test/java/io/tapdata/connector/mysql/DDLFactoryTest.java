@@ -30,6 +30,26 @@ import java.util.Map;
  **/
 public class DDLFactoryTest {
 	@Test
+	void executableCommentRequiresUnknownDdlFallback() {
+		Assertions.assertThrows(IllegalArgumentException.class, () ->
+				DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE, "ALTER /*!50000 TABLE */ DDL_TEST ADD a int",
+						DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add));
+		Assertions.assertTrue(tapDDLEvents.isEmpty());
+	}
+
+	@Test
+	void sqlCommentsPreserveMixedAlter() throws Throwable {
+		String sql = "/* ADD bogus int */ -- lead\r\nALTER/* hint */TABLE DDL_TEST # skip, DROP COLUMN f2\n"
+				+ "ADD COLUMN a int COMMENT '中文 # -- /*keep*/' FIRST /* position */, -- next\n"
+				+ "MODIFY COLUMN f2 varchar(128); # tail";
+		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE, sql, DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add);
+		Assertions.assertEquals(2, tapDDLEvents.size());
+		TapField field = ((TapNewFieldEvent) tapDDLEvents.get(0)).getNewFields().get(0);
+		Assertions.assertEquals("中文 # -- /*keep*/", field.getComment());
+		Assertions.assertEquals("f2", ((TapAlterFieldAttributesEvent) tapDDLEvents.get(1)).getFieldName());
+	}
+
+	@Test
 	void mixedColumnsIgnoreIndexClauses() throws Throwable {
 		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE,
 				"ALTER\nTABLE DDL_TEST ADD a int, DROP INDEX old_ix, ADD b decimal(10,2), DROP COLUMN f1",
