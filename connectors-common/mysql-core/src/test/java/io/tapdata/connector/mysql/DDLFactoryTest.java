@@ -29,10 +29,71 @@ import java.util.Map;
  * @create 2022-07-01 21:02
  **/
 public class DDLFactoryTest {
+	@Test
+	void executableCommentRequiresUnknownDdlFallback() {
+		Assertions.assertThrows(IllegalArgumentException.class, () ->
+				DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE, "ALTER /*!50000 TABLE */ DDL_TEST ADD a int",
+						DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add));
+		Assertions.assertTrue(tapDDLEvents.isEmpty());
+	}
+
+	@Test
+	void sqlCommentsPreserveMixedAlter() throws Throwable {
+		String sql = "/* ADD bogus int */ -- lead\r\nALTER/* hint */TABLE DDL_TEST # skip, DROP COLUMN f2\n"
+				+ "ADD COLUMN a int COMMENT '中文 # -- /*keep*/' FIRST /* position */, -- next\n"
+				+ "MODIFY COLUMN f2 varchar(128); # tail";
+		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE, sql, DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add);
+		Assertions.assertEquals(2, tapDDLEvents.size());
+		TapField field = ((TapNewFieldEvent) tapDDLEvents.get(0)).getNewFields().get(0);
+		Assertions.assertEquals("中文 # -- /*keep*/", field.getComment());
+		Assertions.assertEquals("f2", ((TapAlterFieldAttributesEvent) tapDDLEvents.get(1)).getFieldName());
+	}
+
+	@Test
+	void mixedColumnsIgnoreIndexClauses() throws Throwable {
+		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE,
+				"ALTER\nTABLE DDL_TEST ADD a int, DROP INDEX old_ix, ADD b decimal(10,2), DROP COLUMN f1",
+				DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add);
+		Assertions.assertEquals(3, tapDDLEvents.size());
+		Assertions.assertEquals("a", ((TapNewFieldEvent) tapDDLEvents.get(0)).getNewFields().get(0).getName());
+		Assertions.assertEquals("b", ((TapNewFieldEvent) tapDDLEvents.get(1)).getNewFields().get(0).getName());
+		Assertions.assertEquals("f1", ((TapDropFieldEvent) tapDDLEvents.get(2)).getFieldName());
+	}
+
 	private static KVReadOnlyMap<TapTable> tableMap;
 	private static final DDLParserType DDL_PARSER_TYPE = DDLParserType.MYSQL_CCJ_SQL_PARSER;
 	private static List<TapDDLEvent> tapDDLEvents;
 	private static final DDLWrapperConfig DDL_WRAPPER_CONFIG = CCJBaseDDLWrapper.CCJDDLWrapperConfig.create().split("`");
+
+
+	@Test
+	void oceanBaseMixedAlter() throws Throwable {
+		checkMixedAlter("new_col", "varchar(64) NOT NULL DEFAULT '' COMMENT '新字段说明'", "remark", "备注");
+		checkMixedAlter("updated_at_ms", "bigint(20) NOT NULL DEFAULT 0 COMMENT '更新时间毫秒'", "payload", "载荷");
+	}
+
+	private void checkMixedAlter(String added, String definition, String modified, String comment) throws Throwable {
+		String sql = "ALTER TABLE db_test.perf_sync_test\nADD COLUMN `" + added + "` " + definition
+				+ ",\nMODIFY COLUMN `" + modified + "` varchar(128) NOT NULL COMMENT '" + comment + "';";
+		TapTable table = new TapTable("perf_sync_test").add(new TapField(modified, "varchar(32)"));
+		List<TapDDLEvent> events = new ArrayList<>();
+		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE, sql, DDL_WRAPPER_CONFIG, key -> table, events::add);
+		Assertions.assertEquals(2, events.size());
+		Assertions.assertEquals(added, ((TapNewFieldEvent) events.get(0)).getNewFields().get(0).getName());
+		TapAlterFieldAttributesEvent change = (TapAlterFieldAttributesEvent) events.get(1);
+		Assertions.assertEquals(modified, change.getFieldName());
+		Assertions.assertEquals("varchar(128)", change.getDataTypeChange().getAfter());
+	}
+
+	@Test
+	void modifyBeforeAddPreservesOrder() throws Throwable {
+		DDLFactory.ddlToTapDDLEvent(DDL_PARSER_TYPE,
+				"ALTER TABLE DDL_TEST MODIFY COLUMN f2 varchar(128) COMMENT 'a,b',ADD COLUMN price decimal(10,2)",
+				DDL_WRAPPER_CONFIG, tableMap, tapDDLEvents::add);
+		Assertions.assertEquals(2, tapDDLEvents.size());
+		Assertions.assertInstanceOf(TapAlterFieldAttributesEvent.class, tapDDLEvents.get(0));
+		Assertions.assertInstanceOf(TapNewFieldEvent.class, tapDDLEvents.get(1));
+	}
 
 	@BeforeEach
 	void beforeEach() {
