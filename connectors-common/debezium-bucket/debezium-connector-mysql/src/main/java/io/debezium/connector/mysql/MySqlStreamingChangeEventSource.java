@@ -95,6 +95,7 @@ public class MySqlStreamingChangeEventSource implements StreamingChangeEventSour
 
     private final EnumMap<EventType, BlockingConsumer<Event>> eventHandlers = new EnumMap<>(EventType.class);
     private final BinaryLogClient client;
+    private final Map<Long, TableMapEventData> tableMapEventByTableId = new HashMap<>();
     private final MySqlStreamingChangeEventSourceMetrics metrics;
     private final Clock clock;
     private final EventProcessingFailureHandlingMode eventDeserializationFailureHandlingMode;
@@ -224,7 +225,6 @@ public class MySqlStreamingChangeEventSource implements StreamingChangeEventSour
         gtidDmlSourceFilter = filterDmlEventsByGtidSource ? connectorConfig.gtidSourceFilter() : null;
 
         // Set up the event deserializer with additional type(s) ...
-        final Map<Long, TableMapEventData> tableMapEventByTableId = new HashMap<Long, TableMapEventData>();
         EventDeserializer eventDeserializer = new EventDeserializer() {
             @Override
             public Event nextEvent(ByteArrayInputStream inputStream) throws IOException {
@@ -725,6 +725,35 @@ public class MySqlStreamingChangeEventSource implements StreamingChangeEventSour
                 (tableId, row) -> eventDispatcher.dispatchDataChangeEvent(tableId, new TapMySqlChangeRecordEmitter(offsetContext, clock, Operation.DELETE, row, null)));
     }
 
+    static void requireFullImage(EventData data, Map<Long, TableMapEventData> tables, boolean included) {
+        if (!included) {
+            return;
+        }
+        if (data instanceof UpdateRowsEventData) {
+            UpdateRowsEventData update = (UpdateRowsEventData) data;
+            TableMapEventData metadata = tables.get(update.getTableId());
+            checkColumns(metadata, update.getIncludedColumnsBeforeUpdate(), "UPDATE before");
+            checkColumns(metadata, update.getIncludedColumns(), "UPDATE after");
+        }
+        else if (data instanceof DeleteRowsEventData) {
+            DeleteRowsEventData delete = (DeleteRowsEventData) data;
+            checkColumns(tables.get(delete.getTableId()), delete.getIncludedColumns(), "DELETE");
+        }
+    }
+
+    private static void checkColumns(TableMapEventData metadata, java.util.BitSet columns, String image) {
+        if (metadata == null || metadata.getColumnTypes() == null || columns == null) {
+            throw new DebeziumException("Missing TABLE_MAP or column bitmap for " + image + " row image");
+        }
+        // The bitmap describes presence, independently of the row's SQL NULL bitmap.
+        if (columns.nextClearBit(0) < metadata.getColumnTypes().length) {
+            throw new UnsupportedOperationException("Incomplete " + image + " row image for "
+                    + metadata.getDatabase() + "." + metadata.getTable()
+                    + ". Check global and writer session binlog_row_image=FULL. Changing this setting cannot repair "
+                    + "existing binlog events. Resnapshot affected data before advancing the offset.");
+        }
+    }
+
     private <T extends EventData, U> void handleChange(Event event, String changeType, Class<T> eventDataClass, TableIdProvider<T> tableIdProvider,
                                                        RowsProvider<T, U> rowsProvider, BinlogChangeEmitter<U> changeEmitter)
             throws InterruptedException {
@@ -745,6 +774,7 @@ public class MySqlStreamingChangeEventSource implements StreamingChangeEventSour
             int count = 0;
             int numRows = rows.size();
             if (startingRowNumber < numRows) {
+                requireFullImage(data, tableMapEventByTableId, connectorConfig.getTableFilters().dataCollectionFilter().isIncluded(tableId));
                 for (int row = startingRowNumber; row != numRows; ++row) {
                     offsetContext.setRowNumber(row, numRows);
                     offsetContext.event(tableId, eventTimestamp);
