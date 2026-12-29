@@ -1561,6 +1561,7 @@
       "to": "TapString"
     },
     "character varying[($byte)]": {
+      "byteRatio": 3,
       "byte": 10485760,
       "priority": 1,
       "defaultByte": 10485760,

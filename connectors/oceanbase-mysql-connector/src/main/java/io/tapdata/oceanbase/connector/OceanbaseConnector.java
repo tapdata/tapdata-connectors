@@ -225,6 +225,8 @@ public class OceanbaseConnector extends MysqlConnector {
             this.connectionTimezone = tapConnectionContext.getConnectionConfig().getString("timezone");
             if ("Database Timezone".equals(this.connectionTimezone) || StringUtils.isBlank(this.connectionTimezone)) {
                 this.zoneId = mysqlJdbcContext.queryTimeZone().toZoneId();
+                // CDC must use the resolved database zone instead of the blank setting defaulting to UTC.
+                mysqlConfig.setZoneId(this.zoneId);
             }
             ddlSqlGenerator = new MysqlDDLSqlGenerator(version, ((TapConnectorContext) tapConnectionContext).getTableMap());
         }

@@ -9,6 +9,8 @@ import io.tapdata.connector.paimon.commit.PaimonCommitStateStore;
 import io.tapdata.connector.paimon.commit.PaimonMicroBatchCoordinator;
 import io.tapdata.connector.paimon.commit.PaimonServiceLifecycle;
 
+import io.tapdata.PDKExCode_10;
+import io.tapdata.connector.paimon.write.PaimonCompactionExecutor;
 import io.tapdata.connector.paimon.write.PaimonTableWriteContext;
 import io.tapdata.connector.paimon.write.bucket.PaimonBucketWriterStrategyFactory;
 import io.tapdata.connector.paimon.schema.PaimonWriteSemanticContract;
@@ -38,6 +40,7 @@ import io.tapdata.entity.schema.TapIndexField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.entity.utils.cache.KVMap;
+import io.tapdata.exception.TapCodeException;
 import io.tapdata.kit.EmptyKit;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.WriteListResult;
@@ -1480,8 +1483,13 @@ public class PaimonService implements AutoCloseable {
             throw failure;
         } catch (Exception firstFailure) {
             if (!writeContext.hasPendingCommit()) {
-                recordStickyFailure(firstFailure);
-                throw firstFailure;
+                Exception failure = firstFailure;
+                if (newCommit && lifecycle.state() == PaimonServiceLifecycle.State.RUNNING
+                        && PaimonCompactionExecutor.isNativeCompactionFailure(firstFailure)) {
+                    failure = new TapCodeException(PDKExCode_10.TASK_RETRY_ONLY, firstFailure);
+                }
+                recordStickyFailure(failure);
+                throw failure;
             }
             microBatchCoordinator.markPendingCommit(target);
             int retry = 1;

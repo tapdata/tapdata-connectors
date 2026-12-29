@@ -37,6 +37,8 @@ import java.io.UnsupportedEncodingException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 
 
 
@@ -390,7 +392,9 @@ public class OceanbaseReaderV2 {
                     dataFormat = DateUtil.determineDateFormat(valueString);
                     dataFormatMap.put(column, dataFormat);
                 }
-                return DateUtil.parseInstantWithHour(valueString, dataFormat, oceanbaseConfig.getZoneOffsetHour());
+                Object parsed = DateUtil.parseInstantWithZone(valueString, dataFormat, oceanbaseConfig.getZoneId());
+                return parsed instanceof ZonedDateTime
+                        ? ((ZonedDateTime) parsed).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime() : parsed;
             }
             case "date": {
                 return LocalDate.parse(valueString).atStartOfDay();
