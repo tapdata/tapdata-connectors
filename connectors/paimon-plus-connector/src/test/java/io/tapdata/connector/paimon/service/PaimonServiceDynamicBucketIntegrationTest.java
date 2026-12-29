@@ -1,8 +1,10 @@
 package io.tapdata.connector.paimon.service;
 
+import io.tapdata.connector.paimon.PaimonConnector;
 import io.tapdata.connector.paimon.exception.PaimonFatalWriteException;
 
 import io.tapdata.connector.paimon.config.PaimonConfig;
+import io.tapdata.connector.paimon.write.PaimonTableWriteContext;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
@@ -34,6 +36,7 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
@@ -820,6 +823,55 @@ class PaimonServiceDynamicBucketIntegrationTest {
                 assertThrows(PaimonFatalWriteException.class, service::close);
             } else {
                 service.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void emptyNodeSettingsKeepDeduplicateCompletenessCheck(boolean nullNode, boolean metrics)
+            throws Throwable {
+        String name = "sparse_update";
+        TapConnectorContext context = context(stateMap());
+        when(context.getConnectionConfig()).thenReturn(DataMap.create()
+                .kv("warehouse", tempDir.resolve("warehouse").toString())
+                .kv("diskTmpDir", tempDir.resolve("spill").toString())
+                .kv("database", DATABASE).kv("enableMetrics", metrics)
+                .kv("batchAccumulationSize", 0).kv("commitIntervalMs", 0)
+                .kv("enableAsyncCommit", false));
+        when(context.getNodeConfig()).thenReturn(nullNode ? null : DataMap.create());
+        when(context.getTableNodeConfig()).thenReturn(Map.of(name, DataMap.create()
+                .kv("enableMetrics", metrics)
+                .kv("enableDeduplicateUpdateAfterCompletenessCheck", false)));
+        PaimonConnector connector = new PaimonConnector();
+        boolean fenced = false;
+        try {
+            connector.onStart(context);
+            Field field = PaimonConnector.class.getDeclaredField("paimonService");
+            field.setAccessible(true);
+            PaimonService service = (PaimonService) field.get(connector);
+            Catalog catalog = catalog(service);
+            catalog.createDatabase(DATABASE, true);
+            createHashDynamicTable(catalog, name);
+            TapTable table = new TapTable(name)
+                    .add(new TapField("id", "INT").primaryKeyPos(1))
+                    .add(new TapField("value", "STRING"));
+            service.writeRecords(List.of(cdcInsert(name, map("id", 10, "value", "old"))), table, context);
+            PaimonTableWriteContext writer = (PaimonTableWriteContext)
+                    derivedCache(service, "tableWriteContexts").get(DATABASE + "." + name);
+            assertEquals(metrics, writer.metrics() != null);
+            PaimonFatalWriteException failure = assertThrows(PaimonFatalWriteException.class, () ->
+                    service.writeRecords(List.of(cdcUpdateAfter(name, map("id", 10))), table, context));
+            fenced = true;
+            assertTrue(failure.getMessage().contains("PAIMON_DEDUPLICATE_INCOMPLETE_UPDATE_AFTER"));
+            List<InternalRow> rows = readRows(catalog.getTable(Identifier.create(DATABASE, name)));
+            assertEquals(1, rows.size());
+            assertEquals("old", rows.get(0).getString(1).toString());
+        } finally {
+            if (fenced) {
+                assertThrows(PaimonFatalWriteException.class, () -> connector.onStop(context));
+            } else {
+                connector.onStop(context);
             }
         }
     }

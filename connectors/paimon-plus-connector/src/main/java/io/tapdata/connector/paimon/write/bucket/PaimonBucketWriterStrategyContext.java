@@ -19,6 +19,7 @@ public final class PaimonBucketWriterStrategyContext {
     private final String commitUser;
     private final IOManager ioManager;
     private final PaimonWriteSemanticContract writeSemanticContract;
+    private final boolean countEmittedRows;
 
     public PaimonBucketWriterStrategyContext(
             String tableKey,
@@ -38,6 +39,19 @@ public final class PaimonBucketWriterStrategyContext {
             String commitUser,
             IOManager ioManager,
             PaimonWriteSemanticContract writeSemanticContract, PaimonStopResources.Scope stopScope) {
+        this(tableKey, table, writer, commitUser, ioManager, writeSemanticContract, stopScope, true);
+    }
+
+    public PaimonBucketWriterStrategyContext(
+            String tableKey,
+            FileStoreTable table,
+            StreamTableWrite writer,
+            String commitUser,
+            IOManager ioManager,
+            PaimonWriteSemanticContract writeSemanticContract,
+            PaimonStopResources.Scope stopScope,
+            boolean countEmittedRows) {
+        this.countEmittedRows = countEmittedRows;
         this.stopScope = Objects.requireNonNull(stopScope);
         this.tableKey = Objects.requireNonNull(tableKey, "tableKey");
         this.table = Objects.requireNonNull(table, "table");
@@ -46,6 +60,10 @@ public final class PaimonBucketWriterStrategyContext {
         this.ioManager = ioManager;
         this.writeSemanticContract =
                 Objects.requireNonNull(writeSemanticContract, "writeSemanticContract");
+    }
+
+    boolean countEmittedRows() {
+        return countEmittedRows;
     }
 
     String tableKey() {

@@ -1,5 +1,9 @@
 package io.tapdata.connector.paimon.write;
 
+import net.bytebuddy.jar.asm.ClassReader;
+import net.bytebuddy.jar.asm.ClassVisitor;
+import net.bytebuddy.jar.asm.MethodVisitor;
+import net.bytebuddy.jar.asm.Opcodes;
 import org.apache.paimon.compact.CompactResult;
 import org.apache.paimon.compact.CompactTask;
 import org.junit.jupiter.api.Test;
@@ -18,6 +22,34 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 class PaimonCompactionExecutorTest {
+    @Test
+    void stopCancellationMustReadVolatileRunnerOnlyOnce() throws IOException {
+        // A worker can clear runner between the null check and isInterrupted(). Check the
+        // compiled reads directly because there is no synchronization point between them.
+        class RunnerReads extends ClassVisitor {
+            int count;
+            RunnerReads() { super(Opcodes.ASM9); }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                             String signature, String[] exceptions) {
+                if (!"cancelForStop".equals(name)) return null;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitFieldInsn(int opcode, String owner, String field, String type) {
+                        if (opcode == Opcodes.GETFIELD && "runner".equals(field)) count++;
+                    }
+                };
+            }
+        }
+        var reads = new RunnerReads();
+        try (var input = PaimonCompactionExecutor.class.getResourceAsStream(
+                "PaimonCompactionExecutor$GuardedFuture.class")) {
+            new ClassReader(input).accept(reads, 0);
+        }
+        assertEquals(1, reads.count);
+    }
+
     @Test
     void dequeuedTaskNotYetInsideCallableMustStillBeCancelledAndActuallyExit() throws Exception {
         PaimonCompactionLifecycle lifecycle = PaimonCompactionLifecycle.forTable("dequeued");
