@@ -19,9 +19,11 @@ import org.junit.jupiter.api.Test;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.SocketTimeoutException;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -56,9 +58,21 @@ class MysqlCdcCapabilityProbeTest {
     void stalledHandshakeReturnsUnknownWithinTheHostBudget() throws Throwable {
         try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             DataMap config = endpoint(listener.getLocalPort());
-            // Initialize the config mapper and JDBC driver before timing the handshake scenarios.
-            MysqlConfig parsed = new MysqlConfig().load(config);
-            assertTrue(new Driver().acceptsURL(parsed.getDatabaseUrl()));
+            // acceptsURL skips the driver's first handshake. Warm it up off the measured listener.
+            try (ServerSocket warmup = new ServerSocket(0, 1, listener.getInetAddress())) {
+                MysqlConfig parsed = new MysqlConfig().load(endpoint(warmup.getLocalPort()));
+                parsed.setExtParams("connectTimeout=350&socketTimeout=50&autoReconnect=false");
+                Properties credentials = new Properties();
+                credentials.setProperty("user", parsed.getUser());
+                Throwable cause = assertThrows(SQLException.class,
+                        () -> new Driver().connect(parsed.getDatabaseUrl(), credentials));
+                while (cause.getCause() != null) {
+                    cause = cause.getCause();
+                }
+                assertInstanceOf(SocketTimeoutException.class, cause);
+                warmup.setSoTimeout(500);
+                warmup.accept().close();
+            }
 
             DataMap slow = new DataMap() {
                 private boolean delayed;

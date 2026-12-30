@@ -18,6 +18,7 @@ import org.apache.hadoop.hdfs.protocolPB.ClientNamenodeProtocolPB;
 import org.apache.hadoop.hdfs.protocolPB.ClientNamenodeProtocolServerSideTranslatorPB;
 import org.apache.hadoop.ipc.ProtobufRpcEngine2;
 import org.apache.hadoop.ipc.RPC;
+import org.apache.hadoop.util.ShutdownHookManager;
 import org.apache.paimon.catalog.AbstractCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
@@ -33,6 +34,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -69,6 +71,12 @@ class PaimonHadoopFileIoOwnershipTest {
     @TempDir
     java.nio.file.Path tempDir;
 
+    @BeforeAll
+    static void initializeHadoopShutdownHook() {
+        // Hadoop 的 JVM 关闭钩子继承首次初始化时的线程组，不能绑定到用例会销毁的任务组。
+        ShutdownHookManager.get();
+    }
+
     @Test
     void s3AdapterMustPreserveCustomImplementationAndCachePolicy() throws Exception {
         PaimonConfig config = s3Config();
@@ -101,7 +109,8 @@ class PaimonHadoopFileIoOwnershipTest {
         ThreadGroup task = new ThreadGroup("paimon-deserialized-fileio-task");
         S3AFileSystem fs = null;
         try {
-            inTaskGroup(task, () -> assertTrue(restored.exists(new Path(config.getFullWarehousePath()))));
+            // 首次访问会初始化真实的 S3A 客户端，覆盖率插桩时可能超过默认的 10 秒。
+            inTaskGroup(task, 30L, () -> assertTrue(restored.exists(new Path(config.getFullWarehousePath()))));
             fs = (S3AFileSystem) hadoopFileSystem(restored);
             assertTrue(fs instanceof PaimonS3AFileSystem);
             task.destroy();
@@ -316,6 +325,10 @@ class PaimonHadoopFileIoOwnershipTest {
     }
 
     private static void inTaskGroup(ThreadGroup group, ThrowingRunnable action) throws Exception {
+        inTaskGroup(group, 10L, action);
+    }
+
+    private static void inTaskGroup(ThreadGroup group, long timeoutSeconds, ThrowingRunnable action) throws Exception {
         FutureTask<Void> task = new FutureTask<>(() -> {
             action.run();
             return null;
@@ -324,7 +337,7 @@ class PaimonHadoopFileIoOwnershipTest {
         worker.setDaemon(true);
         worker.start();
         try {
-            task.get(10L, TimeUnit.SECONDS);
+            task.get(timeoutSeconds, TimeUnit.SECONDS);
         } finally {
             if (!task.isDone()) {
                 worker.interrupt();
