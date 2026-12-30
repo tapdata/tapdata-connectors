@@ -18,6 +18,7 @@ import org.apache.hadoop.hdfs.protocolPB.ClientNamenodeProtocolPB;
 import org.apache.hadoop.hdfs.protocolPB.ClientNamenodeProtocolServerSideTranslatorPB;
 import org.apache.hadoop.ipc.ProtobufRpcEngine2;
 import org.apache.hadoop.ipc.RPC;
+import org.apache.hadoop.util.ShutdownHookManager;
 import org.apache.paimon.catalog.AbstractCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
@@ -33,6 +34,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -68,6 +70,12 @@ class PaimonHadoopFileIoOwnershipTest {
 
     @TempDir
     java.nio.file.Path tempDir;
+
+    @BeforeAll
+    static void initializeHadoopShutdownHook() {
+        // Hadoop 的 JVM 关闭钩子继承首次初始化时的线程组，不能绑定到用例会销毁的任务组。
+        ShutdownHookManager.get();
+    }
 
     @Test
     void s3AdapterMustPreserveCustomImplementationAndCachePolicy() throws Exception {
