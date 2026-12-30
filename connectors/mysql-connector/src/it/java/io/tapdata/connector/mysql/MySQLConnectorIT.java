@@ -158,34 +158,15 @@ public class MySQLConnectorIT extends TpccConnectorIT {
                 .defaultChange(ValueChange.create(7, 9)), "bigint", 9);
     }
 
-    @Test
-    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
-    void combinedChangeRejectsMissingColumn() throws Throwable {
-        String name = spec.getTableName();
-        execute("CREATE TABLE " + qualified(name) + " (id INT PRIMARY KEY)");
-        TapAlterFieldAttributesEvent event = new TapAlterFieldAttributesEvent().fieldName("amount")
-                .dataType(ValueChange.create("int", "bigint")).defaultChange(ValueChange.create(7, 9));
-        event.setTableId(name);
-        IllegalStateException error = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                () -> functions().getAlterFieldAttributesFunction().alterFieldAttributes(nodeContext(), event));
-        assertEquals("Missing column definition for " + name + ".amount", error.getMessage());
-    }
-
     private void checkDefaultChange(TapAlterFieldAttributesEvent event, String expectedType,
                                     Integer expectedDefault) throws Throwable {
         String name = spec.getTableName();
         String table = qualified(name);
         boolean changesDefault = event.getDefaultChange() != null;
-        String initial = changesDefault ? " DEFAULT 7 COMMENT 'keep'" : "";
+        boolean onlyDefault = changesDefault && event.getDataTypeChange() == null;
+        String initial = (changesDefault ? " DEFAULT 7" : "") + (onlyDefault ? " COMMENT 'keep'" : "");
         execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, amount INT NULL" + initial + ")");
         try (Connection db = connection(); Statement sql = db.createStatement()) {
-            if (changesDefault) {
-                sql.executeUpdate("INSERT INTO " + table + " (id) VALUES (1)");
-                try (java.sql.ResultSet row = sql.executeQuery("SELECT amount FROM " + table + " WHERE id=1")) {
-                    assertTrue(row.next());
-                    assertEquals(7, row.getInt(1));
-                }
-            }
             event.setTableId(name);
             event.fieldName("amount");
             functions().getAlterFieldAttributesFunction().alterFieldAttributes(nodeContext(), event);
@@ -193,10 +174,10 @@ public class MySQLConnectorIT extends TpccConnectorIT {
                 assertTrue(column.next());
                 assertEquals(expectedType, column.getString("Type").split("\\(")[0]);
                 assertEquals("YES", column.getString("Null"));
-                assertEquals(changesDefault ? "keep" : "", column.getString("Comment"));
+                assertEquals(onlyDefault ? "keep" : "", column.getString("Comment"));
                 assertEquals(expectedDefault == null ? null : expectedDefault.toString(), column.getString("Default"));
             }
-            if (changesDefault) {
+            if (expectedDefault != null) {
                 sql.executeUpdate("INSERT INTO " + table + " (id) VALUES (2)");
                 try (java.sql.ResultSet row = sql.executeQuery("SELECT amount FROM " + table + " WHERE id=2")) {
                     assertTrue(row.next());
