@@ -38,6 +38,8 @@ final class DorisBufferedWriter implements AutoCloseable {
     private final DorisWriteCoordinator coordinator;
     private final ScheduledThreadPoolExecutor timer;
     private final Map<String, Window> pending = new ConcurrentHashMap<>();
+    // A failed snapshot is replayed by the engine. Keep its checkpoint barrier, not its payload.
+    private final Map<String, Long> snapshotBarriers = new ConcurrentHashMap<>();
     // A table lock spans window changes. Only DDL and shutdown need exclusive access to all tables.
     private final Map<String, Object> tableLocks = new ConcurrentHashMap<>();
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock(true);
@@ -47,7 +49,7 @@ final class DorisBufferedWriter implements AutoCloseable {
     private final class Window {
         final String id;
         final List<DorisBatch> partsForTable = new ArrayList<>();
-        final long sequence = coordinator.opened();
+        final long sequence;
         List<DorisBatch> requests;
         Exception terminalFailure;
         int nextRequest;
@@ -62,12 +64,17 @@ final class DorisBufferedWriter implements AutoCloseable {
         int tableChanges;
         int columnChanges;
         int capacitySplits;
-        boolean updatesOnly = true;
+        final boolean synchronous;
+        boolean updatesOnly;
 
         Window(String id) {
             this.id = id;
-            deadline = timer.scheduleWithFixedDelay(() -> timeout(this), batch.flushTimeoutSeconds,
-                    batch.flushTimeoutSeconds, TimeUnit.SECONDS);
+            Long barrier = snapshotBarriers.get(id);
+            sequence = barrier == null ? coordinator.opened() : barrier;
+            synchronous = barrier != null;
+            updatesOnly = !synchronous;
+            deadline = barrier == null ? timer.scheduleWithFixedDelay(() -> timeout(this), batch.flushTimeoutSeconds,
+                    batch.flushTimeoutSeconds, TimeUnit.SECONDS) : null;
         }
 
         boolean expired() {
@@ -75,7 +82,7 @@ final class DorisBufferedWriter implements AutoCloseable {
         }
 
         void close() {
-            deadline.cancel(false);
+            if (deadline != null) deadline.cancel(false);
             if (file != null) file.close();
         }
 
@@ -139,15 +146,41 @@ final class DorisBufferedWriter implements AutoCloseable {
             synchronized (tableLocks.computeIfAbsent(table.getId(), id -> new Object())) {
                 check();
                 coordinator.checkFlushError();
-                append(records, table, notify);
+                if (records.stream().allMatch(event -> "CDC".equals(event.getInfo("syncStage")))) {
+                    if (snapshotBarriers.containsKey(table.getId())) {
+                        throw new IllegalStateException("Previous snapshot write has not succeeded");
+                    }
+                    notify.accept(append(records, table));
+                } else {
+                    notify.accept(writeSnapshot(records, table));
+                }
             }
         } finally {
             lifecycle.readLock().unlock();
         }
     }
 
-    private void append(List<TapRecordEvent> records, TapTable table,
-                        Consumer<WriteListResult<TapRecordEvent>> notify) throws Throwable {
+    // The engine owns snapshot progress. Untagged and mixed calls must also finish
+    // before returning. Only flush this table, under its existing lock.
+    private WriteListResult<TapRecordEvent> writeSnapshot(List<TapRecordEvent> records, TapTable table) throws Throwable {
+        String id = table.getId();
+        Window previous = pending.get(id);
+        if (previous != null) flush(previous, "before-snapshot");
+        snapshotBarriers.computeIfAbsent(id, ignored -> coordinator.opened());
+        try {
+            WriteListResult<TapRecordEvent> result = append(records, table);
+            Window tail = pending.get(id);
+            if (tail != null) flush(tail, "snapshot");
+            check();
+            coordinator.completed(snapshotBarriers.remove(id));
+            return result;
+        } finally {
+            Window unsent = pending.get(id);
+            if (unsent != null) discard(unsent);
+        }
+    }
+
+    private WriteListResult<TapRecordEvent> append(List<TapRecordEvent> records, TapTable table) throws Throwable {
         DorisStreamLoader.Metrics metrics = new DorisStreamLoader.Metrics();
         DorisWriteSchema schema = new DorisWriteSchema(table, config);
         Window existing = pending.get(schema.tableId);
@@ -170,7 +203,7 @@ final class DorisBufferedWriter implements AutoCloseable {
         }
         WriteListResult<TapRecordEvent> result = writeListResult();
         metrics.writeIntoResultList(result);
-        notify.accept(result);
+        return result;
     }
 
     private void collect(DorisWriteSchema schema, TapRecordEvent event, Set<String> columns, byte[] data) throws Exception {
@@ -212,6 +245,11 @@ final class DorisBufferedWriter implements AutoCloseable {
     private void flush(Window window, String trigger, boolean scheduled) throws Exception {
         if (window.terminalFailure != null) throw window.terminalFailure;
         check();
+        if (window.synchronous) {
+            // Synchronous calls own every split up to the final acknowledgement.
+            upload(window, trigger);
+            return;
+        }
         try {
             if (scheduled) context.configContext();
             upload(window, trigger);
@@ -275,10 +313,14 @@ final class DorisBufferedWriter implements AutoCloseable {
                 trigger, window.bytes, batch.disk ? "disk" : "memory", window.loads, bound,
                 bound < 0 ? -1 : window.loads - bound, bound < 0 ? -1 : requests.size() - bound,
                 window.loads - requests.size());
+        discard(window);
+        if (!window.synchronous) coordinator.completed(window.sequence);
+    }
+
+    private void discard(Window window) {
         window.close();
         pending.remove(window.id);
         if (!batch.disk) pendingBytes.addAndGet(-window.bytes);
-        coordinator.completed(window.sequence);
     }
 
     void drain() {
@@ -308,6 +350,7 @@ final class DorisBufferedWriter implements AutoCloseable {
         try {
             pending.values().forEach(Window::close);
             pending.clear();
+            snapshotBarriers.clear();
             tableLocks.clear();
         } finally {
             lifecycle.writeLock().unlock();

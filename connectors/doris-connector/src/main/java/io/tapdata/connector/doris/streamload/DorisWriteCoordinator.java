@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -28,6 +29,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class DorisWriteCoordinator {
     private static final int WINDOW_MS = 2;
     private final Map<TapTable, Group> tails = new IdentityHashMap<>();
+    // Collection windows can disappear while older PUTs are still running (A1, B, A2).
+    // Scope ordering to the target table id, even when the engine rebuilds TapTable.
+    private final Map<String, Map<Long, CompletableFuture<RespContent>>> keyTails = new HashMap<>();
+    private final Set<CompletableFuture<RespContent>> awaitedKeys = new HashSet<>();
     private volatile boolean stopped;
     // The engine may retry on a different thread with a fresh loader.
     private final AtomicLong requestLimit = new AtomicLong(Long.MAX_VALUE);
@@ -65,6 +70,36 @@ public final class DorisWriteCoordinator {
 
     RespContent send(TapTable table, Set<String> columns, long key, DorisBatch batch,
                      Callable<RespContent> upload) throws Exception {
+        String id = table.getId();
+        CompletableFuture<RespContent> current = new CompletableFuture<>();
+        CompletableFuture<RespContent> predecessor;
+        synchronized (this) {
+            checkRunning();
+            predecessor = keyTails.computeIfAbsent(id, ignored -> new HashMap<>()).put(key, current);
+            if (predecessor != null) awaitedKeys.add(predecessor);
+        }
+        try {
+            // Wait outside the monitor, before joining any group. Followers retain their
+            // own key until the shared PUT finishes. Never break the chain on interrupt.
+            if (predecessor != null) await(predecessor);
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Doris write interrupted");
+            RespContent response = sendGroup(table, columns, key, batch, upload);
+            current.complete(response);
+            return response;
+        } catch (Exception | Error failure) {
+            current.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            synchronized (this) {
+                if (predecessor != null) awaitedKeys.remove(predecessor);
+                Map<Long, CompletableFuture<RespContent>> keys = keyTails.get(id);
+                if (keys != null && keys.remove(key, current) && keys.isEmpty()) keyTails.remove(id);
+            }
+        }
+    }
+
+    private RespContent sendGroup(TapTable table, Set<String> columns, long key, DorisBatch batch,
+                                  Callable<RespContent> upload) throws Exception {
         Group previous;
         Group group;
         synchronized (this) {
@@ -77,7 +112,7 @@ public final class DorisWriteCoordinator {
                 tails.put(table, group);
             }
         }
-        if (group == null) return await(previous);
+        if (group == null) return await(previous.result);
         try {
             // A lone writer never waits. Under contention use only the beginning of
             // the preceding PUT as a collection window, never its entire network timeout.
@@ -107,11 +142,11 @@ public final class DorisWriteCoordinator {
         }
     }
 
-    private RespContent await(Group group) throws Exception {
+    private RespContent await(CompletableFuture<RespContent> result) throws Exception {
         try {
             // Even an interrupted follower owns rows in this request. The loader checks
             // the interrupted flag again before acknowledging its own call.
-            return group.result.join();
+            return result.join();
         } catch (CompletionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof Error) throw (Error) cause;
@@ -196,8 +231,12 @@ public final class DorisWriteCoordinator {
         }
     }
 
-    public void stop() {
+    public synchronized void stop() {
         stopped = true;
+        // Queued writers own no HTTP request to cancel. Wake them without
+        // allowing a successor to pass a request that is still in flight.
+        IllegalStateException failure = new IllegalStateException("Doris connector stopped");
+        awaitedKeys.forEach(predecessor -> predecessor.completeExceptionally(failure));
     }
 
     private void checkRunning() {

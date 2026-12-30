@@ -377,6 +377,76 @@ public class DorisConnectorIT extends ConnectorIT {
         return Collections.singletonList(event);
     }
 
+    private FutureTask<Void> submitWrite(Target target, TapTable table, TapRecordEvent event) {
+        FutureTask<Void> write = new FutureTask<>(() -> {
+            try {
+                target.write(table, Collections.singletonList(event));
+            } catch (Throwable error) {
+                throw new AssertionError(error);
+            }
+            return null;
+        });
+        new Thread(write, "doris-it-gated-write").start();
+        return write;
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_acknowledge_snapshot_only_after_doris_accepts_it() throws Throwable {
+        for (String mode : Arrays.asList("disk", "memory")) {
+            TapTable table = seeded("snapshot_" + mode);
+            String endpoint = context.getConfig().getString("dorisHttp");
+            try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId());
+                 Target target = new Target(context.getConfig(), gate.address(), offset -> {}, mode)) {
+                Map<String, Object> values = new LinkedHashMap<>();
+                values.put("id", 1L);
+                values.put("c1", "snapshot");
+                TapRecordEvent row = new TapInsertRecordEvent().init().after(values);
+                row.addInfo("syncStage", "INITIAL_SYNC");
+                FutureTask<Void> write = submitWrite(target, table, row);
+                try {
+                    assertTrue(gate.awaitBlocked());
+                    assertFalse(write.isDone());
+                    assertEquals(0, target.results.get());
+                    assertFirstKey(table, "a", "b");
+                } finally {
+                    gate.release();
+                }
+                write.get(20, TimeUnit.SECONDS);
+                assertEquals(1, target.results.get());
+                assertEquals(1, gate.requests(table.getId()));
+                assertFirstKey(table, "snapshot", "b");
+            }
+        }
+    }
+
+    @Test
+    @UnderTest(value = "writeRecord", requiresVerifier = true)
+    void should_order_same_key_across_an_independent_upload() throws Throwable {
+        TapTable table = seeded("ordered");
+        String endpoint = context.getConfig().getString("dorisHttp");
+        try (StreamLoadGate gate = new StreamLoadGate(endpoint, table.getId());
+             Target target = new Target(gate)) {
+            FutureTask<Void> first = submitWrite(target, table, update(1, "c1", "old"));
+            FutureTask<Void> last;
+            try {
+                assertTrue(gate.awaitBlocked());
+                submitWrite(target, table, update(2, "c1", "other")).get(10, TimeUnit.SECONDS);
+                last = submitWrite(target, partialSchema(table.getId()), update(1, "c1", "new"));
+                assertThrows(java.util.concurrent.TimeoutException.class, () -> last.get(500, TimeUnit.MILLISECONDS));
+                assertEquals(2, gate.requests(table.getId()));
+                assertFirstKey(table, "a", "b");
+            } finally {
+                gate.release();
+            }
+            first.get(20, TimeUnit.SECONDS);
+            last.get(20, TimeUnit.SECONDS);
+            assertEquals(3, target.results.get());
+            assertEquals(3, gate.requests(table.getId()));
+            assertFirstKey(table, "new", "b");
+        }
+    }
+
     private static void tag(TapEvent event, long position) {
         event.addInfo("syncStage", "CDC");
         event.addInfo("sourceTime", position);
