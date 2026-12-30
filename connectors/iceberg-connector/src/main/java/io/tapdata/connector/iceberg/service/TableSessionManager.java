@@ -140,11 +140,15 @@ final class TableSessionManager {
         try {
             writeResult = ctx.strategy.complete();
         } catch (IOException e) {
+            abortStrategyQuietly(ctx.strategy);
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_WRITE_FAILED,
                     "Failed closing writer for table " + ctx.tableHandle.id() + ": " + e.getMessage(),
                     e,
                     config.getSecretRedactor());
+        } catch (RuntimeException | Error e) {
+            abortStrategyQuietly(ctx.strategy);
+            throw e;
         }
         if (writeResult.dataFiles().length == 0 && writeResult.deleteFiles().length == 0) {
             return microBatchCoordinator.markCommitted(
@@ -200,7 +204,10 @@ final class TableSessionManager {
     }
 
     void evictTable(TableIdentifier tableKey) {
-        openWriters.remove(tableKey);
+        OpenTableWriter ctx = openWriters.remove(tableKey);
+        if (ctx != null) {
+            abortStrategyQuietly(ctx.strategy);
+        }
         recoveredTables.remove(tableKey);
         verifiedV1MarkerTables.remove(tableKey);
         if (microBatchCoordinator != null) {
@@ -213,9 +220,15 @@ final class TableSessionManager {
 
     void abortQuietly(TableIdentifier tableKey) {
         OpenTableWriter ctx = openWriters.remove(tableKey);
-        if (ctx != null && ctx.strategy != null) {
+        if (ctx != null) {
+            abortStrategyQuietly(ctx.strategy);
+        }
+    }
+
+    private static void abortStrategyQuietly(WriteStrategy strategy) {
+        if (strategy != null) {
             try {
-                ctx.strategy.abort();
+                strategy.abort();
             } catch (Exception ignored) {
                 // best effort cleanup on failure
             }

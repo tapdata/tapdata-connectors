@@ -40,6 +40,12 @@ import io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.AlreadyExistsException;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.RuntimeIOException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.TypeUtil;
 
@@ -374,9 +380,14 @@ public class IcebergService {
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         List<MicroBatchCoordinator.CallbackReservation> readyCallbacks;
         synchronized (sessions.lockFor(id)) {
-            readyCallbacks = sessions.commitLocked(id, CommitTrigger.DDL);
-            tableResolver.drop(id, true);
-            sessions.evictTable(id);
+            checkStickyFailure();
+            try {
+                readyCallbacks = sessions.commitLocked(id, CommitTrigger.DDL);
+                tableResolver.drop(id, true);
+                sessions.evictTable(id);
+            } catch (Exception e) {
+                throw failTableOperation(id, "dropTable", e);
+            }
         }
         callbackDispatcher.dispatch(readyCallbacks);
     }
@@ -389,13 +400,18 @@ public class IcebergService {
         TableIdentifier id = tableResolver.identifierOf(event.getTableId());
         List<MicroBatchCoordinator.CallbackReservation> readyCallbacks;
         synchronized (sessions.lockFor(id)) {
-            readyCallbacks = sessions.commitLocked(id, CommitTrigger.DDL);
-            TableHandle handle = tableResolver.load(id);
-            handle.table().refresh();
-            handle.table()
-                    .newDelete()
-                    .deleteFromRowFilter(Expressions.alwaysTrue())
-                    .commit();
+            checkStickyFailure();
+            try {
+                readyCallbacks = sessions.commitLocked(id, CommitTrigger.DDL);
+                TableHandle handle = tableResolver.load(id);
+                handle.table().refresh();
+                handle.table()
+                        .newDelete()
+                        .deleteFromRowFilter(Expressions.alwaysTrue())
+                        .commit();
+            } catch (Exception e) {
+                throw failTableOperation(id, "clearTable", e);
+            }
         }
         callbackDispatcher.dispatch(readyCallbacks);
     }
@@ -445,7 +461,11 @@ public class IcebergService {
         List<MicroBatchCoordinator.CallbackReservation> ready;
         synchronized (sessions.lockFor(id)) {
             checkStickyFailure();
-            ready = sessions.commitLocked(id, CommitTrigger.FINAL);
+            try {
+                ready = sessions.commitLocked(id, CommitTrigger.FINAL);
+            } catch (Exception e) {
+                throw failTableOperation(id, "afterInitialSync", e);
+            }
         }
         callbackDispatcher.dispatch(ready);
     }
@@ -565,6 +585,70 @@ public class IcebergService {
             logWriteRejected(tableKey.toString(), code, events.size(), e.getMessage());
         }
         recordStickyFailure(e);
+    }
+
+    private IcebergConnectorException failTableOperation(
+            TableIdentifier tableKey, String operation, Exception e) {
+        sessions.abortQuietly(tableKey);
+        SecretRedactor redactor =
+                config == null ? SecretRedactor.empty() : config.getSecretRedactor();
+        IcebergConnectorException wrapped;
+        if (e instanceof IcebergConnectorException) {
+            wrapped = (IcebergConnectorException) e;
+        } else if (e instanceof CommitStateUnknownException) {
+            wrapped =
+                    new IcebergConnectorException(
+                            IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN,
+                            "Commit outcome unknown during "
+                                    + operation
+                                    + " on table "
+                                    + tableKey
+                                    + ": "
+                                    + e.getMessage(),
+                            e,
+                            redactor);
+        } else if (e instanceof CommitFailedException
+                || e instanceof ValidationException
+                || e instanceof AlreadyExistsException
+                || e instanceof NoSuchTableException
+                || e instanceof RuntimeIOException) {
+            wrapped =
+                    new IcebergConnectorException(
+                            IcebergErrorCode.ICEBERG_COMMIT_FAILED,
+                            "Commit failed during "
+                                    + operation
+                                    + " on table "
+                                    + tableKey
+                                    + ": "
+                                    + e.getMessage(),
+                            e,
+                            redactor);
+        } else {
+            wrapped =
+                    new IcebergConnectorException(
+                            IcebergErrorCode.ICEBERG_WRITE_FAILED,
+                            "Failed executing "
+                                    + operation
+                                    + " on table "
+                                    + tableKey
+                                    + ": "
+                                    + e.getMessage(),
+                            e,
+                            redactor);
+        }
+        IcebergErrorCode code = wrapped.getErrorCode();
+        if (code != IcebergErrorCode.ICEBERG_COMMIT_FAILED
+                && code != IcebergErrorCode.ICEBERG_COMMIT_OUTCOME_UNKNOWN) {
+            logWriteRejected(tableKey.toString(), code, 0, wrapped.getMessage());
+        } else if (!(e instanceof IcebergConnectorException) && log != null) {
+            log.error(
+                    "event=iceberg_commit_failure table={} seq=-1 errorCode={} message={}",
+                    tableKey,
+                    code.name(),
+                    redactor.redact(wrapped.getMessage() == null ? "" : wrapped.getMessage()));
+        }
+        recordStickyFailure(wrapped);
+        return wrapped;
     }
 
     private void bindContextIfNeeded(TapConnectorContext connectorContext) {
