@@ -16,6 +16,7 @@ public class OceanbaseConfig extends MysqlConfig implements Serializable {
     private int rawLogServerPort;
     private Boolean useNativeCdc = false;
     /** libobcdc memory_limit passed through to the native CDC helper (e.g. "2G", "4G"). */
+    private Boolean cdcDebugLog = false;
     private String cdcMemoryLimit = "2G";
 
     //customize
@@ -106,5 +107,13 @@ public class OceanbaseConfig extends MysqlConfig implements Serializable {
 
     public void setCdcMemoryLimit(String cdcMemoryLimit) {
         this.cdcMemoryLimit = cdcMemoryLimit;
+    }
+
+    public Boolean getCdcDebugLog() {
+        return cdcDebugLog;
+    }
+
+    public void setCdcDebugLog(Boolean cdcDebugLog) {
+        this.cdcDebugLog = cdcDebugLog;
     }
 }

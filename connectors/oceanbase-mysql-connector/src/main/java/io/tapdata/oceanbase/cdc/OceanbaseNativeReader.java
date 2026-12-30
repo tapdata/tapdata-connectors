@@ -129,6 +129,7 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
             writeConf(writer, "cluster_user", oceanbaseConfig.getCdcUser());
             writeConf(writer, "cluster_password", oceanbaseConfig.getCdcPassword());
             writeConf(writer, "rootserver_list", oceanbaseConfig.getRootServerList());
+            writeLogConfig(writer, oceanbaseConfig.getCdcDebugLog());
             writeConf(writer, "memory_limit", oceanbaseConfig.getCdcMemoryLimit());
             writeConf(writer, "tb_white_list", tableList.stream()
                     .map(table -> oceanbaseConfig.getTenant() + "." + oceanbaseConfig.getDatabase() + "." + table)
@@ -346,6 +347,15 @@ public class OceanbaseNativeReader extends OceanbaseReaderV2 {
         cleanupRetry = retry;
         retry.setDaemon(true);
         retry.start();
+    }
+
+    // Override the runtime template in the task file used for both init and reload.
+    static void writeLogConfig(Writer writer, Boolean debug) throws IOException {
+        writeConf(writer, "init_log_level", "ALL.*:INFO;PALF.*:WARN;SHARE.SCHEMA:INFO");
+        writeConf(writer, "log_level", Boolean.TRUE.equals(debug)
+                ? "ALL.*:WARN;STORAGE.TRANS:DEBUG;TLOG.*:INFO;TLOG.FETCHER:DEBUG"
+                : "ALL.*:WARN;TLOG.*:INFO;TLOG.FETCHER:INFO;STORAGE.TRANS:WARN");
+        writeConf(writer, "max_log_file_count", "10");
     }
 
     private static void writeConf(Writer writer, String key, String value) throws IOException {
