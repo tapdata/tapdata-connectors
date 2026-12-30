@@ -1,5 +1,6 @@
 package io.tapdata.connector.excel.util;
 
+import org.apache.poi.hssf.usermodel.HSSFWorkbook;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.DataFormat;
@@ -8,6 +9,7 @@ import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.usermodel.XSSFCell;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.Test;
 
@@ -19,6 +21,71 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ExcelUtilTest {
+
+    @Test
+    void generalIntegersUsePlainDigitsInBothWorkbookFormats() throws Exception {
+        try (Workbook xls = new HSSFWorkbook(); Workbook xlsx = new XSSFWorkbook()) {
+            for (Workbook workbook : new Workbook[]{xls, xlsx}) {
+                Cell cell = createNumericCell(workbook, null);
+                for (long value : new long[]{1234567890123L, -1234567890123L, 100000000000L, 0L}) {
+                    cell.setCellValue(value);
+                    assertEquals(Long.toString(value), ExcelUtil.getCellDisplayValue(cell, null, null));
+                }
+            }
+        }
+    }
+
+    @Test
+    void generalIntegerUsesStoredDigitsBeforeDoubleRounding() throws Exception {
+        try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+            XSSFCell cell = (XSSFCell) createNumericCell(workbook, null);
+            cell.getCTCell().setV("9007199254740993");
+            assertEquals("9007199254740993", ExcelUtil.getCellDisplayValue(cell, null, null));
+        }
+    }
+
+    @Test
+    void generalFormulaUsesEvaluatedIntegerAndPreservesErrors() throws Exception {
+        try (Workbook workbook = new XSSFWorkbook()) {
+            Cell cell = createNumericCell(workbook, null);
+            cell.setCellFormula("1234567890122+1");
+            assertEquals("1234567890122+1", ExcelUtil.getCellDisplayValue(cell, null, null));
+            assertEquals("1234567890123", ExcelUtil.getCellDisplayValue(cell,
+                    workbook.getCreationHelper().createFormulaEvaluator(), null));
+            cell.setCellFormula("1/0");
+            assertEquals("#DIV/0!", ExcelUtil.getCellDisplayValue(cell,
+                    workbook.getCreationHelper().createFormulaEvaluator(), null));
+        }
+    }
+
+    @Test
+    void mergedGeneralIntegerUsesAnchorDigits() throws Exception {
+        try (Workbook workbook = new XSSFWorkbook()) {
+            Cell anchor = createNumericCell(workbook, null);
+            anchor.setCellValue(1234567890123L);
+            Sheet sheet = anchor.getSheet();
+            sheet.addMergedRegion(new CellRangeAddress(0, 1, 0, 0));
+            Cell child = sheet.createRow(1).createCell(0);
+            assertEquals("1234567890123", ExcelUtil.getMergedCellDisplayValue(
+                    sheet.getMergedRegions(), ExcelUtil.getMergedDataMap(sheet), child, null, null));
+        }
+    }
+
+    @Test
+    void fractionsTextAndExplicitFormatsKeepTheirDisplayValues() throws Exception {
+        try (Workbook workbook = new XSSFWorkbook()) {
+            DataFormatter formatter = new DataFormatter(java.util.Locale.US);
+            Cell general = createNumericCell(workbook, null);
+            general.setCellValue(42.125);
+            assertEquals("42.125", ExcelUtil.getCellDisplayValue(general, null, formatter));
+            general.setCellValue("001234567890123");
+            assertEquals("001234567890123", ExcelUtil.getCellDisplayValue(general, null, formatter));
+            for (String format : new String[]{"000000", "0.00%", "0.00", "0.00E+00", "yyyy-mm-dd"}) {
+                Cell cell = createNumericCell(workbook, format);
+                assertEquals(formatter.formatCellValue(cell), ExcelUtil.getCellDisplayValue(cell, null, formatter), format);
+            }
+        }
+    }
 
     @Test
     void getCellValueReadsWholeNumberWithGeneralFormatAsLong() throws Exception {
