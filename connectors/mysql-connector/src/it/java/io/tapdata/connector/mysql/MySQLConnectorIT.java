@@ -189,6 +189,25 @@ public class MySQLConnectorIT extends TpccConnectorIT {
 
     @Test
     @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
+    void modifyDatetimeWithCurrentTimestamp() throws Throwable {
+        String name = spec.getTableName();
+        String table = qualified(name);
+        execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, created_at DATETIME NULL)");
+        TapAlterFieldAttributesEvent event = new TapAlterFieldAttributesEvent().fieldName("created_at")
+                .dataType(ValueChange.create("datetime", "datetime(3)"))
+                .defaultChange(ValueChange.create(null, "CURRENT_TIMESTAMP"));
+        event.setTableId(name);
+        functions().getAlterFieldAttributesFunction().alterFieldAttributes(nodeContext(), event);
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet column = sql.executeQuery("SHOW FULL COLUMNS FROM " + table + " LIKE 'created_at'")) {
+            assertTrue(column.next());
+            assertEquals("datetime(3)", column.getString("Type"));
+            assertEquals("CURRENT_TIMESTAMP(3)", column.getString("Default"));
+        }
+    }
+
+    @Test
+    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
     void modifyNullableAndCommentWithoutDefault() throws Throwable {
         String name = spec.getTableName();
         String table = qualified(name);
