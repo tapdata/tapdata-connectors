@@ -3,6 +3,7 @@ package io.tapdata.connector.mysql;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.ddl.TapDDLEvent;
+import io.tapdata.entity.event.ddl.entity.ValueChange;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
 import io.tapdata.entity.event.ddl.table.TapDropFieldEvent;
@@ -130,6 +131,46 @@ public class MySQLConnectorIT extends TpccConnectorIT {
     @Override
     protected String sourceDdlInterleaveDropFieldStatement(String table) {
         return "ALTER TABLE " + table + " DROP COLUMN c_ddl_probe";
+    }
+
+    @Test
+    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
+    void defaultChangeSet() throws Throwable {
+        checkDefaultChange(new TapAlterFieldAttributesEvent(), "int", 9);
+    }
+
+    @Test
+    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
+    void defaultChangeDrop() throws Throwable {
+        checkDefaultChange(new TapAlterFieldAttributesEvent(), "int", null);
+    }
+
+    @Test
+    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
+    void defaultChangeCombined() throws Throwable {
+        checkDefaultChange(new TapAlterFieldAttributesEvent().dataType(ValueChange.create("int", "bigint")), "bigint", 9);
+    }
+
+    private void checkDefaultChange(TapAlterFieldAttributesEvent event, String expectedType, Integer newDefault) throws Throwable {
+        String table = qualified(spec.getTableName());
+        execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, amount INT NULL DEFAULT 7)");
+        event.setTableId(spec.getTableName());
+        event.fieldName("amount").defaultChange(ValueChange.create(7, newDefault));
+        functions().getAlterFieldAttributesFunction().alterFieldAttributes(nodeContext(), event);
+        try (Connection db = connection(); Statement sql = db.createStatement()) {
+            try (java.sql.ResultSet column = sql.executeQuery("SHOW FULL COLUMNS FROM " + table + " LIKE 'amount'")) {
+                assertTrue(column.next());
+                assertEquals(expectedType, column.getString("Type").split("\\(")[0]);
+                assertEquals(newDefault == null ? null : newDefault.toString(), column.getString("Default"));
+            }
+            if (newDefault != null) {
+                sql.executeUpdate("INSERT INTO " + table + " (id) VALUES (1)");
+                try (java.sql.ResultSet row = sql.executeQuery("SELECT amount FROM " + table + " WHERE id=1")) {
+                    assertTrue(row.next());
+                    assertEquals(newDefault, row.getObject(1, Integer.class));
+                }
+            }
+        }
     }
 
     @Test
