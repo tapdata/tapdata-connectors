@@ -154,6 +154,9 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
             if (current == null && loadTarget != null) {
                 current = lookup(loadTarget.apply(tableId), fieldName);
             }
+            if (preserveAttributes && current == null) {
+                throw new IllegalStateException("Missing column definition for " + tableId + "." + fieldName);
+            }
         }
         if (onlyDefault) {
             // Strict mode can reject omitted values after DROP DEFAULT on a nullable column.

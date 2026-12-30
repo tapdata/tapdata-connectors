@@ -3,6 +3,8 @@ package io.tapdata.connector.mysql.ddl.sqlmaker;
 import io.tapdata.common.CommonDbConfig;
 import io.tapdata.entity.event.ddl.entity.ValueChange;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
+import io.tapdata.entity.schema.TapField;
+import io.tapdata.entity.schema.TapTable;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
@@ -46,9 +48,19 @@ class MysqlDDLSqlGeneratorTest {
 
     @Test
     void defaultChangeCombined() {
+        MysqlDDLSqlGenerator sql = new MysqlDDLSqlGenerator("8.0.43", null,
+                table -> new TapTable(table).add(new TapField("amount", "int").nullable(true)));
         event.dataType(ValueChange.create("int", "bigint"));
         event.defaultChange(ValueChange.create(7, 9));
-        assertSql("modify `amount` bigint default 9");
+        assertEquals(Collections.singletonList("alter table `shop`.`orders` modify `amount` bigint default 9"),
+                sql.alterColumnAttr(config, event));
+    }
+
+    @Test
+    void combinedChangeRejectsMissingColumnDefinition() {
+        event.dataType(ValueChange.create("int", "bigint")).defaultChange(ValueChange.create(7, 9));
+        IllegalStateException error = assertThrows(IllegalStateException.class, () -> generator.alterColumnAttr(config, event));
+        assertEquals("Missing column definition for orders.amount", error.getMessage());
     }
 
     @Test
