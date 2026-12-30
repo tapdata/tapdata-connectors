@@ -64,30 +64,140 @@ class TableManagementTest {
                 catalog, "a", "b.c", schema, PartitionSpec.unpartitioned(), 2, Map.of());
         CommitStateStore store = new CommitStateStore(new TestFixtures.MemoryKVMap());
         String user = store.commitUser();
+        MicroBatchCoordinator sharedCoordinator = new MicroBatchCoordinator(10, 60_000);
+        TableCommitter sharedCommitter = new TableCommitter(new CommitPlanner(user), user);
         List<Object> callbacks = new ArrayList<>();
-        IcebergService service = new IcebergService(
+        IcebergService serviceAb = new IcebergService(
                 TestFixtures.newTestConfig(dir, "a.b", 10, 60_000), catalog, store,
-                new TableCommitter(new CommitPlanner(user), user),
-                new MicroBatchCoordinator(10, 60_000), callbacks::add, null);
+                sharedCommitter, sharedCoordinator, callbacks::add, null);
+        IcebergService serviceA = new IcebergService(
+                TestFixtures.newTestConfig(dir, "a", 10, 60_000), catalog, store,
+                sharedCommitter, sharedCoordinator, callbacks::add, null);
         TapTable a = TestFixtures.simpleTapTable("c");
-        TapTable b = TestFixtures.simpleTapTable("a.b.c");
+        TapTable b = TestFixtures.simpleTapTable("b.c");
         try {
-            service.writeRecords(null, List.of(TestFixtures.cdcInsert(
+            serviceAb.writeRecords(null, List.of(TestFixtures.cdcInsert(
                     "c", Map.of("id", 1L, "name", "first"), "lane", "1", 1L)), a);
-            service.writeRecords(null, List.of(TestFixtures.cdcInsert(
-                    "a.b.c", Map.of("id", 2L, "name", "second"), "lane", "2", 2L)), b);
+            serviceA.writeRecords(null, List.of(TestFixtures.cdcInsert(
+                    "b.c", Map.of("id", 2L, "name", "second"), "lane", "2", 2L)), b);
 
-            service.afterInitialSync(null, b);
+            serviceA.afterInitialSync(null, b);
             assertEquals(List.of(2L), TestFixtures.readAllRows(second).stream()
                     .map(row -> row.getField("id")).toList());
             assertTrue(TestFixtures.readAllRows(first).isEmpty());
             assertTrue(callbacks.isEmpty());
-            service.afterInitialSync(null, a);
+            serviceAb.afterInitialSync(null, a);
             assertEquals(List.of(1L), TestFixtures.readAllRows(first).stream()
                     .map(row -> row.getField("id")).toList());
             assertEquals(2, callbacks.size());
         } finally {
-            service.stop();
+            serviceA.stop();
+            serviceAb.stop();
+        }
+    }
+
+    @Test
+    void dottedTableNameRoundTripsThroughDiscoveryWriteClearAndDropInConfiguredNamespace(
+            @TempDir Path dir) throws Exception {
+        try (CatalogHandle catalog = TestFixtures.newLocalHadoopCatalog(dir, "db")) {
+            catalog.namespaces().createNamespace(Namespace.of("orders"));
+            Schema schema = new Schema(List.of(
+                    Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "name", Types.StringType.get())), Set.of(1));
+
+            Table siblingTable = TestFixtures.createTableWithVersion(
+                    catalog, "orders", "v1", schema, PartitionSpec.unpartitioned(), 2, Map.of());
+
+            // Seed sibling namespace table ("orders"."v1") with sentinel row that must NEVER be touched
+            IcebergService siblingSeedSvc = new IcebergService(
+                    TestFixtures.newTestConfig(dir, "orders", 1, 60_000),
+                    catalog,
+                    new CommitStateStore(new TestFixtures.MemoryKVMap()),
+                    new TableCommitter(new CommitPlanner("seed"), "seed"),
+                    new MicroBatchCoordinator(1, 60_000),
+                    null,
+                    null);
+            siblingSeedSvc.writeRecords(
+                    null,
+                    List.of(TestFixtures.initialInsert("v1", Map.of("id", 999L, "name", "sentinel"))),
+                    TestFixtures.simpleTapTable("v1"));
+            siblingSeedSvc.afterInitialSync(null, TestFixtures.simpleTapTable("v1"));
+            siblingSeedSvc.stop();
+
+            CommitStateStore store = new CommitStateStore(new TestFixtures.MemoryKVMap());
+            String user = store.commitUser();
+            IcebergService service = new IcebergService(
+                    TestFixtures.newTestConfig(dir, "db", 10, 60_000),
+                    catalog,
+                    store,
+                    new TableCommitter(new CommitPlanner(user), user),
+                    new MicroBatchCoordinator(10, 60_000),
+                    null,
+                    null);
+            try {
+                // Create table with dotted literal name inside configured namespace "db"
+                TapCreateTableEvent createEvent =
+                        new TapCreateTableEvent().table(TestFixtures.simpleTapTable("orders.v1"));
+                createEvent.setTableId("orders.v1");
+                CreateTableOptions createdOpts = service.createTable(null, createEvent);
+                assertFalse(createdOpts.getTableExists());
+                assertTrue(catalog.catalog().tableExists(TableIdentifier.of(Namespace.of("db"), "orders.v1")));
+                Table dbDotted = catalog.catalog().loadTable(TableIdentifier.of(Namespace.of("db"), "orders.v1"));
+
+                List<TapTable> discovered = service.discoverTables(null);
+                assertEquals(1, discovered.size());
+                TapTable discoveredTable = discovered.get(0);
+                assertEquals("orders.v1", discoveredTable.getName());
+                assertEquals(1, service.discoverTables(List.of("orders.v1")).size());
+
+                // Write using the discovered dotted table name
+                service.writeRecords(
+                        null,
+                        List.of(TestFixtures.initialInsert("orders.v1", Map.of("id", 1L, "name", "target"))),
+                        discoveredTable);
+                service.afterInitialSync(null, discoveredTable);
+
+                dbDotted.refresh();
+                siblingTable.refresh();
+                assertEquals(
+                        List.of(1L),
+                        TestFixtures.readAllRows(dbDotted).stream()
+                                .map(r -> (Long) r.getField("id"))
+                                .toList());
+                assertEquals(
+                        List.of(999L),
+                        TestFixtures.readAllRows(siblingTable).stream()
+                                .map(r -> (Long) r.getField("id"))
+                                .toList());
+
+                // Clear using the discovered dotted table name
+                TapClearTableEvent clearEvent = new TapClearTableEvent();
+                clearEvent.setTableId("orders.v1");
+                service.clearTable(null, clearEvent);
+                dbDotted.refresh();
+                siblingTable.refresh();
+                assertTrue(TestFixtures.readAllRows(dbDotted).isEmpty());
+                assertEquals(
+                        List.of(999L),
+                        TestFixtures.readAllRows(siblingTable).stream()
+                                .map(r -> (Long) r.getField("id"))
+                                .toList());
+
+                // Drop using the discovered dotted table name
+                TapDropTableEvent dropEvent = new TapDropTableEvent();
+                dropEvent.setTableId("orders.v1");
+                service.dropTable(null, dropEvent);
+                assertFalse(catalog.catalog().tableExists(TableIdentifier.of(Namespace.of("db"), "orders.v1")));
+                assertTrue(catalog.catalog().tableExists(TableIdentifier.of(Namespace.of("orders"), "v1")));
+                siblingTable.refresh();
+                assertEquals(
+                        List.of(999L),
+                        TestFixtures.readAllRows(siblingTable).stream()
+                                .map(r -> (Long) r.getField("id"))
+                                .toList());
+            } finally {
+                service.stop();
+            }
         }
     }
 

@@ -120,14 +120,21 @@ public class CommitCoordinator {
 
     public long recoverTable(TableHandle tableHandle) {
         long seqFromState = stateStore.nextSeq(tableHandle.id());
-        long startingSeq = committer.recover(tableHandle, seqFromState);
-        stateStore.syncNextSeq(tableHandle.id(), startingSeq);
+        TableCommitter.RecoveryResult recovery =
+                committer.recoverWithHistory(tableHandle, seqFromState);
+        long startingSeq = recovery.getStartingSeq();
 
         PendingCommitFiles pending = stateStore.pendingFiles(tableHandle.id());
         int removedFiles = 0;
         if (pending != null) {
-            removedFiles = committer.cleanupPending(tableHandle, startingSeq, pending);
+            TableCommitter.PendingCleanupResult cleanup =
+                    committer.resolvePending(tableHandle, recovery, pending);
+            startingSeq = cleanup.getResolvedStartingSeq();
+            removedFiles = cleanup.getRemovedFiles();
+            stateStore.syncNextSeq(tableHandle.id(), startingSeq);
             stateStore.clearPending(tableHandle.id());
+        } else {
+            stateStore.syncNextSeq(tableHandle.id(), startingSeq);
         }
         logRecover(tableHandle, startingSeq, removedFiles);
         return startingSeq;

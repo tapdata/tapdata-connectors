@@ -52,13 +52,7 @@ public class TableResolver {
             throw new IcebergConnectorException(
                     IcebergErrorCode.ICEBERG_CONFIG_INVALID, "Table name cannot be blank");
         }
-        String trimmed = tableName.trim();
-        int dot = trimmed.indexOf('.');
-        if (dot > 0 && dot < trimmed.length() - 1) {
-            return TableIdentifier.of(
-                    Namespace.of(trimmed.substring(0, dot)), trimmed.substring(dot + 1));
-        }
-        return TableIdentifier.of(Namespace.of(config.getNamespace()), trimmed);
+        return TableIdentifier.of(Namespace.of(config.getNamespace()), tableName.trim());
     }
 
     public boolean exists(TableIdentifier id) {
