@@ -3,6 +3,7 @@ package io.tapdata.kafka.schema_mode;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.DynamicMessage;
+import com.google.protobuf.Message;
 import io.tapdata.constant.DMLType;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.ddl.entity.ValueChange;
@@ -489,6 +490,26 @@ public class RegistryProtobufMode extends AbsSchemaMode {
     private Object convertProtobufValueToJava(Object value, Descriptors.FieldDescriptor fieldDescriptor) {
         if (value == null) {
             return null;
+        }
+
+        // 反射 API 将 map 暴露为 repeated entry，必须先于普通数组处理。
+        if (fieldDescriptor.isMapField()) {
+            Descriptors.Descriptor entryType = fieldDescriptor.getMessageType();
+            Descriptors.FieldDescriptor keyField = entryType.findFieldByNumber(1);
+            Descriptors.FieldDescriptor valueField = entryType.findFieldByNumber(2);
+            Map<String, Object> map = new LinkedHashMap<>();
+            for (Object item : (List<?>) value) {
+                Message entry = (Message) item;
+                Object key = entry.getField(keyField);
+                // BSON 文档键是字符串，保留无符号键的十进制表示。
+                String name = switch (keyField.getType()) {
+                    case UINT32, FIXED32 -> Integer.toUnsignedString((Integer) key);
+                    case UINT64, FIXED64 -> Long.toUnsignedString((Long) key);
+                    default -> key.toString();
+                };
+                map.put(name, convertSingleProtobufValue(entry.getField(valueField), valueField));
+            }
+            return map;
         }
 
         // 处理重复字段（数组）
