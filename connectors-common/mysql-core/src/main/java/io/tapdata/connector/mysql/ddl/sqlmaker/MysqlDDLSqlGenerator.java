@@ -128,7 +128,13 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         if (StringUtils.isBlank(tableId)) {
             throw new RuntimeException("Append alter column attr ddl sql failed, table name is blank");
         }
-        StringBuilder sql = new StringBuilder(String.format(ALTER_TABLE_PREFIX, config.getDatabase(), tableId)).append(" modify");
+        ValueChange<Object> defaultChange = tapAlterFieldAttributesEvent.getDefaultChange();
+        boolean onlyDefault = defaultChange != null && tapAlterFieldAttributesEvent.getDataTypeChange() == null
+                && tapAlterFieldAttributesEvent.getNullableChange() == null && tapAlterFieldAttributesEvent.getCommentChange() == null
+                && tapAlterFieldAttributesEvent.getPrimaryChange() == null && tapAlterFieldAttributesEvent.getCheckChange() == null
+                && tapAlterFieldAttributesEvent.getConstraintChange() == null;
+        StringBuilder sql = new StringBuilder(String.format(ALTER_TABLE_PREFIX, config.getDatabase(), tableId))
+                .append(onlyDefault ? " alter column" : " modify");
         String fieldName = tapAlterFieldAttributesEvent.getFieldName();
         if (StringUtils.isNotBlank(fieldName)) {
             sql.append(" `").append(fieldName).append("`");
@@ -136,7 +142,14 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
             throw new RuntimeException("Append alter column attr ddl sql failed, field name is blank");
         }
         ValueChange<String> dataTypeChange = tapAlterFieldAttributesEvent.getDataTypeChange();
-        if (StringUtils.isNotBlank(dataTypeChange.getAfter())) {
+        Object defaultValue = defaultChange == null ? null : defaultChange.getAfter();
+        if (defaultValue != null && !(defaultValue instanceof Number || defaultValue instanceof Boolean)) {
+            defaultValue = "'" + defaultValue.toString().replace("\\", "\\\\").replace("'", "''") + "'";
+        }
+        if (onlyDefault) {
+            return Collections.singletonList(sql.append(defaultValue == null ? " drop default" : " set default " + defaultValue).toString());
+        }
+        if (dataTypeChange != null && StringUtils.isNotBlank(dataTypeChange.getAfter())) {
             String dataTypeChangeAfter = dataTypeChange.getAfter();
             try {
                 dataTypeChangeAfter = MysqlUtil.fixDataType(dataTypeChangeAfter, version);
@@ -154,6 +167,9 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
             } else {
                 sql.append(" not null");
             }
+        }
+        if (defaultValue != null) {
+            sql.append(" default ").append(defaultValue);
         }
         ValueChange<String> commentChange = tapAlterFieldAttributesEvent.getCommentChange();
         if (null != commentChange && StringUtils.isNotBlank(commentChange.getAfter())) {
