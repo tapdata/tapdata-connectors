@@ -2,6 +2,7 @@ package io.tapdata.oceanbase.cdc;
 
 import io.tapdata.data.ob.ReadLogPayload;
 import io.tapdata.data.ob.Value;
+import io.tapdata.entity.event.ddl.TapDDLEvent;
 import io.tapdata.entity.event.ddl.table.TapDropFieldEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.schema.TapField;
@@ -54,5 +55,32 @@ class OceanbaseReaderV2DdlTest {
         assertEquals(new BigDecimal("43"), next.get("c_composite_b"));
         assertThrows(IllegalStateException.class, () -> ReflectionTestUtils.invokeMethod(reader, "getRecord", inserted, false),
                 "dropped column metadata must not be retained");
+    }
+
+    @Test
+    void mixedAlterUpdatesDecodingBeforeFirstAndSubsequentRows() {
+        TapTable original = new TapTable("orders").add(new TapField("payload", "bigint"));
+        OceanbaseReaderV2 reader = new OceanbaseReaderV2(new OceanbaseConfig(), "test") {
+            @Override protected void initSource() { }
+        };
+        reader.init(List.of("orders"), key -> original, 0L, 100, null);
+        String sql = "ALTER TABLE db_test.orders\r\nADD COLUMN updated_at_ms bigint(20) NOT NULL DEFAULT 0,\r\n"
+                + "MODIFY COLUMN payload varchar(128) NOT NULL;";
+        ReadLogPayload ddl = ReadLogPayload.newBuilder().setOpValue(6).setDdl(sql).build();
+        OceanbaseReaderV2.MessageEvent batch = ReflectionTestUtils.invokeMethod(reader, "emit", ddl);
+        assertEquals(2, batch.getEvent().size());
+        batch.getEvent().forEach(event -> {
+            TapDDLEvent change = (TapDDLEvent) event;
+            assertEquals(sql, change.getOriginDDL());
+            reader.applyDdlToCachedSchema(change);
+        });
+        for (int i = 1; i <= 3; i++) {
+            ReadLogPayload insert = ReadLogPayload.newBuilder().setTbname("orders").setOpValue(3)
+                    .addAfter(Value.newBuilder().setColumnName("updated_at_ms").setValueString(String.valueOf(i)))
+                    .addAfter(Value.newBuilder().setColumnName("payload").setValueString("row-" + i)).build();
+            Map<String, Object> row = ReflectionTestUtils.invokeMethod(reader, "getRecord", insert, false);
+            assertEquals(BigDecimal.valueOf(i), row.get("updated_at_ms"));
+            assertEquals("row-" + i, row.get("payload"));
+        }
     }
 }
