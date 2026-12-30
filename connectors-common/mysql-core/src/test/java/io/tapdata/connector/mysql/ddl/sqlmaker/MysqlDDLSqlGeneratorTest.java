@@ -50,6 +50,20 @@ class MysqlDDLSqlGeneratorTest {
     }
 
     @Test
+    void modifyDatetimeWithCurrentTimestamp() {
+        event.dataType(ValueChange.create("datetime", "DATETIME(3)"));
+        event.defaultChange(ValueChange.create(null, "CURRENT_TIMESTAMP"));
+        assertSql("modify `amount` DATETIME(3) default CURRENT_TIMESTAMP(3)");
+    }
+
+    @Test
+    void modifyVarcharWithCurrentTimestampLiteral() {
+        event.dataType(ValueChange.create("varchar(20)", "varchar(50)"));
+        event.defaultChange(ValueChange.create(null, "CURRENT_TIMESTAMP"));
+        assertSql("modify `amount` varchar(50) default 'CURRENT_TIMESTAMP'");
+    }
+
+    @Test
     void modifyAttributesWithoutDefault() {
         event.dataType(ValueChange.create("int", "bigint"))
                 .nullable(ValueChange.create(false, true))

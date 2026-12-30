@@ -157,6 +157,11 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
                 TapLogger.warn(TAG, e.getMessage());
             }
             sql.append(" ").append(dataTypeChangeAfter);
+            String currentTimestamp = MysqlColumn.MysqlDefaultFunction._CURRENT_TIMESTAMP.getFunction();
+            if (defaultChange != null && currentTimestamp.equalsIgnoreCase(String.valueOf(defaultChange.getAfter()))
+                    && dataTypeChangeAfter.matches("(?i)(datetime|timestamp)(\\([0-6]\\))?")) {
+                defaultValue = dataTypeChangeAfter.replaceFirst("(?i)^(datetime|timestamp)", currentTimestamp);
+            }
         } else {
             throw new RuntimeException("Append alter column attr ddl sql failed, data type is blank");
         }
