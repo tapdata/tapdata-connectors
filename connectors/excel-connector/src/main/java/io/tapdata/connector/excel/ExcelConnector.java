@@ -103,7 +103,7 @@ public class ExcelConnector extends FileConnector {
                                     if (excelConfig.getJustString()) {
                                         Object cellValue = ExcelUtil.getCellValue(cell, formulaEvaluator);
                                         Object displayValue = ExcelUtil.getCellDisplayValue(cell, formulaEvaluator, dataFormatter);
-                                        val = CellValueConvert.parseValue(cellValue, displayValue, fieldType);
+                                        val = cell == null ? null : CellValueConvert.parseValue(cellValue, displayValue, fieldType);
                                     } else {
                                         Object cellValue = ExcelUtil.getCellValue(cell, formulaEvaluator);
                                         val = CellValueConvert.parseOriginValue(cellValue, fieldType);
@@ -120,7 +120,7 @@ public class ExcelConnector extends FileConnector {
                                     if (excelConfig.getJustString()) {
                                         Object cellValue = ExcelUtil.getMergedCellValue(mergedList, mergedDataMap, cell, formulaEvaluator);
                                         Object displayValue = ExcelUtil.getMergedCellDisplayValue(mergedList, mergedDataMap, cell, formulaEvaluator, dataFormatter);
-                                        val = CellValueConvert.parseValue(cellValue, displayValue, CellValueConvert.getFieldDataType(tapTable, fieldName));
+                                        val = cell == null ? null : CellValueConvert.parseValue(cellValue, displayValue, fieldType);
                                     } else {
                                         Object cellValue = ExcelUtil.getMergedCellValue(mergedList, mergedDataMap, cell, formulaEvaluator);
                                         val = CellValueConvert.parseOriginValue(cellValue, fieldType);
