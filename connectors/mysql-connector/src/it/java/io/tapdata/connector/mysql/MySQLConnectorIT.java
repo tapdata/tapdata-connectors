@@ -194,6 +194,48 @@ public class MySQLConnectorIT extends TpccConnectorIT {
     }
 
     @Test
+    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
+    void modifyNullableAndCommentWithoutDefault() throws Throwable {
+        String name = spec.getTableName();
+        String table = qualified(name);
+        execute("CREATE TABLE " + table + " (id INT PRIMARY KEY, amount INT NULL COMMENT 'old')");
+        TapAlterFieldAttributesEvent event = new TapAlterFieldAttributesEvent().fieldName("amount")
+                .dataType(ValueChange.create("int", "bigint"))
+                .nullable(ValueChange.create(true, false))
+                .comment(ValueChange.create("old", "updated"));
+        event.setTableId(name);
+        functions().getAlterFieldAttributesFunction().alterFieldAttributes(nodeContext(), event);
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet column = sql.executeQuery("SHOW FULL COLUMNS FROM " + table + " LIKE 'amount'")) {
+            assertTrue(column.next());
+            assertEquals("bigint", column.getString("Type").split("\\(")[0]);
+            assertEquals("NO", column.getString("Null"));
+            assertEquals("updated", column.getString("Comment"));
+            assertNull(column.getString("Default"));
+        }
+    }
+
+    @Test
+    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
+    void modifyPrimaryKeyWithoutDefault() throws Throwable {
+        String name = spec.getTableName();
+        String table = qualified(name);
+        execute("CREATE TABLE " + table + " (amount INT NOT NULL)");
+        TapAlterFieldAttributesEvent event = new TapAlterFieldAttributesEvent().fieldName("amount")
+                .dataType(ValueChange.create("int", "bigint"))
+                .primaryChange(ValueChange.create(0, 1));
+        event.setTableId(name);
+        functions().getAlterFieldAttributesFunction().alterFieldAttributes(nodeContext(), event);
+        try (Connection db = connection(); Statement sql = db.createStatement();
+             java.sql.ResultSet column = sql.executeQuery("SHOW FULL COLUMNS FROM " + table + " LIKE 'amount'")) {
+            assertTrue(column.next());
+            assertEquals("bigint", column.getString("Type").split("\\(")[0]);
+            assertEquals("PRI", column.getString("Key"));
+            assertNull(column.getString("Default"));
+        }
+    }
+
+    @Test
     @UnderTest(value = "newField", requiresVerifier = true)
     void replayAfterCommittedAddBeforeCheckpoint() throws Throwable {
         String name = spec.getTableName();
