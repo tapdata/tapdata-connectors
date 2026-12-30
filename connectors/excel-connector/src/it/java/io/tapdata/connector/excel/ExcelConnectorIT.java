@@ -12,6 +12,7 @@ import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -221,6 +222,61 @@ public class ExcelConnectorIT {
 
         Map<String, Object> first = ((TapInsertRecordEvent) capture.events().get(0)).getAfter();
         assertTrue(first.values().stream().allMatch(value -> value == null || value instanceof String));
+    }
+
+    @Test
+    @DisplayName("justString preserves missing cells as null without changing explicit text or blanks")
+    void shouldPreserveMissingCellsAsNull() throws Throwable {
+        ExcelFixture fixture = new ExcelFixture(Files.createTempDirectory("excel-missing-"), true);
+        resources.add(fixture);
+        try (XSSFWorkbook workbook = new XSSFWorkbook();
+             OutputStream output = Files.newOutputStream(fixture.directory().resolve("dates.xlsx"))) {
+            Sheet sheet = workbook.createSheet("data");
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("id");
+            header.createCell(1).setCellValue("qty");
+            header.createCell(2).setCellValue("dt");
+            for (int id = 1; id <= 9; id++) {
+                Row row = sheet.createRow(id);
+                row.createCell(0).setCellValue(id);
+                row.createCell(1).setCellValue(id);
+            }
+            CellStyle dateStyle = workbook.createCellStyle();
+            dateStyle.setDataFormat(workbook.createDataFormat().getFormat("yyyy-mm-dd"));
+            sheet.getRow(1).createCell(2).setCellValue(LocalDate.of(2017, 5, 8));
+            sheet.getRow(1).getCell(2).setCellStyle(dateStyle);
+            sheet.getRow(2).createCell(2).setCellValue("2024-02-29");
+            // Leave C4 and C5 absent, on either side of the merged-row boundary.
+            sheet.getRow(1).createCell(3).setCellValue("group");
+            sheet.addMergedRegion(new CellRangeAddress(1, 3, 3, 3));
+            sheet.getRow(5).createCell(2).setCellValue("null");
+            sheet.getRow(6).createCell(2).setCellValue("");
+            sheet.getRow(7).createCell(2).setBlank();
+            sheet.getRow(8).createCell(2).setCellValue("not-a-date");
+            sheet.getRow(9).createCell(2).setCellValue("2024-03-01");
+            workbook.write(output);
+        }
+
+        String[] expected = {"2017-05-08", "2024-02-29", null, null, "null", "", "", "not-a-date", "2024-03-01"};
+        for (String type : new String[]{"STRING", "TEXT"}) {
+            DataMap config = FileITSupport.config(fixture.directory(), "excel_it")
+                    .kv("colLocation", "A~C").kv("justString", true);
+            FileITSupport.Session session = FileITSupport.open(new ExcelConnector(), "excel", config);
+            resources.add(session);
+            TapTable table = new TapTable("excel_it")
+                    .add(new TapField("id", "STRING")).add(new TapField("qty", "STRING")).add(new TapField("dt", type));
+            FileITSupport.Events capture = new FileITSupport.Events();
+            session.functions.getBatchReadFunction().batchRead(session.nodeContext, table, null, 100, capture::accept);
+
+            assertEquals(expected.length, capture.events().size());
+            for (int i = 0; i < expected.length; i++) {
+                Map<String, Object> row = ((TapInsertRecordEvent) capture.events().get(i)).getAfter();
+                String label = type + " id=" + (i + 1);
+                assertEquals(String.valueOf(i + 1), row.get("id"), label);
+                assertTrue(row.containsKey("dt"), label);
+                assertEquals(expected[i], row.get("dt"), label);
+            }
+        }
     }
 
     @Test
