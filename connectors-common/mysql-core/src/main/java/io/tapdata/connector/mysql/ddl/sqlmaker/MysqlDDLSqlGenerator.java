@@ -128,9 +128,8 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         if (StringUtils.isBlank(tableId)) {
             throw new RuntimeException("Append alter column attr ddl sql failed, table name is blank");
         }
-        ValueChange<String> dataTypeChange = tapAlterFieldAttributesEvent.getDataTypeChange();
         ValueChange<Object> defaultChange = tapAlterFieldAttributesEvent.getDefaultChange();
-        boolean onlyDefault = defaultChange != null && dataTypeChange == null
+        boolean onlyDefault = defaultChange != null && tapAlterFieldAttributesEvent.getDataTypeChange() == null
                 && tapAlterFieldAttributesEvent.getNullableChange() == null && tapAlterFieldAttributesEvent.getCommentChange() == null
                 && tapAlterFieldAttributesEvent.getPrimaryChange() == null && tapAlterFieldAttributesEvent.getCheckChange() == null
                 && tapAlterFieldAttributesEvent.getConstraintChange() == null;
@@ -142,6 +141,7 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         } else {
             throw new RuntimeException("Append alter column attr ddl sql failed, field name is blank");
         }
+        ValueChange<String> dataTypeChange = tapAlterFieldAttributesEvent.getDataTypeChange();
         Object defaultValue = defaultChange == null ? null : defaultChange.getAfter();
         if (defaultValue != null && !(defaultValue instanceof Number || defaultValue instanceof Boolean)) {
             defaultValue = "'" + defaultValue.toString().replace("\\", "\\\\").replace("'", "''") + "'";
