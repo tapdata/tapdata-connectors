@@ -146,23 +146,7 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         if (defaultValue != null && !(defaultValue instanceof Number || defaultValue instanceof Boolean)) {
             defaultValue = "'" + defaultValue.toString().replace("\\", "\\\\").replace("'", "''") + "'";
         }
-        TapField current = null;
-        boolean preserveAttributes = defaultChange != null && dataTypeChange != null
-                && (tapAlterFieldAttributesEvent.getNullableChange() == null || tapAlterFieldAttributesEvent.getCommentChange() == null);
-        if (preserveAttributes || (onlyDefault && defaultValue == null)) {
-            current = tableMap == null ? null : lookup(tableMap.get(tableId), fieldName);
-            if (current == null && loadTarget != null) {
-                current = lookup(loadTarget.apply(tableId), fieldName);
-            }
-            if (preserveAttributes && current == null) {
-                throw new IllegalStateException("Missing column definition for " + tableId + "." + fieldName);
-            }
-        }
         if (onlyDefault) {
-            // Strict mode can reject omitted values after DROP DEFAULT on a nullable column.
-            if (defaultValue == null && current != null && Boolean.TRUE.equals(current.getNullable())) {
-                defaultValue = "null";
-            }
             return Collections.singletonList(sql.append(defaultValue == null ? " drop default" : " set default " + defaultValue).toString());
         }
         if (dataTypeChange != null && StringUtils.isNotBlank(dataTypeChange.getAfter())) {
@@ -183,8 +167,6 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
             } else {
                 sql.append(" not null");
             }
-        } else if (nullableChange == null && current != null && Boolean.FALSE.equals(current.getNullable())) {
-            sql.append(" not null");
         }
         if (defaultValue != null) {
             sql.append(" default ").append(defaultValue);
@@ -192,8 +174,6 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         ValueChange<String> commentChange = tapAlterFieldAttributesEvent.getCommentChange();
         if (null != commentChange && StringUtils.isNotBlank(commentChange.getAfter())) {
             sql.append(" comment '").append(commentChange.getAfter()).append("'");
-        } else if (commentChange == null && current != null && StringUtils.isNotBlank(current.getComment())) {
-            sql.append(" comment '").append(current.getComment().replace("\\", "\\\\").replace("'", "''")).append("'");
         }
         ValueChange<Integer> primaryChange = tapAlterFieldAttributesEvent.getPrimaryChange();
         if (null != primaryChange && null != primaryChange.getAfter() && primaryChange.getAfter() > 0) {
