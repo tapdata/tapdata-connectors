@@ -1,6 +1,7 @@
 package io.tapdata.connector.paimon.config;
 
 import io.tapdata.common.CommonDbConfig;
+import io.tapdata.connector.paimon.metrics.PaimonMetricsConfig;
 import io.tapdata.connector.paimon.util.PaimonSpillDirCleaner;
 import io.tapdata.kit.EmptyKit;
 import org.apache.paimon.table.BucketMode;
@@ -182,6 +183,16 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
     // When enabled, automatically detects primary key changes and converts update operations to delete+insert
     // Requires source database to provide before-update data
     private Boolean enablePrimaryKeyUpdate = false;
+
+    private Boolean enableMetrics = true;
+    private Integer metricsReportIntervalSeconds = 180;
+
+    public Boolean getEnableMetrics() { return enableMetrics == null || enableMetrics; }
+    public void setEnableMetrics(Boolean value) { enableMetrics = value; }
+    public Integer getMetricsReportIntervalSeconds() {
+        return metricsReportIntervalSeconds == null ? 180 : metricsReportIntervalSeconds;
+    }
+    public void setMetricsReportIntervalSeconds(Integer value) { metricsReportIntervalSeconds = value; }
 
     // Validate complete UPDATE_AFTER images for primary-key Deduplicate tables by default.
     // Disabling this per-table escape hatch may let omitted columns be written as null/default.
@@ -564,6 +575,13 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
     @Override
     public PaimonConfig load(Map<String, Object> map) {
         Map<String, Object> normalized = new java.util.HashMap<>(map);
+        if (normalized.containsKey("enableMetrics")) {
+            normalized.put("enableMetrics", PaimonMetricsConfig.enabled(normalized.get("enableMetrics")));
+        }
+        if (normalized.containsKey("metricsReportIntervalSeconds")) {
+            normalized.put("metricsReportIntervalSeconds",
+                    PaimonMetricsConfig.interval(normalized.get("metricsReportIntervalSeconds")));
+        }
         for (String key : java.util.Arrays.asList("stopTimeoutSeconds", "finalCompactionTimeoutSeconds", "compactionCancelGraceSeconds")) {
             Object raw = normalized.get(key);
             if (raw == null) { continue; }
@@ -578,6 +596,7 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
         PaimonConfig loaded = (PaimonConfig) super.load(normalized);
         loaded.validateExpireMode();
         loaded.validateStopBudgets();
+        PaimonMetricsConfig.from(loaded);
         return loaded;
     }
 
@@ -726,6 +745,7 @@ public class PaimonConfig extends CommonDbConfig implements Serializable {
      * @throws IllegalArgumentException if configuration is invalid
      */
     public void validate() {
+        PaimonMetricsConfig.from(this);
         validateExpireMode();
         validateStopBudgets();
         validateTmpDirs();

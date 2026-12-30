@@ -3,6 +3,7 @@ package io.tapdata.connector.paimon;
 import io.tapdata.base.ConnectorBase;
 import io.tapdata.connector.paimon.config.PaimonConfig;
 import io.tapdata.connector.paimon.exception.PaimonFatalWriteException;
+import io.tapdata.connector.paimon.metrics.PaimonMetricsConfig;
 import io.tapdata.connector.paimon.service.PaimonService;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
@@ -82,6 +83,10 @@ public class PaimonConnector extends ConnectorBase {
             nodeConfig.remove("database");
             paimonConfig.load(nodeConfig);
             paimonConfig.setTableConfig(connectionContext.getTableNodeConfig());
+        } else {
+            // Validate the node-only settings without activating per-table business options.
+            PaimonMetricsConfig.validateTableOverrides(connectionContext.getTableNodeConfig(),
+                    paimonConfig.getEnableMetrics(), paimonConfig.getMetricsReportIntervalSeconds());
         }
         // Initialize Paimon service
         paimonService = new PaimonService(paimonConfig, connectionContext.getLog());
