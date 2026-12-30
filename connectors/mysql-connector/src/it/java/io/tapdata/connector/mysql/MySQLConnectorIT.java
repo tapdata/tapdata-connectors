@@ -158,6 +158,19 @@ public class MySQLConnectorIT extends TpccConnectorIT {
                 .defaultChange(ValueChange.create(7, 9)), "bigint", 9);
     }
 
+    @Test
+    @UnderTest(value = "alterFieldAttributes", requiresVerifier = true)
+    void combinedChangeRejectsMissingColumn() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name) + " (id INT PRIMARY KEY)");
+        TapAlterFieldAttributesEvent event = new TapAlterFieldAttributesEvent().fieldName("amount")
+                .dataType(ValueChange.create("int", "bigint")).defaultChange(ValueChange.create(7, 9));
+        event.setTableId(name);
+        IllegalStateException error = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> functions().getAlterFieldAttributesFunction().alterFieldAttributes(nodeContext(), event));
+        assertEquals("Missing column definition for " + name + ".amount", error.getMessage());
+    }
+
     private void checkDefaultChange(TapAlterFieldAttributesEvent event, String expectedType,
                                     Integer expectedDefault) throws Throwable {
         String name = spec.getTableName();
