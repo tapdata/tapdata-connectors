@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Test;
 import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MysqlDDLSqlGeneratorTest {
     private final CommonDbConfig config = new CommonDbConfig();
@@ -47,5 +49,27 @@ class MysqlDDLSqlGeneratorTest {
         event.dataType(ValueChange.create("int", "bigint"));
         event.defaultChange(ValueChange.create(7, 9));
         assertSql("modify `amount` bigint default 9");
+    }
+
+    @Test
+    void modifyAttributesWithoutDefaultDoesNotLoadTarget() {
+        MysqlDDLSqlGenerator sql = new MysqlDDLSqlGenerator("8.0.43", null, table -> {
+            throw new AssertionError("Unexpected metadata query for " + table);
+        });
+        event.dataType(ValueChange.create("int", "bigint"))
+                .nullable(ValueChange.create(false, true))
+                .comment(ValueChange.create("old", "updated"));
+        assertEquals(Collections.singletonList("alter table `shop`.`orders` modify `amount` bigint null comment 'updated'"),
+                sql.alterColumnAttr(config, event));
+    }
+
+    @Test
+    void combinedChangePropagatesMetadataFailure() {
+        IllegalStateException failure = new IllegalStateException("Cannot read target schema for orders");
+        MysqlDDLSqlGenerator sql = new MysqlDDLSqlGenerator("8.0.43", null, table -> {
+            throw failure;
+        });
+        event.dataType(ValueChange.create("int", "bigint")).defaultChange(ValueChange.create(7, 9));
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> sql.alterColumnAttr(config, event)));
     }
 }
