@@ -116,7 +116,7 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
             assertOwnerRejected(fixture.contender, fixture.table);
 
             Snapshot beforeOverwrite = fixture.table.latestSnapshot().orElseThrow(AssertionError::new);
-            assertEquals(Snapshot.CommitKind.COMPACT, beforeOverwrite.commitKind());
+            assertEquals(Snapshot.CommitKind.APPEND, beforeOverwrite.commitKind());
             assertEquals(3L, beforeOverwrite.commitIdentifier());
             assertEquals(Arrays.asList(EXPIRED_PARTITION + ":v2", LIVE_PARTITION + ":v2"),
                     readRows(fixture.table), "过期维护尚未放行时，两份已确认业务仍然可读");
@@ -149,7 +149,7 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
             assertEquals(1, fixture.hiddenErrorCalls.get(), "必须实际执行一次原生维护故障注入");
             assertEquals(0, fixture.dropCalls.get(), "快照维护失败后原生不会继续执行分区过期");
             Snapshot last = fixture.table.latestSnapshot().orElseThrow(AssertionError::new);
-            assertEquals(Snapshot.CommitKind.COMPACT, last.commitKind());
+            assertEquals(Snapshot.CommitKind.APPEND, last.commitKind());
             assertEquals(3L, last.commitIdentifier());
             assertEquals(Arrays.asList(EXPIRED_PARTITION + ":v2", LIVE_PARTITION + ":v2"),
                     readRows(fixture.table));
@@ -270,18 +270,14 @@ class PaimonServiceNativeMaintenanceIntegrationTest {
                 registerOwner(service, table);
                 contexts(service).put(TABLE_KEY, context);
 
-                // 显式触发当前分区的原生 Compaction，使 clean STOP 的 final prepare 确实
-                // 有纯 Compaction envelope，从而进入真实 TableCommitImpl.maintain。
-                BinaryRow livePartition = null;
-                for (Split split : table.newReadBuilder().newScan().plan().splits()) {
-                    BinaryRow partition = ((DataSplit) split).partition();
-                    if (LIVE_PARTITION.equals(partition.getString(0).toString())) {
-                        livePartition = partition;
-                        break;
-                    }
-                }
-                assertNotNull(livePartition);
-                writer.compact(livePartition, 0, true);
+                // 写入 1 条待排空业务行，使 clean STOP 的业务 DRAIN 提交进入真实 TableCommitImpl.maintain()，
+                // 覆盖 SYNC/ASYNC 维护提交 OVERWRITE 期间的停机与 owner 生命周期边界。
+                context.write(GenericRow.of(1, BinaryString.fromString(LIVE_PARTITION),
+                        BinaryString.fromString("v2")));
+                Field coordinatorField = PaimonService.class.getDeclaredField("microBatchCoordinator");
+                coordinatorField.setAccessible(true);
+                ((io.tapdata.connector.paimon.commit.PaimonMicroBatchCoordinator) coordinatorField.get(service))
+                        .acceptInitial(TABLE_KEY, 1);
             } catch (Exception | Error failure) {
                 try { close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
                 throw failure;

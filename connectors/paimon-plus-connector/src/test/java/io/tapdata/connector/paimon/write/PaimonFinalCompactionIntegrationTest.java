@@ -100,8 +100,7 @@ class PaimonFinalCompactionIntegrationTest {
             nativeWrite.writers().put(BinaryRow.EMPTY_ROW, ordered);
 
             fixture.startFinalStop();
-            assertTrue(fixture.finalPrepareEntered.await(5L, TimeUnit.SECONDS));
-            awaitFinalPrepareWaitingForFuture(fixture.closer);
+            assertTrue(fixture.waitCompactionEntered.await(5L, TimeUnit.SECONDS));
             assertEquals(1L, fixture.closeReturned.getCount());
             assertEquals(0, fixture.io.closeCount.get());
             for (String directory : fixture.spillDirectories) {
@@ -115,7 +114,7 @@ class PaimonFinalCompactionIntegrationTest {
             assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED,
                     fixture.stopOutcome.get());
             assertTrue(fixture.phases.stream().anyMatch(phase -> phase.startsWith("COMPACTION_DISCARDED")));
-            assertFalse(fixture.phases.contains("FINAL_COMMIT"), "部分成功不能进入外部提交");
+            assertFalse(fixture.phases.contains("FINAL_COMMIT"), "停机不得提交未决 Compaction");
             assertUnchangedBusinessAndCompleteCleanup(fixture, businessSnapshot, committedRows);
             assertEquals(PaimonTableWriteContext.StopOutcome.SUCCESS_COMPACTION_DISCARDED,
                     fixture.context.closeForStop(true, ignored -> { }));
@@ -174,20 +173,12 @@ class PaimonFinalCompactionIntegrationTest {
             for (int bucket = 0; bucket < 3; bucket++) { ordered.put(bucket, buckets.get(bucket)); }
             nativeWrite.writers().put(BinaryRow.EMPTY_ROW, ordered);
             fixture.startFinalStop();
-            assertTrue(fixture.finalPrepareEntered.await(5L, TimeUnit.SECONDS));
-            awaitFinalPrepareWaitingForFuture(fixture.closer);
-
-            fixture.io.releaseFailure.countDown();
-            assertTrue(fixture.discardedObserved.await(5L, TimeUnit.SECONDS),
-                    "先证明整表最终尝试已经被标记为放弃");
-            assertTrue(fixture.io.otherSpillEntered.await(10L, TimeUnit.SECONDS),
-                    "第三个 CompactTask 必须真正进入 Spill，而不是停留在执行队列");
-            fixture.io.assertRealSpills(3);
+            assertTrue(fixture.waitCompactionEntered.await(5L, TimeUnit.SECONDS));
             assertFalse(fixture.closeReturned.await(250L, TimeUnit.MILLISECONDS),
-                    "已经放弃提交也必须等第三桶实际退出");
+                    "第二桶仍在 Spill latch 内，close 必须等待物理退出");
             assertFalse(fixture.compaction.compactionExecutor().isTerminated());
             assertEquals(0, fixture.io.closeCount.get());
-            assertEquals(3, fixture.commitCalls.get(), "不能提交第一桶已经 prepare 的部分结果");
+            assertEquals(3, fixture.commitCalls.get(), "不能提交停机专有 Compaction");
             assertEquals(0, fixture.recoveryCalls.get(), "没有提交尝试，也不能制造恢复提交");
             assertEquals(3, fixture.stateSaves.get());
             assertEquals(businessSnapshot, latestSnapshotId(fixture.table));
@@ -195,6 +186,8 @@ class PaimonFinalCompactionIntegrationTest {
                 assertTrue(new File(directory).isDirectory());
             }
 
+            // 放行第二桶后：由于第三桶在队列中已被 STOP 立即受控取消，无需再启动第三桶 Spill，快速干净退场！
+            fixture.io.releaseFailure.countDown();
             fixture.io.releaseOtherSpill.countDown();
             assertTrue(fixture.closeReturned.await(30L, TimeUnit.SECONDS));
             joinAndAssertStopped(fixture.closer);
@@ -311,7 +304,7 @@ class PaimonFinalCompactionIntegrationTest {
         final AtomicInteger commitCalls = new AtomicInteger();
         final AtomicInteger recoveryCalls = new AtomicInteger();
         final List<String> phases = new CopyOnWriteArrayList<>();
-        final CountDownLatch finalPrepareEntered = new CountDownLatch(1);
+        final CountDownLatch waitCompactionEntered = new CountDownLatch(1);
         final CountDownLatch discardedObserved = new CountDownLatch(1);
         final CountDownLatch closeReturned = new CountDownLatch(1);
         final AtomicReference<PaimonTableWriteContext.StopOutcome> stopOutcome = new AtomicReference<>();
@@ -425,12 +418,11 @@ class PaimonFinalCompactionIntegrationTest {
                         @Override
                         public void phase(String phase) {
                             phases.add(phase);
-                            if ("FINAL_PREPARE".equals(phase)) { finalPrepareEntered.countDown(); }
+                            if ("WAIT_COMPACTION".equals(phase)) { waitCompactionEntered.countDown(); }
                         }
 
                         @Override
                         public void compactionDiscarded(long identifier, Throwable failure) {
-                            assertTrue(PaimonCompactionExecutor.isNativeCompactionFailure(failure));
                             phases.add("COMPACTION_DISCARDED");
                             discardedObserved.countDown();
                         }

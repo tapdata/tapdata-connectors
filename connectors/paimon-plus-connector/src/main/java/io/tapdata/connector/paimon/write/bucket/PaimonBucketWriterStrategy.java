@@ -33,6 +33,12 @@ public interface PaimonBucketWriterStrategy extends AutoCloseable {
     /** 停止专用准备：保留模式钩子，并等待原生 Compaction 结果。 */
     List<CommitMessage> prepareFinalCommit(long commitIdentifier) throws Exception;
 
+    /** True when the rows of a commit are only readable once a compaction result has been committed. */
+    boolean requiresCompactionForCommit();
+
+    /** True once Paimon published the COMPACT snapshot of the given commit identifier. */
+    boolean compactionResultPublished(long commitIdentifier) throws Exception;
+
     @Override
     void close() throws Exception;
 }

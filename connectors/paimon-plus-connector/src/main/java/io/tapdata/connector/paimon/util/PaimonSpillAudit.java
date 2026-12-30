@@ -71,12 +71,18 @@ public final class PaimonSpillAudit {
     private final Sink sink;
     private final LongSupplier nanoClock;
     private final Function<String, String> environment;
-    private final Map<String, Long> lastEmission = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastEmission;
 
     PaimonSpillAudit(Sink sink, LongSupplier nanoClock, Function<String, String> environment) {
+        this(sink, nanoClock, environment, new ConcurrentHashMap<>());
+    }
+
+    private PaimonSpillAudit(Sink sink, LongSupplier nanoClock, Function<String, String> environment,
+            Map<String, Long> sharedRateLimits) {
         this.sink = sink;
         this.nanoClock = nanoClock;
         this.environment = environment;
+        this.lastEmission = sharedRateLimits;
     }
 
     static PaimonSpillAudit defaultAudit() {
@@ -98,7 +104,7 @@ public final class PaimonSpillAudit {
                         "Paimon spill " + event + " " + fields, failure);
             }
             engineSink.emit(event, fields, failure);
-        }, System::nanoTime, System::getenv);
+        }, System::nanoTime, System::getenv, DEFAULT.lastEmission);
     }
 
     void record(Event event, Map<String, Object> details) {

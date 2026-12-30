@@ -23,7 +23,11 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.List;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -32,6 +36,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -262,6 +267,55 @@ class PaimonServiceAsyncCommitIntegrationTest {
         assertEquals(0L, fixture.state().committedGeneration());
     }
 
+    @Test
+    void stopDrainFinishesTheCompactionOfATableThatDependsOnItBeforeTheOffsetCallback() throws Exception {
+        Fixture fixture = fixture();
+        List<String> order = new CopyOnWriteArrayList<>();
+        when(fixture.strategy.requiresCompactionForCommit()).thenReturn(true);
+        AtomicInteger prepares = new AtomicInteger();
+        when(fixture.strategy.prepareFinalCommit(anyLong())).thenAnswer(invocation -> {
+            // The business prepare waits for the in-flight compaction, then the forced one is prepared.
+            order.add(prepares.incrementAndGet() == 1 ? "business commit" : "final compaction");
+            assertTrue(fixture.acknowledged.isEmpty(), "no offset may be acknowledged before the compaction");
+            return Collections.emptyList();
+        });
+
+        fixture.write(1);
+        // The STOP drain path, invoked directly: this fixture's context has no closable resources.
+        Method drain = PaimonService.class.getDeclaredMethod(
+                "flushTableInternal", String.class, String.class, boolean.class);
+        drain.setAccessible(true);
+        // The service executes the offset callbacks of the returned reservations after every table drained.
+        drain.invoke(fixture.service, "default.t", "stop", true);
+
+        assertEquals(Arrays.asList("business commit", "final compaction"), order);
+        verify(fixture.strategy, never()).prepareCommit(anyLong());
+    }
+
+    @Test
+    void stopFinalizesATableWhoseRowsWereAlreadyCommittedButNotCompacted() throws Exception {
+        Fixture fixture = fixture();
+        when(fixture.strategy.requiresCompactionForCommit()).thenReturn(true);
+        fixture.write(1);
+        // A scheduler commit admitted just before STOP: rows committed, buffer empty.
+        fixture.clock.set(1_100L);
+        fixture.scheduledTask.get().run();
+        assertEquals(0L, fixture.state().bufferedRecordCount());
+
+        // The real drain body, with nothing left to flush: only the finalization can compact.
+        Field controller = PaimonService.class.getDeclaredField("stopController");
+        controller.setAccessible(true);
+        io.tapdata.connector.paimon.service.PaimonStopController stop =
+                (io.tapdata.connector.paimon.service.PaimonStopController) controller.get(fixture.service);
+        stop.start();
+        Method drain = PaimonService.class.getDeclaredMethod("performDrainAndCleanup",
+                io.tapdata.connector.paimon.service.PaimonStopController.class);
+        drain.setAccessible(true);
+        drain.invoke(fixture.service, stop);
+
+        verify(fixture.strategy).prepareFinalCommit(1L);
+    }
+
     private static Fixture fixture() throws Exception {
         PaimonConfig config = new PaimonConfig();
         config.setDatabase("default");
@@ -297,7 +351,8 @@ class PaimonServiceAsyncCommitIntegrationTest {
                         clock::get,
                         () -> { },
                         ignored -> executor);
-        service.setFlushOffsetCallback(ignored -> { });
+        List<Object> acknowledged = new CopyOnWriteArrayList<>();
+        service.setFlushOffsetCallback(acknowledged::add);
         service.startForTest();
 
         PaimonBucketWriterStrategy strategy = mock(PaimonBucketWriterStrategy.class);
@@ -334,7 +389,8 @@ class PaimonServiceAsyncCommitIntegrationTest {
                 connectorContext,
                 clock,
                 scheduledTask,
-                scheduledDelay);
+                scheduledDelay,
+                acknowledged);
     }
 
     private static TapInsertRecordEvent event(int id) {
@@ -409,6 +465,7 @@ class PaimonServiceAsyncCommitIntegrationTest {
         private final AtomicLong clock;
         private final AtomicReference<Runnable> scheduledTask;
         private final AtomicLong scheduledDelay;
+        private final List<Object> acknowledged;
 
         private Fixture(
                 PaimonService service,
@@ -418,7 +475,9 @@ class PaimonServiceAsyncCommitIntegrationTest {
                 TapConnectorContext connectorContext,
                 AtomicLong clock,
                 AtomicReference<Runnable> scheduledTask,
-                AtomicLong scheduledDelay) {
+                AtomicLong scheduledDelay,
+            List<Object> acknowledged) {
+            this.acknowledged = acknowledged;
             this.service = service;
             this.strategy = strategy;
             this.committer = committer;

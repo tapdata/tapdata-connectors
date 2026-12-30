@@ -1,6 +1,7 @@
 package io.tapdata.connector.paimon.commit;
 
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * Linearizes service ingress, stop publication, and external callback start.
@@ -40,6 +41,24 @@ public final class PaimonServiceLifecycle {
         if (state == State.RUNNING) {
             activeIngress++;
             return new Ingress(this);
+        }
+        throwRejected(operation);
+        throw new AssertionError("unreachable");
+    }
+
+    /**
+     * Admits ingress and selects the stopping rejection under the same lifecycle lock, so a caller
+     * narrowing on that rejection cannot observe {@link #beginStopping()} landing between its own
+     * state check and the admission.
+     */
+    public synchronized Ingress enter(String operation, Supplier<? extends Exception> stoppingRejection)
+            throws Exception {
+        if (state == State.RUNNING) {
+            activeIngress++;
+            return new Ingress(this);
+        }
+        if (firstFailure == null && (state == State.STOPPING || state == State.CLOSED)) {
+            throw stoppingRejection.get();
         }
         throwRejected(operation);
         throw new AssertionError("unreachable");
@@ -108,6 +127,30 @@ public final class PaimonServiceLifecycle {
         while (!isQuiescentLocked()) {
             wait();
         }
+    }
+
+    /**
+     * H1: Bounded quiescence wait allowing the close worker to observe STOP timeout expiration
+     * periodically instead of parking forever in {@link Object#wait()}.
+     */
+    public synchronized boolean awaitQuiescence(long timeoutMillis) throws InterruptedException {
+        if (isQuiescentLocked()) {
+            return true;
+        }
+        if (timeoutMillis <= 0L) {
+            return false;
+        }
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!isQuiescentLocked()) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                return false;
+            }
+            long millis = remainingNanos / 1_000_000L;
+            int nanos = (int) (remainingNanos % 1_000_000L);
+            wait(millis, nanos);
+        }
+        return true;
     }
 
     public synchronized boolean isQuiescent() {
