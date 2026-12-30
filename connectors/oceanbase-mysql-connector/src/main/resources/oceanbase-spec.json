@@ -352,6 +352,29 @@
             }
           }
         },
+        "cdcDebugLog": {
+          "type": "boolean",
+          "title": "${cdcDebugLog}",
+          "default": false,
+          "x-decorator": "FormItem",
+          "x-component": "Switch",
+          "apiServerKey": "cdcDebugLog",
+          "x-index": 16,
+          "x-decorator-props": {
+            "tooltip": "${cdcDebugLogTooltip}"
+          },
+          "x-reactions": {
+            "dependencies": [
+              "__TAPDATA.connection_type",
+              "useNativeCdc"
+            ],
+            "fulfill": {
+              "schema": {
+                "x-decorator-props.style.display": "{{$deps[0]===\"target\" || !$deps[1] ? \"none\":null}}"
+              }
+            }
+          }
+        },
         "cdcMemoryLimit": {
           "type": "string",
           "title": "${cdcMemoryLimit}",
@@ -516,6 +539,8 @@
       "useNativeCdc": "Native CDC",
       "useNativeCdcTooltip": "Read incremental logs with the packaged obcdc runtime (no raw log server, OBCDC_HOME, or LD_LIBRARY_PATH required); supports Linux x86_64 and aarch64",
       "cdcMemoryLimit": "CDC memory limit",
+      "cdcDebugLog": "Native CDC debug logging",
+      "cdcDebugLogTooltip": "For troubleshooting only. Generates large logs. Restart the task after each change and switch off after diagnosis.",
       "cdcMemoryLimitTooltip": "Per-task libobcdc memory limit, default 2G (e.g. 512M, 2G, 4G). Separate from JVM heap; increase for larger workloads.",
       "cdcMemoryLimitInvalid": "Use a positive integer followed by M or G, e.g. 2G.",
       "timezone": "timezone",
@@ -541,6 +566,8 @@
       "useNativeCdc": "原生CDC",
       "useNativeCdcTooltip": "使用连接器内置的obcdc Runtime读取增量日志（无需日志服务器，也无需设置OBCDC_HOME或LD_LIBRARY_PATH）；支持Linux x86_64和aarch64",
       "cdcMemoryLimit": "CDC内存限制",
+      "cdcDebugLog": "原生 CDC 调试日志",
+      "cdcDebugLogTooltip": "仅供临时排障，会产生大量日志。修改后需重启任务，排障结束后请关闭并重启。",
       "cdcMemoryLimitTooltip": "每个原生CDC任务的libobcdc内存上限，默认2G（如512M、2G、4G），独立于JVM堆内存；大负载可调高。",
       "cdcMemoryLimitInvalid": "请输入正整数及M或G单位，例如2G。",
       "timezone": "时区",
@@ -566,6 +593,8 @@
       "useNativeCdc": "原生CDC",
       "useNativeCdcTooltip": "使用連接器內置的obcdc Runtime讀取增量日誌（無需日誌服務器，也無需設定OBCDC_HOME或LD_LIBRARY_PATH）；支援Linux x86_64和aarch64",
       "cdcMemoryLimit": "CDC記憶體限制",
+      "cdcDebugLog": "原生 CDC 偵錯日誌",
+      "cdcDebugLogTooltip": "僅供臨時排障，會產生大量日誌。修改後需重啟任務，排障結束後請關閉並重啟。",
       "cdcMemoryLimitTooltip": "每個原生CDC任務的libobcdc記憶體上限，預設2G（如512M、2G、4G），獨立於JVM堆記憶體；大負載可調高。",
       "cdcMemoryLimitInvalid": "請輸入正整數及M或G單位，例如2G。",
       "timezone": "時區",
