@@ -3,6 +3,7 @@ package io.tapdata.connector.excel.util;
 import io.tapdata.kit.EmptyKit;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.usermodel.XSSFCell;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -88,7 +89,24 @@ public class ExcelUtil {
         }
         DataFormatter formatter = dataFormatter == null ? new DataFormatter() : dataFormatter;
         try {
-            return formatter.formatCellValue(cell, formulaEvaluator);
+            String display = formatter.formatCellValue(cell, formulaEvaluator);
+            // Formatting with an evaluator refreshes the formula result. Never use an unevaluated cache.
+            CellType type = cell.getCellType();
+            if (type == CellType.FORMULA && formulaEvaluator != null) {
+                type = cell.getCachedFormulaResultType();
+            }
+            if (type != CellType.NUMERIC || !"General".equalsIgnoreCase(cell.getCellStyle().getDataFormatString())) {
+                return display;
+            }
+
+            // General can round significant digits when switching to scientific notation.
+            double number = cell.getNumericCellValue();
+            if (!Double.isFinite(number) || number != Math.rint(number)) {
+                return display;
+            }
+            String raw = cell instanceof XSSFCell ? ((XSSFCell) cell).getRawValue() : null;
+            BigDecimal value = (raw == null ? BigDecimal.valueOf(number) : new BigDecimal(raw)).stripTrailingZeros();
+            return value.scale() <= 0 ? value.toPlainString() : display;
         } catch (Exception e) {
             if (CellType.FORMULA.equals(cell.getCellType())) {
                 return "=" + cell.getCellFormula();

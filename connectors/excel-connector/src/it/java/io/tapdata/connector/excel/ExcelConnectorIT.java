@@ -4,6 +4,7 @@ import io.tapdata.connector.it.FileITSupport;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
@@ -95,6 +96,57 @@ public class ExcelConnectorIT {
         assertEquals("TIME", table.getNameFieldMap().get("create_time").getDataType());
         assertEquals("DATETIME", table.getNameFieldMap().get("create_datetime").getDataType());
         assertEquals("id", table.getNameFieldMap().get("id").getName());
+    }
+
+    @Test
+    @DisplayName("preserves General integers and decimal text in Excel batch reads")
+    void shouldPreserveGeneralIntegersInBatch() throws Throwable {
+        ExcelFixture fixture = new ExcelFixture(Files.createTempDirectory("excel-integers-"), true);
+        resources.add(fixture);
+        try (XSSFWorkbook workbook = new XSSFWorkbook();
+             OutputStream output = Files.newOutputStream(fixture.directory().resolve("numbers.xlsx"))) {
+            Sheet sheet = workbook.createSheet("data");
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("id");
+            header.createCell(1).setCellValue("qty");
+            double[] quantities = {17, 42.125, 1234567890123L, 1234567890123L, 1234567890123L,
+                    9999999999L, 10000000000L, 100000000000L};
+            for (int i = 0; i < quantities.length; i++) {
+                Row row = sheet.createRow(i + 1);
+                row.createCell(0).setCellValue(i + 1);
+                row.createCell(1).setCellValue(quantities[i]);
+            }
+            CellStyle integer = workbook.createCellStyle();
+            integer.setDataFormat(workbook.createDataFormat().getFormat("0"));
+            sheet.getRow(4).getCell(1).setCellStyle(integer);
+            sheet.getRow(5).getCell(1).setCellValue("1234567890123");
+            workbook.write(output);
+        }
+
+        String[] expected = {"17", "42.125", "1234567890123", "1234567890123", "1234567890123",
+                "9999999999", "10000000000", "100000000000"};
+        for (String type : new String[]{"STRING", "TEXT", "LONG"}) {
+            boolean justString = !"LONG".equals(type);
+            DataMap config = FileITSupport.config(fixture.directory(), "excel_it")
+                    .kv("colLocation", "A~B").kv("justString", justString);
+            FileITSupport.Session session = FileITSupport.open(new ExcelConnector(), "excel", config);
+            resources.add(session);
+            TapTable table = new TapTable("excel_it")
+                    .add(new TapField("id", "STRING")).add(new TapField("qty", type));
+            FileITSupport.Events capture = new FileITSupport.Events();
+            session.functions.getBatchReadFunction().batchRead(session.nodeContext, table, null, 100, capture::accept);
+
+            assertEquals(expected.length, capture.events().size());
+            if (!justString) {
+                assertEquals(1234567890123L, ((TapInsertRecordEvent) capture.events().get(2)).getAfter().get("qty"));
+                continue;
+            }
+            for (int i = 0; i < expected.length; i++) {
+                Map<String, Object> row = ((TapInsertRecordEvent) capture.events().get(i)).getAfter();
+                assertEquals(String.valueOf(i + 1), row.get("id"));
+                assertEquals(expected[i], row.get("qty"), type + " id=" + (i + 1));
+            }
+        }
     }
 
     @Test
