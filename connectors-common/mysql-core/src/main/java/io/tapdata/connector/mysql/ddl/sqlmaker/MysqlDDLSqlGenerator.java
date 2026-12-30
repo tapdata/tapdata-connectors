@@ -128,50 +128,40 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         if (StringUtils.isBlank(tableId)) {
             throw new RuntimeException("Append alter column attr ddl sql failed, table name is blank");
         }
-        String fieldName = tapAlterFieldAttributesEvent.getFieldName();
-        if (StringUtils.isBlank(fieldName)) {
-            throw new RuntimeException("Append alter column attr ddl sql failed, field name is blank");
-        }
-        StringBuilder sql = new StringBuilder(String.format(ALTER_TABLE_PREFIX, config.getDatabase(), tableId));
         ValueChange<String> dataTypeChange = tapAlterFieldAttributesEvent.getDataTypeChange();
         ValueChange<Object> defaultChange = tapAlterFieldAttributesEvent.getDefaultChange();
-        ValueChange<Boolean> nullableChange = tapAlterFieldAttributesEvent.getNullableChange();
-        ValueChange<String> commentChange = tapAlterFieldAttributesEvent.getCommentChange();
-        ValueChange<Integer> primaryChange = tapAlterFieldAttributesEvent.getPrimaryChange();
-        Boolean nullable = nullableChange == null ? null : nullableChange.getAfter();
-        String comment = commentChange == null ? null : commentChange.getAfter();
-        String defaultSql = null;
-        if (defaultChange != null) {
-            Object value = defaultChange.getAfter();
-            if (value != null) {
-                defaultSql = value instanceof Number || value instanceof Boolean ? value.toString()
-                        : "'" + value.toString().replace("\\", "\\\\").replace("'", "''") + "'";
-            }
-            boolean onlyDefault = dataTypeChange == null && nullableChange == null && commentChange == null
-                    && primaryChange == null && tapAlterFieldAttributesEvent.getCheckChange() == null
-                    && tapAlterFieldAttributesEvent.getConstraintChange() == null;
-            // MODIFY replaces omitted attributes. DROP needs the column's nullability in strict mode.
-            boolean preserveAttributes = dataTypeChange != null && (nullableChange == null || commentChange == null);
-            if (preserveAttributes || (onlyDefault && value == null)) {
-                TapField current = tableMap == null ? null : lookup(tableMap.get(tableId), fieldName);
-                if (current == null && loadTarget != null) {
-                    current = lookup(loadTarget.apply(tableId), fieldName);
-                }
-                if (current != null) {
-                    nullable = nullableChange == null ? current.getNullable() : nullable;
-                    comment = commentChange == null ? current.getComment() : comment;
-                }
-            }
-            if (onlyDefault) {
-                sql.append(" alter column `").append(fieldName).append("`");
-                if (value == null && Boolean.TRUE.equals(nullable)) {
-                    defaultSql = "null";
-                }
-                sql.append(defaultSql == null ? " drop default" : " set default " + defaultSql);
-                return Collections.singletonList(sql.toString());
+        boolean onlyDefault = defaultChange != null && dataTypeChange == null
+                && tapAlterFieldAttributesEvent.getNullableChange() == null && tapAlterFieldAttributesEvent.getCommentChange() == null
+                && tapAlterFieldAttributesEvent.getPrimaryChange() == null && tapAlterFieldAttributesEvent.getCheckChange() == null
+                && tapAlterFieldAttributesEvent.getConstraintChange() == null;
+        StringBuilder sql = new StringBuilder(String.format(ALTER_TABLE_PREFIX, config.getDatabase(), tableId))
+                .append(onlyDefault ? " alter column" : " modify");
+        String fieldName = tapAlterFieldAttributesEvent.getFieldName();
+        if (StringUtils.isNotBlank(fieldName)) {
+            sql.append(" `").append(fieldName).append("`");
+        } else {
+            throw new RuntimeException("Append alter column attr ddl sql failed, field name is blank");
+        }
+        Object defaultValue = defaultChange == null ? null : defaultChange.getAfter();
+        if (defaultValue != null && !(defaultValue instanceof Number || defaultValue instanceof Boolean)) {
+            defaultValue = "'" + defaultValue.toString().replace("\\", "\\\\").replace("'", "''") + "'";
+        }
+        TapField current = null;
+        boolean preserveAttributes = defaultChange != null && dataTypeChange != null
+                && (tapAlterFieldAttributesEvent.getNullableChange() == null || tapAlterFieldAttributesEvent.getCommentChange() == null);
+        if (preserveAttributes || (onlyDefault && defaultValue == null)) {
+            current = tableMap == null ? null : lookup(tableMap.get(tableId), fieldName);
+            if (current == null && loadTarget != null) {
+                current = lookup(loadTarget.apply(tableId), fieldName);
             }
         }
-        sql.append(" modify `").append(fieldName).append("`");
+        if (onlyDefault) {
+            // Strict mode can reject omitted values after DROP DEFAULT on a nullable column.
+            if (defaultValue == null && current != null && Boolean.TRUE.equals(current.getNullable())) {
+                defaultValue = "null";
+            }
+            return Collections.singletonList(sql.append(defaultValue == null ? " drop default" : " set default " + defaultValue).toString());
+        }
         if (dataTypeChange != null && StringUtils.isNotBlank(dataTypeChange.getAfter())) {
             String dataTypeChangeAfter = dataTypeChange.getAfter();
             try {
@@ -183,18 +173,26 @@ public class MysqlDDLSqlGenerator implements DDLSqlGenerator {
         } else {
             throw new RuntimeException("Append alter column attr ddl sql failed, data type is blank");
         }
-        if (nullable != null) {
-            sql.append(nullable ? " null" : " not null");
-        }
-        if (defaultSql != null) {
-            sql.append(" default ").append(defaultSql);
-        }
-        if (StringUtils.isNotBlank(comment)) {
-            if (defaultChange != null) {
-                comment = comment.replace("\\", "\\\\").replace("'", "''");
+        ValueChange<Boolean> nullableChange = tapAlterFieldAttributesEvent.getNullableChange();
+        if (null != nullableChange && null != nullableChange.getAfter()) {
+            if (nullableChange.getAfter()) {
+                sql.append(" null");
+            } else {
+                sql.append(" not null");
             }
-            sql.append(" comment '").append(comment).append("'");
+        } else if (nullableChange == null && current != null && Boolean.FALSE.equals(current.getNullable())) {
+            sql.append(" not null");
         }
+        if (defaultValue != null) {
+            sql.append(" default ").append(defaultValue);
+        }
+        ValueChange<String> commentChange = tapAlterFieldAttributesEvent.getCommentChange();
+        if (null != commentChange && StringUtils.isNotBlank(commentChange.getAfter())) {
+            sql.append(" comment '").append(commentChange.getAfter()).append("'");
+        } else if (commentChange == null && current != null && StringUtils.isNotBlank(current.getComment())) {
+            sql.append(" comment '").append(current.getComment().replace("\\", "\\\\").replace("'", "''")).append("'");
+        }
+        ValueChange<Integer> primaryChange = tapAlterFieldAttributesEvent.getPrimaryChange();
         if (null != primaryChange && null != primaryChange.getAfter() && primaryChange.getAfter() > 0) {
             sql.append(" key");
         }
