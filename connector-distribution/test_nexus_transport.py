@@ -16,6 +16,9 @@ from test_publish_connectors import Nexus
 
 
 class RequestTimeoutTests(unittest.TestCase):
+    def test_large_artifact_transfer_budget(self):
+        self.assertEqual(publisher.REQUEST_TOTAL_TIMEOUT, 3600)
+
     def test_deadline_interrupts_blocked_put(self):
         repo = {'name': 'test', 'url': 'https://nexus.example/',
                 'username': 'test', 'password': 'test'}
