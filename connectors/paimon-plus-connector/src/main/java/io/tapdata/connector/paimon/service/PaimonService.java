@@ -177,6 +177,7 @@ public class PaimonService implements AutoCloseable {
     /** 第一次 close 创建后永久复用，保证并发、重复关闭只执行一次清理。 */
     private volatile PaimonStopController closeOperation;
     private final PaimonStopController stopController;
+    private final PaimonFlinkQueryExecutor queries = new PaimonFlinkQueryExecutor();
     private final PaimonStopResources stopResources = new PaimonStopResources();
     private PaimonStopResources.Scope catalogScope;
     private final Object callbackExecutionLock = new Object();
@@ -3075,9 +3076,7 @@ public class PaimonService implements AutoCloseable {
     /**
      * Execute the connector's read-only Paimon SQL subset.
      *
-     * <p>SQL is parsed and converted to a Paimon predicate before a scan is planned. Unsupported
-     * syntax is rejected, so this method never silently turns a failed filter into a full-table
-     * scan.
+     * <p>Validate the complete statement before submitting a bounded Flink query.
      */
     public Object executeQuery(String sql, Log log) throws Exception {
         return executeQuery(sql, Collections.emptyMap(), log);
@@ -3107,110 +3106,15 @@ public class PaimonService implements AutoCloseable {
 
     private Object executeQueryAdmitted(String sql, PaimonQueryLimits limits, Log log,
                                          java.util.function.Consumer<Object> consumer, int batchSize) throws Exception {
-        limits.check();
-        String tableName = PaimonSqlQueryParser.tableName(sql);
-        Identifier identifier = Identifier.create(config.getDatabase(), tableName);
-        Table paimonTable = stopController.call("catalog getTable", () -> catalog.getTable(identifier));
-        limits.check();
-        PaimonSqlQueryParser.ParsedQuery query = PaimonSqlQueryParser.parse(sql, paimonTable.rowType());
-        if (!tableName.equals(query.tableName())) {
-            throw new IllegalArgumentException("Paimon SQL table name changed during parsing");
-        }
-        PaimonQueryPlan queryPlan = query.plan();
-        if (queryPlan == null) {
-            java.util.Map<String, String> column = new java.util.LinkedHashMap<>();
-            column.put("name", "value"); column.put("type", "BIGINT");
-            limits.publishColumns(java.util.Collections.singletonList(column));
-        } else {
-            limits.publishColumns(queryPlan.resultColumns());
-        }
-        if (queryPlan == null && !query.countQuery()) {
-            throw new IllegalStateException("Paimon row query requires a query plan");
-        }
-        if (queryPlan == null || queryPlan.legacyRows()) { limits = limits.forLegacyQuery(); }
-        if (queryPlan != null && !limits.allowFullScan
-                && !queryPlan.hasPruningFilter(paimonTable.partitionKeys(), paimonTable.primaryKeys())) {
-            if (paimonTable.partitionKeys().isEmpty() && paimonTable.primaryKeys().isEmpty()) {
-                throw new IllegalArgumentException("Paimon table '" + tableName
-                        + "' has no partition key or primary key, so the key-filter requirement cannot be satisfied; "
-                        + "set params.allowFullScan=true only if a full scan is intended");
-            }
-            throw new IllegalArgumentException("Paimon executeQuery requires a filter on a partition key or leading primary key. "
-                    + "For OR conditions, constrain every branch (or rewrite same-key alternatives as IN); "
-                    + "set params.allowFullScan=true only if a full scan is intended");
-        }
-        ReadBuilder readBuilder = paimonTable.newReadBuilder();
-        if (query.predicate() != null) { readBuilder.withFilter(query.predicate()); }
-        // Keep WHERE columns in the projection so executeFilter can evaluate the full predicate.
-        java.util.Set<Integer> projectedColumns = new java.util.LinkedHashSet<>();
-        if (queryPlan != null) {
-            for (int index : queryPlan.projection()) { projectedColumns.add(index); }
-        }
-        PaimonQueryPlan.addPredicateColumns(query.predicate(), projectedColumns);
-        if (projectedColumns.isEmpty()) { projectedColumns.add(0); }
-        int[] projection = projectedColumns.stream().mapToInt(Integer::intValue).toArray();
-        readBuilder.withProjection(projection);
-        limits.check();
-        TableScan.Plan plan = stopController.call("plan filtered scan", () -> readBuilder.newScan().plan());
-        limits.check();
-        TableRead tableRead = readBuilder.newRead().executeFilter();
-        PaimonQueryPlan.Accumulator accumulator = queryPlan == null ? null : queryPlan.accumulator(limits, projection);
-        boolean streaming = consumer != null && queryPlan != null && queryPlan.streamable();
-        long readRows = 0;
-        long count = 0;
         try {
-            for (Split split : plan.splits()) {
-                limits.check();
-                try (RecordReader<InternalRow> reader = createFiniteReader(() -> tableRead.createReader(split))) {
-                    limits.check();
-                    RecordReader.RecordIterator<InternalRow> iterator;
-                    while ((iterator = reader.readBatch()) != null) {
-                        try {
-                            limits.check();
-                            InternalRow row;
-                            while ((row = iterator.next()) != null) {
-                                if ((readRows & 1023) == 0) limits.check();
-                                if (readRows >= limits.maxScanRows) { throw limits.exceeded("maxScanRows", limits.maxScanRows); }
-                                readRows++;
-                                RowKind rowKind = row.getRowKind();
-                                if (rowKind == RowKind.UPDATE_BEFORE || rowKind == RowKind.DELETE) { continue; }
-                                count++;
-                                if (accumulator != null) {
-                                    accumulator.add(row);
-                                    if (streaming && accumulator.bufferedRows() >= batchSize) {
-                                        consumer.accept(accumulator.drain());
-                                    }
-                                }
-                            }
-                        } finally {
-                            iterator.releaseBatch();
-                        }
-                        limits.check();
-                    }
-                }
-            }
-            limits.check();
-            Object result = query.countQuery() ? count : accumulator.finish();
-            limits.check();
-            if (consumer != null) {
-                if (result instanceof List) {
-                    List<?> rows = (List<?>) result;
-                    for (int offset = 0; offset < rows.size(); offset += batchSize) {
-                        limits.check();
-                        consumer.accept(new java.util.ArrayList<>(rows.subList(offset,
-                                (int) Math.min((long) offset + batchSize, rows.size()))));
-                    }
-                    if (rows.isEmpty() && (!streaming || count == 0)) consumer.accept(Collections.emptyList());
-                } else {
-                    consumer.accept(result);
-                }
-                return null;
-            }
-            return result;
+            return queries.execute(sql, config.getDatabase(), () -> {
+                Options options = new Options();
+                options.set("warehouse", config.getFullWarehousePath());
+                configureStorage(options);
+                return CatalogContext.create(options, buildHadoopConfiguration());
+            }, limits, consumer, batchSize, stopResources, stopController);
         } finally {
-            log.info("Paimon executeQuery table={}, splits={}, projectedColumns={}, readRows={}, matchedRows={}, groups={}, elapsedMs={}",
-                    tableName, plan.splits().size(), projection.length, readRows, count,
-                    accumulator == null ? 0 : accumulator.groupCount(), limits.elapsedMillis());
+            log.info("Paimon executeQuery elapsedMs={}", limits.elapsedMillis());
         }
     }
 
@@ -3491,6 +3395,7 @@ public class PaimonService implements AutoCloseable {
     private void performCloseWorker(PaimonStopController operation) {
         try {
             lifecycle.beginStopping();
+            queries.stop(operation);
             operation.checkAction("begin close worker");
             setClosePhase(operation, "<service>", "DRAIN");
             recordCloseFailure(operation, lifecycle.firstFailure());

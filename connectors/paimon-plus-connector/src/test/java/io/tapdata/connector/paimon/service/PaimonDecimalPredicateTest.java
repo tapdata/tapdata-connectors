@@ -14,9 +14,6 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.*;
-import org.apache.paimon.table.source.*;
-import org.apache.paimon.reader.RecordReader;
-import org.apache.paimon.data.InternalRow;
 
 import java.math.BigDecimal;
 import java.nio.file.Path;
@@ -48,10 +45,14 @@ class PaimonDecimalPredicateTest {
         "BETWEEN -60.123456 AND 60.123456 | 60.123456 | true",
         "NOT BETWEEN -60.123456 AND 60.123456 | 61 | true"
     })
-    void decimalPredicatesMustKeepLiteralDigits(String condition, String stored, boolean expected) {
-        assertEquals(expected, PaimonSqlQueryParser.parse(
-                "SELECT * FROM t WHERE f0 " + condition, TYPE).predicate().test(GenericRow.of(
-                        Decimal.fromBigDecimal(new BigDecimal(stored), 38, 6))));
+    void decimalPredicatesMustKeepLiteralDigits(String condition, String stored, boolean expected) throws Exception {
+        String input = PaimonSqlQueryParserTest.plan("SELECT * FROM t WHERE f0 " + condition, TYPE).input;
+        String filter = input.substring(input.indexOf(" WHERE "));
+        String sql = "SELECT COUNT(*) FROM (SELECT CAST('" + stored + "' AS DECIMAL(38,6)) AS f0) " + filter;
+        try (org.apache.flink.util.CloseableIterator<org.apache.flink.types.Row> rows =
+                     PaimonFlinkQueryExecutor.environment().sqlQuery(sql).execute().collect()) {
+            assertEquals(expected ? 1L : 0L, rows.next().getField(0));
+        }
     }
 
     @ParameterizedTest
@@ -61,7 +62,7 @@ class PaimonDecimalPredicateTest {
         "= 1E1000000000", "= 1E-1000000000"
     })
     void predicatesMustRejectUnrepresentableLiteralsInsteadOfRoundingOrReturningNull(String condition) {
-        assertThrows(IllegalArgumentException.class, () -> PaimonSqlQueryParser.parse(
+        assertThrows(IllegalArgumentException.class, () -> PaimonSqlQueryParserTest.plan(
                 "SELECT * FROM t WHERE f0 " + condition, TYPE));
     }
 
@@ -83,26 +84,11 @@ class PaimonDecimalPredicateTest {
                 write.write(GenericRow.of(2, Decimal.fromBigDecimal(new BigDecimal("9007199254740992.123456"), 38, 6)));
                 commit.commit(1L, write.prepareCommit(false, 1L));
             }
-            ReadBuilder read = table.newReadBuilder().withFilter(PaimonSqlQueryParser.parse(
-                    "SELECT * FROM decimal_values WHERE v = 9007199254740993.123456", table.rowType()).predicate());
-            int matches = 0;
-            for (Split split : read.newScan().plan().splits()) {
-                try (RecordReader<InternalRow> reader = read.newRead().executeFilter().createReader(split)) {
-                    RecordReader.RecordIterator<InternalRow> batch;
-                    while ((batch = reader.readBatch()) != null) {
-                        try {
-                            InternalRow row;
-                            while ((row = batch.next()) != null) {
-                                assertEquals(1, row.getInt(0));
-                                matches++;
-                            }
-                        } finally {
-                            batch.releaseBatch();
-                        }
-                    }
-                }
-            }
-            assertEquals(1, matches);
+            Object result = new PaimonFlinkQueryExecutor().execute(
+                    "SELECT id FROM decimal_values WHERE v = 9007199254740993.123456", "default",
+                    () -> CatalogContext.create(options), new PaimonQueryLimits(java.util.Map.of("allowFullScan", true)),
+                    null, 0, new PaimonStopResources(), new PaimonStopController("test", 180, 120, 30));
+            assertEquals(java.util.List.of(java.util.Map.of("id", 1)), result);
         }
     }
 }

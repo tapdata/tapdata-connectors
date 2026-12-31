@@ -17,6 +17,7 @@
         <maven.compiler.target>8</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <java.version>8</java.version>
+        <flink.version>1.19.2</flink.version>
         <paimon.version>1.3.2</paimon.version>
         <pdk-error-code.version>2.12-SNAPSHOT</pdk-error-code.version>
         <!-- Must stay aligned with the RocksDB JNI supplied by Tapdata Engine. -->
@@ -52,6 +53,12 @@
             <groupId>io.tapdata</groupId>
             <artifactId>sql-core</artifactId>
             <version>1.0-SNAPSHOT</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.github.jsqlparser</groupId>
+                    <artifactId>jsqlparser</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>io.tapdata</groupId>
@@ -63,18 +70,52 @@
             <artifactId>commons-collections4</artifactId>
         </dependency>
 
-        <!-- Paimon Core -->
+        <!-- The Flink distribution already contains Paimon API, core and formats. -->
         <dependency>
             <groupId>org.apache.paimon</groupId>
-            <artifactId>paimon-core</artifactId>
+            <artifactId>paimon-flink-1.19</artifactId>
             <version>${paimon.version}</version>
+            <!-- All three modules are embedded in the distribution, including the two overridden utilities. -->
+            <exclusions>
+                <exclusion><groupId>org.apache.paimon</groupId><artifactId>paimon-bundle</artifactId></exclusion>
+                <exclusion><groupId>org.apache.paimon</groupId><artifactId>paimon-service-client</artifactId></exclusion>
+                <exclusion><groupId>org.apache.paimon</groupId><artifactId>paimon-service-runtime</artifactId></exclusion>
+            </exclusions>
         </dependency>
-
-        <!-- Paimon Common -->
         <dependency>
-            <groupId>org.apache.paimon</groupId>
-            <artifactId>paimon-common</artifactId>
-            <version>${paimon.version}</version>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-table-api-java-bridge</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-streaming-java</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-table-planner_2.12</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-table-runtime</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-clients</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-files</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-base</artifactId>
+            <version>${flink.version}</version>
         </dependency>
 
         <!--
@@ -87,13 +128,6 @@
             <artifactId>rocksdbjni</artifactId>
             <version>${tapdata.rocksdb.version}</version>
             <scope>provided</scope>
-        </dependency>
-
-        <!-- Paimon Format Parquet -->
-        <dependency>
-            <groupId>org.apache.paimon</groupId>
-            <artifactId>paimon-format</artifactId>
-            <version>${paimon.version}</version>
         </dependency>
 
         <!-- Paimon S3 FileSystem support (native s3:// scheme) -->
@@ -136,12 +170,18 @@
             <groupId>org.apache.hadoop</groupId>
             <artifactId>hadoop-aws</artifactId>
             <version>${hadoop.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.amazonaws</groupId>
+                    <artifactId>aws-java-sdk-bundle</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <!-- AWS SDK for S3 -->
         <dependency>
             <groupId>com.amazonaws</groupId>
-            <artifactId>aws-java-sdk-bundle</artifactId>
+            <artifactId>aws-java-sdk-s3</artifactId>
             <version>1.12.367</version>
         </dependency>
 
@@ -232,6 +272,9 @@
                                 <filter>
                                     <artifact>**:**</artifact>
                                     <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
                                         <exclude>**/org/apache/log4j/**</exclude>
                                         <exclude>**/org/apache/logging/log4j/**</exclude>
                                         <exclude>**/org/slf4j/**</exclude>
@@ -239,15 +282,10 @@
                                 </filter>
                                 <!-- Use the connector's TAP-13254 hint validation override. -->
                                 <filter>
-                                    <artifact>org.apache.paimon:paimon-core</artifact>
+                                    <artifact>org.apache.paimon:paimon-flink-1.19</artifact>
                                     <excludes>
-                                        <exclude>org/apache/paimon/utils/HintFileUtils.class</exclude>
-                                    </excludes>
-                                </filter>
-                                <filter>
-                                    <artifact>org.apache.paimon:paimon-api</artifact>
-                                    <excludes>
-                                        <exclude>org/apache/paimon/utils/ThreadUtils</exclude>
+                                        <exclude>org/apache/paimon/utils/HintFileUtils*.class</exclude>
+                                        <exclude>org/apache/paimon/utils/ThreadUtils*.class</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
@@ -385,6 +423,7 @@
             <properties>
                 <!-- JaCoCo 跳过时也保留合法的 Surefire late property。 -->
                 <argLine></argLine>
+                <query.test.args>-XX:ActiveProcessorCount=4 -Xmx1536m --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.time=ALL-UNNAMED --add-opens=java.base/java.math=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED</query.test.args>
             </properties>
             <build>
                 <plugins>
@@ -393,7 +432,7 @@
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
                             <!-- PDK BaseConfig.load 使用 CGLIB BeanMap；仅为测试 JVM 开放所需反射。 -->
-                            <argLine>@{argLine} --add-opens=java.base/java.lang=ALL-UNNAMED</argLine>
+                            <argLine>@{argLine} ${query.test.args}</argLine>
                         </configuration>
                     </plugin>
                 </plugins>
