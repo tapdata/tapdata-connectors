@@ -21,9 +21,16 @@ publication to 180 minutes. Override these with positive integer Actions Variabl
 respectively (both must fit within the 480-minute job limit). A timeout fails the
 run; rerun the workflow to resume its immutable Nexus release plan.
 
-Final verification still downloads and compares the actual JAR bytes from both
-Nexus installations. Once a remote JAR has been verified in that pass, checksum
-repair does not download that same JAR again. Existing bytes are never replaced.
+Batch preparation probes JARs with HEAD and stops at the first hit. During
+synchronization the publisher compares SHA-256 digests from Nexus HEAD responses
+or Maven sidecars, checking that each JAR exists. Missing or conflicting digests
+trigger full reads. A new upload is verified against the server's SHA-256 header
+or by reading back the bytes. Existing releases are never overwritten.
+
+Within a request, interrupted JAR downloads with a known size and strong ETag
+retry with Range and If-Range. A full response replaces partial bytes. Invalid
+partial responses fail verification. Without a strong validator the publisher
+restarts from byte zero. Retries share the original one-hour deadline.
 
 This directory contains the automated connector release workflow. CI compares
 the selected source ref with the source commit recorded in the latest Nexus

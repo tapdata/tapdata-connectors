@@ -33,6 +33,9 @@ class Nexus:
         self.commit_before_failure = False
         self.truncate_path = None
         self.truncate_count = 0
+        self.ranges = []
+        self.range_mode = None
+        self.checksum_header = None
         self.hosts = []
         nexus = self
 
@@ -49,8 +52,25 @@ class Nexus:
                 if self.path not in nexus.files:
                     self.send_error(404)
                     return
-                self.send_response(200)
                 content = nexus.files[self.path]
+                offset = self.headers.get('Range')
+                if offset:
+                    nexus.ranges.append((offset, self.headers.get('If-Range')))
+                if offset and nexus.range_mode == 'reject':
+                    self.send_error(416)
+                    return
+                if offset and nexus.range_mode in ('resume', 'invalid'):
+                    start = int(offset[6:-1])
+                    total = len(content)
+                    self.send_response(206)
+                    content = content[start:]
+                    if nexus.range_mode == 'invalid':
+                        start -= 1
+                    self.send_header('Content-Range', f'bytes {start}-{total - 1}/{total}')
+                else:
+                    self.send_response(200)
+                if nexus.range_mode:
+                    self.send_header('ETag', '"v1"')
                 self.send_header('Content-Length', str(len(content)))
                 self.end_headers()
                 if self.path == nexus.truncate_path and nexus.truncate_count:
@@ -69,6 +89,8 @@ class Nexus:
                     self.send_error(404)
                     return
                 self.send_response(200)
+                if nexus.checksum_header:
+                    self.send_header('X-Checksum-Sha256', nexus.checksum_header)
                 self.send_header('Content-Length', str(len(nexus.files[self.path])))
                 self.end_headers()
 
@@ -369,6 +391,56 @@ class PublishingTests(unittest.TestCase):
             publisher.put_immutable(nexus.repo, nexus.repo['url'] + 'test.json', b'payload')
         self.assertEqual(nexus.files[nexus.fail_path], b'payload')
 
+    def test_prepare_batch_only_probes_until_first_present_jar(self):
+        self.seeded_sidecar_jar(b'jar')
+        plan = Path(self.temp.name) / 'plan.json'
+        output = plan.with_name('pending.json')
+        plan.write_text(json.dumps({'items': [
+            {'groupId': 'io.tapdata', 'artifactId': name, 'version': '2.12.0', 'publish': True}
+            for name in ('c00', 'c01')]}))
+        with patch.object(publisher, 'repositories', return_value=self.targets), \
+             patch.object(publisher, 'verify_saved_plan'):
+            publisher.prepare_batch(plan, 0, output)
+        self.assertEqual([item['artifactId'] for item in json.loads(output.read_text())['items']], ['c01'])
+        self.assertEqual([len(n.heads) for n in self.nexuses], [2, 1])
+        self.assertFalse(any(n.gets for n in self.nexuses))
+
+    def test_jar_upload_checks_nexus_digest_before_downloading(self):
+        nexus = self.nexuses[0]
+        url = nexus.repo['url'] + 'connector.jar'
+        nexus.checksum_header = hashlib.sha256(b'jar').hexdigest()
+        publisher.put_immutable(nexus.repo, url, b'jar')
+        self.assertFalse(nexus.gets)
+        with self.assertRaisesRegex(RuntimeError, 'Immutable file differs'):
+            publisher.put_immutable(nexus.repo, url, b'different')
+        nexus.checksum_header = 'malformed'
+        publisher.put_immutable(nexus.repo, url, b'jar')
+        self.assertEqual(len(nexus.gets), 1)
+
+    def test_interrupted_jar_resumes_or_restarts_if_range_ignored(self):
+        nexus = self.nexuses[0]
+        nexus.truncate_path = '/repository/releases/connector.jar'
+        nexus.files[nexus.truncate_path] = b'abcdefgh'
+        for mode in ('resume', 'ignore', 'invalid', 'reject'):
+            with self.subTest(mode=mode), patch.object(publisher.time, 'sleep'), \
+                    contextlib.redirect_stdout(io.StringIO()) as log:
+                nexus.range_mode = mode
+                nexus.truncate_count = 2 if mode == 'resume' else 1
+                nexus.ranges.clear()
+                url = nexus.repo['url'] + 'connector.jar'
+                destination = Path(self.temp.name) / 'download.jar'
+                if mode == 'invalid':
+                    with self.assertRaisesRegex(RuntimeError, 'Invalid Nexus partial'):
+                        publisher.request(nexus.repo, url, destination=destination)
+                elif mode == 'ignore':
+                    self.assertEqual(publisher.request(nexus.repo, url), b'abcdefgh')
+                else:
+                    publisher.request(nexus.repo, url, destination=destination)
+                    self.assertEqual(destination.read_bytes(), b'abcdefgh')
+                offsets = [4, 6] if mode == 'resume' else [4]
+                self.assertEqual(nexus.ranges, [(f'bytes={n}-', '"v1"') for n in offsets])
+                self.assertIn('IncompleteRead', log.getvalue())
+
     def test_truncated_jar_download_is_retried_from_the_start(self):
         nexus = self.nexuses[0]
         nexus.truncate_path = '/repository/releases/connector.jar'
@@ -494,6 +566,19 @@ class PublishingTests(unittest.TestCase):
             nexus.gets.clear()
             nexus.puts.clear()
         return path
+
+    def test_nexus_digest_repairs_missing_sidecar_without_jar_download(self):
+        jar = b'large artifact'
+        path = self.seeded_sidecar_jar(jar)
+        remote = self.nexuses[1]
+        del remote.files[path + '.sha256']
+        remote.checksum_header = hashlib.sha256(jar).hexdigest()
+        item = {'groupId': 'io.tapdata', 'artifactId': 'c00', 'version': '2.12.0',
+                'pdkApiVersion': '2.0.12'}
+        publisher.sync_connector(item, self.targets, Path(self.temp.name))
+        self.assertEqual(remote.files[path + '.sha256'], remote.checksum_header.encode())
+        for nexus in self.nexuses:
+            self.assertNotIn(path, nexus.gets)
 
     def test_matching_sidecars_verify_without_downloading_jars(self):
         item = {'groupId': 'io.tapdata', 'artifactId': 'c00', 'version': '2.12.0',
