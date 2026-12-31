@@ -6,7 +6,7 @@ import base64
 import hashlib
 import io
 import signal
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import http.client
 import ipaddress
 import json
@@ -171,20 +171,44 @@ def _request(repo, url, *, data=None, destination=None, method=None):
     credentials = base64.b64encode(
         f"{repo['username']}:{repo['password']}".encode()
     ).decode()
+    # Only reuse bytes from this call. If-Range protects against splicing
+    # together two versions of a JAR after a delete and re-upload.
+    jar = method == "GET" and urllib.parse.urlsplit(url).path.endswith(".jar")
+    received, expected, validator = 0, None, None
+    memory = io.BytesIO() if destination is None else None
     for attempt in range(ATTEMPTS):
         req = urllib.request.Request(url, data=data,
                                      method=method,
                                      headers={"Authorization": f"Basic {credentials}",
                                               "Content-Type": "application/octet-stream"})
+        resume = jar and validator and expected and 0 < received < expected
+        if resume:
+            req.add_header("Range", f"bytes={received}-")
+            req.add_header("If-Range", validator)
         try:
             with open_request(repo, req) as response:
                 if method == "HEAD":
-                    return True
-                received = 0
+                    return response.headers
+                length = response.headers.get("Content-Length")
+                length = int(length) if length is not None else None
+                etag = response.headers.get("ETag", "")
+                partial = response.status == 206
+                if partial:
+                    if (not resume or response.headers.get("Content-Range") !=
+                            f"bytes {received}-{expected - 1}/{expected}"
+                            or (length is not None and length != expected - received)
+                            or (etag and etag != validator)):
+                        raise RuntimeError("Invalid Nexus partial response or changed artifact")
+                else:
+                    # Range ignored or If-Range no longer matches. Start over.
+                    received, expected = 0, length
+                    validator = etag if re.fullmatch(r'"[^"]*"', etag) else None
+                    if memory is not None:
+                        memory.seek(0)
+                        memory.truncate()
                 last_progress = time.monotonic()
-                expected = response.headers.get("Content-Length")
-                output = destination.open("wb") if destination is not None else io.BytesIO()
-                with output:
+                with (destination.open("ab" if partial else "wb") if destination is not None
+                      else nullcontext(memory)) as output:
                     while chunk := response.read1(64 * 1024):
                         output.write(chunk)
                         received += len(chunk)
@@ -192,19 +216,29 @@ def _request(repo, url, *, data=None, destination=None, method=None):
                             print(f"Nexus {repo['name']} {req.get_method()} {urllib.parse.urlsplit(url).path}: "
                                   f"{received}/{expected or '?'} bytes received", flush=True)
                             last_progress = time.monotonic()
-                    if expected is not None and received != int(expected):
-                        raise http.client.IncompleteRead(b"", int(expected) - received)
+                    if expected is not None and received > expected:
+                        raise RuntimeError("Nexus sent more bytes than expected")
+                    if expected is not None and received < expected:
+                        raise http.client.IncompleteRead(b"", expected - received)
                     return output.getvalue() if destination is None else True
         except urllib.error.HTTPError as error:
             if data is None and error.code == 404:
                 return None
-            if error.code not in (408, 429, 500, 502, 503, 504) or attempt == ATTEMPTS - 1:
+            reason = f"HTTP {error.code}"
+            if resume and error.code == 416 and attempt < ATTEMPTS - 1:
+                validator = None
+            elif error.code not in (408, 429, 500, 502, 503, 504) or attempt == ATTEMPTS - 1:
                 raise RuntimeError(f"Nexus {repo['name']} HTTP {error.code}: {url}") from error
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
+            reason = type(error).__name__
+            if isinstance(error, urllib.error.URLError):
+                reason += f" ({type(error.reason).__name__})"
+            if getattr(error, "errno", None):
+                reason += f" errno={error.errno}"
             if attempt == ATTEMPTS - 1:
                 raise
         print(f"Nexus {repo['name']} {req.get_method()} {urllib.parse.urlsplit(url).path}: "
-              f"retry {attempt + 2}/{ATTEMPTS}", flush=True)
+              f"retry {attempt + 2}/{ATTEMPTS} after {reason}, received={received}/{expected or '?'}", flush=True)
         time.sleep(2 ** attempt)
 
 
@@ -213,18 +247,29 @@ def nexus_read(url, repo):
 
 
 def put_immutable(repo, url, content):
-    existing = nexus_read(url, repo)
-    if existing is not None:
-        if existing != content:
+    def matches():
+        if url.endswith(".jar"):
+            headers = request(repo, url, method="HEAD")
+            if headers is None:
+                return None
+            digest = nexus_sha256(headers)
+            if digest:
+                return digest == hashlib.sha256(content).hexdigest()
+        existing = nexus_read(url, repo)
+        return None if existing is None else existing == content
+
+    match = matches()
+    if match is not None:
+        if not match:
             raise RuntimeError(f"Immutable file differs in {repo['name']}: {url}")
         return
     try:
         request(repo, url, data=content)
     except Exception:
         # PUT may have succeeded even if the response was lost.
-        if nexus_read(url, repo) != content:
+        if not matches():
             raise
-    if nexus_read(url, repo) != content:
+    if not matches():
         raise RuntimeError(f"Upload verification failed in {repo['name']}: {url}")
 
 
@@ -258,6 +303,11 @@ def sidecar_digest(repo, url):
               f"{urllib.parse.urlsplit(url).path}.sha256", flush=True)
         return None
     return digest
+
+
+def nexus_sha256(headers):
+    digest = headers.get("X-Checksum-Sha256", "").strip().lower()
+    return digest if re.fullmatch(r"[0-9a-f]{64}", digest) else None
 
 
 def jar_exists(repo, url):
@@ -700,12 +750,9 @@ def set_build_version(module, version):
 def sync_connector(item, targets, temp, *, jar=None):
     """Use an existing remote JAR as canonical; repair missing files on either side.
 
-    Immutable releases keep Maven's .sha256 sidecar next to each JAR, so a
-    connector that every environment already stores is verified by comparing
-    those tiny files instead of downloading hundreds of megabytes per side.
-    A sidecar only substitutes for the JAR once a HEAD request confirms the
-    artifact is still stored; detached checksums can outlive a deleted file.
-    Missing, malformed, or disagreeing sidecars fall back to full downloads.
+    Prefer the SHA-256 header of a stored JAR, then its Maven sidecar.
+    A detached sidecar alone cannot establish that the artifact still exists.
+    Missing or conflicting digests trigger comparison of the actual bytes.
     """
     print(f"Verify connector {item['artifactId']}:{item['version']}", flush=True)
     urls = {repo['name']: artifact_url(item["groupId"], item["artifactId"], item["version"], repo)
@@ -720,15 +767,15 @@ def sync_connector(item, targets, temp, *, jar=None):
         return None
 
     existing = {}  # environment -> JAR downloaded and verified byte for byte
-    sidecars = {}  # environment -> .sha256 sidecar digest; JAR left in place
+    sidecars = {}  # environment -> header or sidecar digest; JAR left in place
     for repo in targets:
         name = repo['name']
-        digest = sidecar_digest(repo, urls[name])
+        headers = request(repo, urls[name], method="HEAD")
+        if headers is None:
+            continue
+        digest = nexus_sha256(headers) or sidecar_digest(repo, urls[name])
         if digest is not None:
-            # A surviving sidecar does not prove the JAR is still stored; a
-            # deleted artifact must fall through to the repair upload instead.
-            if jar_exists(repo, urls[name]):
-                sidecars[name] = digest
+            sidecars[name] = digest
             continue
         path = download(name)
         if path is not None:
@@ -774,7 +821,9 @@ def sync_connector(item, targets, temp, *, jar=None):
             else:
                 # The sidecar comparison skipped every download; fetch the JAR
                 # once, only because it must be uploaded somewhere.
-                for name in sorted(present):
+                for name in urls:
+                    if name not in present:
+                        continue
                     path = download(name)
                     if path is None:
                         continue
@@ -973,12 +1022,9 @@ def prepare_batch(plan_path, batch_index, output):
     verify_saved_plan(plan, targets)
     pending = []
     for item in batch_items(plan, batch_index):
-        present = False
-        for repo in targets:
-            url = artifact_url(item["groupId"], item["artifactId"], item["version"], repo)
-            if nexus_read(url, repo) is not None:
-                present = True
-        if not present:
+        # Only build if neither repository can supply the immutable JAR.
+        if not any(jar_exists(repo, artifact_url(item["groupId"], item["artifactId"],
+                                                 item["version"], repo)) for repo in targets):
             pending.append(item)
     Path(output).write_text(json.dumps({**plan, "items": pending}, indent=2))
 
