@@ -3,6 +3,7 @@ package io.tapdata.oceanbase.cdc;
 import io.tapdata.data.ob.ReadLogPayload;
 import io.tapdata.data.ob.Value;
 import io.tapdata.entity.event.ddl.TapDDLEvent;
+import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapDropFieldEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.schema.TapField;
@@ -82,5 +83,59 @@ class OceanbaseReaderV2DdlTest {
             assertEquals(BigDecimal.valueOf(i), row.get("updated_at_ms"));
             assertEquals("row-" + i, row.get("payload"));
         }
+    }
+    @Test
+    void defaultOnlyDdlKeepsColumnTypeAndSourceTime() {
+        KVReadOnlyMap<TapTable> tables = mock(KVReadOnlyMap.class);
+        when(tables.get("orders")).thenReturn(new TapTable("orders").add(new TapField("amount", "DECIMAL(10,2)")));
+        OceanbaseReaderV2 reader = new OceanbaseReaderV2(new OceanbaseConfig(), "test") {
+            @Override protected void initSource() { }
+        };
+        reader.init(List.of("orders"), tables, 0L, 100, null);
+        for (String prefix : List.of("", "/* DBeaver */\n-- client\r\n# metadata\n")) {
+            for (String clause : List.of("DROP DEFAULT", "SET DEFAULT 1.00", "SET DEFAULT 0", "SET DEFAULT 7")) {
+                String sql = prefix + "ALTER TABLE db_test.`orders` ALTER COLUMN `amount` " + clause.replace("DEFAULT 7", "/* DROP */ DEFAULT 7") + ";";
+                ReadLogPayload payload = ReadLogPayload.newBuilder().setOpValue(6).setDdl(sql).setTransactionTime(1798624822L).build();
+                OceanbaseReaderV2.MessageEvent message = ReflectionTestUtils.invokeMethod(reader, "emit", payload);
+                assertEquals(1, message.getEvent().size());
+                TapAlterFieldAttributesEvent event = (TapAlterFieldAttributesEvent) message.getEvent().get(0);
+                assertEquals("orders", event.getTableId());
+                assertEquals("amount", event.getFieldName());
+                assertEquals(sql, event.getOriginDDL());
+                assertEquals(1798624822000L, event.getReferenceTime().longValue());
+                assertEquals("DECIMAL(10,2)", event.getDataTypeChange().getAfter());
+                assertNotNull(event.getDefaultChange());
+                assertEquals(clause.startsWith("DROP") ? null : clause.substring("SET DEFAULT ".length()), event.getDefaultChange().getAfter());
+            }
+        }
+    }
+
+    @Test
+    void preservesLiteralAndExecutableComments() {
+        String sql = "ALTER TABLE orders ALTER COLUMN note SET DEFAULT '/* text */';";
+        assertEquals(sql, OceanbaseReaderV2.ddlForParsing("/* client */ " + sql));
+        for (String input : List.of("/*! ALTER TABLE orders ADD id INT */", "/* unterminated ", "--no-space ")) {
+            assertEquals(input.trim(), OceanbaseReaderV2.ddlForParsing(input));
+        }
+    }
+
+    @Test
+    void dbeaverCommentDoesNotHideAddColumn() {
+        String table = "oms_express_detail";
+        KVReadOnlyMap<TapTable> tables = mock(KVReadOnlyMap.class);
+        when(tables.get(table)).thenReturn(new TapTable(table).add(new TapField("id", "INT")));
+        OceanbaseReaderV2 reader = new OceanbaseReaderV2(new OceanbaseConfig(), "test") {
+            @Override protected void initSource() { }
+        };
+        reader.init(List.of(table), tables, 0L, 100, null);
+        String sql = "/* ApplicationName=DBeaver 26.0.0 - SQLEditor <Script-34.sql> */\n"
+                + "ALTER TABLE db_test.oms_express_detail\nADD COLUMN TEST_DDL INT;";
+        ReadLogPayload payload = ReadLogPayload.newBuilder().setOpValue(6).setDdl(sql).build();
+        OceanbaseReaderV2.MessageEvent message = ReflectionTestUtils.invokeMethod(reader, "emit", payload);
+        assertEquals(1, message.getEvent().size());
+        TapNewFieldEvent event = (TapNewFieldEvent) message.getEvent().get(0);
+        assertEquals(table, event.getTableId());
+        assertEquals(sql, event.getOriginDDL());
+        assertEquals("TEST_DDL", event.getNewFields().iterator().next().getName());
     }
 }

@@ -16,6 +16,7 @@ import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.ddl.TapDDLEvent;
 import io.tapdata.entity.event.ddl.TapDDLUnknownEvent;
+import io.tapdata.entity.event.ddl.entity.ValueChange;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.event.ddl.table.TapDropFieldEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
@@ -48,6 +49,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static io.tapdata.base.ConnectorBase.list;
@@ -60,6 +63,7 @@ public class OceanbaseReaderV2 {
     protected StreamReadConsumer consumer;
     protected Object offsetState;
     protected int recordSize;
+    private final Map<String, String> fullTypes = new ConcurrentHashMap<>();
     private final Map<String, String> dataTypeMap = new ConcurrentHashMap<>();
     private final Map<String, String> dataFormatMap = new ConcurrentHashMap<>();
     protected final String connectorId;
@@ -112,6 +116,7 @@ public class OceanbaseReaderV2 {
 
     private void cacheDataType(String table, String field, String type) {
         String column = table + "." + field;
+        fullTypes.put(column.toLowerCase(Locale.ROOT), type);
         String normalized = StringKit.removeParentheses(type).toLowerCase(Locale.ROOT)
                 .replace(" unsigned", "").replace(" zerofill", "");
         dataTypeMap.put(column, normalized);
@@ -122,6 +127,7 @@ public class OceanbaseReaderV2 {
 
     private void removeCachedColumn(String table, String field) {
         String column = table + "." + field;
+        fullTypes.remove(column.toLowerCase(Locale.ROOT));
         dataTypeMap.remove(column);
         dataTypeMap.remove(column.toLowerCase(Locale.ROOT));
         dataFormatMap.remove(column);
@@ -140,7 +146,7 @@ public class OceanbaseReaderV2 {
             io.tapdata.entity.event.ddl.entity.ValueChange<String> change =
                     ((TapAlterFieldNameEvent) event).getNameChange();
             if (change != null) {
-                String type = dataTypeMap.get((table + "." + change.getBefore()).toLowerCase(Locale.ROOT));
+                String type = fullTypes.get((table + "." + change.getBefore()).toLowerCase(Locale.ROOT));
                 if (type != null) {
                     removeCachedColumn(table, change.getBefore());
                     cacheDataType(table, change.getAfter(), type);
@@ -264,6 +270,44 @@ public class OceanbaseReaderV2 {
         }
     }
 
+    // JSqlParser 4.4 rejects DROP DEFAULT and reads SET as a column type.
+    private static final String IDENTIFIER = "(`[^`]+`|[\\p{L}\\p{N}_$]+)";
+    private static final Pattern ALTER_DEFAULT = Pattern.compile(
+            "(?i)ALTER\\s+TABLE\\s+(?:" + IDENTIFIER + "\\s*\\.\\s*)?" + IDENTIFIER
+                    + "\\s+ALTER\\s+(?:COLUMN\\s+)?" + IDENTIFIER
+                    + "\\s+(?:DROP\\s+DEFAULT|SET\\s+DEFAULT\\s+(.+?))\\s*;?");
+    private static final Pattern LITERAL = Pattern.compile("[+-]?[0-9]+(?:\\.[0-9]+)?|'(?:[^'\\\\]++|'')*+'");
+
+    static String ddlForParsing(String sql) {
+        return SqlCommentUtils.removeComments(sql).trim();
+    }
+
+    private boolean emitDefaultChange(String sql, ReadLogPayload payload, List<TapEvent> events) {
+        Matcher match = ALTER_DEFAULT.matcher(sql);
+        if (!match.matches()) return false;
+        String table = match.group(2).replace("`", "");
+        if (tableList != null && !tableList.contains(table)) return true;
+        String field = match.group(3).replace("`", "");
+        String type = fullTypes.get((table + "." + field).toLowerCase(Locale.ROOT));
+        String value = match.group(4);
+        if (type == null || (value != null && !LITERAL.matcher(value).matches())) {
+            throw new IllegalArgumentException("Missing column type or unsupported default expression");
+        }
+        if (value != null && value.startsWith("'")) {
+            value = value.substring(1, value.length() - 1).replace("''", "'");
+        }
+        TapAlterFieldAttributesEvent event = new TapAlterFieldAttributesEvent();
+        event.setTableId(table);
+        event.fieldName(field);
+        event.dataType(ValueChange.create(type));
+        event.defaultChange(ValueChange.create(value));
+        event.setTime(System.currentTimeMillis());
+        event.setReferenceTime(payload.getTransactionTime() * 1000);
+        event.setOriginDDL(payload.getDdl());
+        events.add(event);
+        return true;
+    }
+
     private MessageEvent emit(ReadLogPayload payload) throws UnsupportedEncodingException {
         String tableName = payload.getTbname();
         AtomicLong lastTransactionTime = new AtomicLong(payload.getTransactionTime());
@@ -284,7 +328,9 @@ public class OceanbaseReaderV2 {
                 break;
             case 6:
                 try {
-                    DDLFactory.ddlToTapDDLEvent(ddlParserType, payload.getDdl(),
+                    String sql = ddlForParsing(payload.getDdl());
+                    if (emitDefaultChange(sql, payload, tapEvents)) break;
+                    DDLFactory.ddlToTapDDLEvent(ddlParserType, sql,
                             DDL_WRAPPER_CONFIG,
                             tableMap,
                             tapDDLEvent -> {

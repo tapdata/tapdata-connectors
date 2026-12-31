@@ -39,6 +39,11 @@ class OceanbaseNativeReaderLifecycleIT {
             tableList = Collections.emptyList();
         }
 
+        void configure(Boolean debug, String memory) {
+            oceanbaseConfig.setCdcDebugLog(debug);
+            oceanbaseConfig.setCdcMemoryLimit(memory);
+        }
+
         @Override
         File extractHelper(File dir) throws IOException {
             directory = dir.toPath();
@@ -52,7 +57,7 @@ class OceanbaseNativeReaderLifecycleIT {
             if (missingExecutable) {
                 return script.toFile();
             }
-            Files.write(script, ("#!/bin/sh\ncat >/dev/null\necho $$ > helper.pid\necho 'launch ok' >&2\nexec sleep 60\n")
+            Files.write(script, ("#!/bin/sh\ncat > helper.conf\necho $$ > helper.pid\necho 'launch ok' >&2\nexec sleep 60\n")
                     .getBytes(StandardCharsets.UTF_8));
             assertTrue(script.toFile().setExecutable(true));
             return script.toFile();
@@ -72,6 +77,99 @@ class OceanbaseNativeReaderLifecycleIT {
                     throw new AssertionError(error);
                 }
             });
+        }
+    }
+
+    @Test
+    void helperReceivesBoundedLogsAndNormalizedMemoryOnEveryLaunch() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            for (Boolean debug : new Boolean[]{null, true, false}) {
+                Reader reader = new Reader();
+                reader.configure(debug, debug == null ? null : " 512m ");
+                Future<?> active = reader.launch(executor);
+                try {
+                    assertTrue(reader.reading.await(10, TimeUnit.SECONDS));
+                    java.util.List<String> lines = Files.readAllLines(reader.directory.resolve("helper.conf"));
+                    String level = Boolean.TRUE.equals(debug)
+                            ? "ALL.*:WARN;STORAGE.TRANS:DEBUG;TLOG.*:INFO;TLOG.FETCHER:DEBUG"
+                            : "ALL.*:WARN;TLOG.*:INFO;TLOG.FETCHER:INFO;STORAGE.TRANS:WARN";
+                    assertEquals(1, lines.stream().filter(line -> line.startsWith("log_level=")).count());
+                    assertTrue(lines.contains("log_level=" + level));
+                    assertTrue(lines.contains("max_log_file_count=10"));
+                    assertTrue(lines.contains("memory_limit=" + (debug == null ? "2G" : "512M")));
+                } finally {
+                    reader.alive.set(false);
+                    reader.releaseConsumer.countDown();
+                    reader.stop();
+                }
+                active.get(10, TimeUnit.SECONDS);
+                assertFalse(Files.exists(reader.directory));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void silentHelperIsReclaimedOnCancellationWithoutExplicitStop() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Reader reader = new Reader() {
+            @Override
+            protected void run(Iterator<ReadLogPayload> payloads, BooleanSupplier isAlive) {
+                reading.countDown();
+                assertFalse(payloads.hasNext());
+            }
+        };
+        try {
+            Future<?> active = reader.launch(executor);
+            assertTrue(reader.reading.await(10, TimeUnit.SECONDS));
+            long pid = Long.parseLong(Files.readString(reader.directory.resolve("helper.pid")).trim());
+            reader.alive.set(false);
+            active.get(15, TimeUnit.SECONDS);
+            assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
+            assertFalse(Files.exists(reader.directory));
+        } finally {
+            reader.stop();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void invalidMemoryLimitAbortsLaunchAndReclaimsWorkDirectory() throws IOException {
+        Path shared = Files.createFile(runtime.resolve("shared-library"));
+        Reader reader = new Reader();
+        reader.configure(false, "2G\nlog_level=DEBUG");
+        assertThrows(IllegalArgumentException.class, () -> reader.start(() -> true));
+        assertFalse(Files.exists(reader.directory));
+        assertTrue(Files.exists(shared));
+    }
+
+    @Test
+    void startupCleanupRetriesTransientDirectoryFailure() throws Exception {
+        Path shared = Files.createFile(runtime.resolve("shared-library"));
+        CountDownLatch retried = new CountDownLatch(1);
+        Reader reader = new Reader() {
+            private boolean first = true;
+
+            @Override
+            void deleteDirectory(File dir) throws IOException {
+                if (first) {
+                    first = false;
+                    throw new IOException("transient deletion failure");
+                }
+                super.deleteDirectory(dir);
+                retried.countDown();
+            }
+        };
+        reader.failExtraction = true;
+        try {
+            assertThrows(IOException.class, () -> reader.start(() -> true));
+            assertTrue(retried.await(10, TimeUnit.SECONDS));
+            assertFalse(Files.exists(reader.directory));
+            assertTrue(Files.exists(shared));
+        } finally {
+            reader.stop();
         }
     }
 
