@@ -103,6 +103,15 @@ public class DorisDDLSqlGenerator implements DDLSqlGenerator {
                 sql.append(" not null");
             }
         }
+        ValueChange<?> defaultChange = tapAlterFieldAttributesEvent.getDefaultChange();
+        if (defaultChange != null) {
+            Object value = defaultChange.getAfter();
+            if (value == null) {
+                throw new UnsupportedOperationException("Doris MODIFY COLUMN cannot safely express DROP DEFAULT for "
+                        + tableId + "." + fieldName);
+            }
+            sql.append(" default '").append(value.toString().replace("\\", "\\\\").replace("'", "''")).append("'");
+        }
         ValueChange<String> commentChange = tapAlterFieldAttributesEvent.getCommentChange();
         if (null != commentChange && StringUtils.isNotBlank(commentChange.getAfter())) {
             sql.append(" comment '").append(commentChange.getAfter()).append("'");
