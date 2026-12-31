@@ -398,6 +398,12 @@
                 <version>3.2.0</version>
                 <executions>
                     <execution>
+                        <id>add-query-tests</id>
+                        <phase>generate-test-sources</phase>
+                        <goals><goal>add-test-source</goal></goals>
+                        <configuration><sources><source>src/it/java</source></sources></configuration>
+                    </execution>
+                    <execution>
                         <id>add-source</id>
                         <phase>generate-sources</phase>
                         <goals>
@@ -434,6 +440,21 @@
                             <!-- PDK BaseConfig.load 使用 CGLIB BeanMap；仅为测试 JVM 开放所需反射。 -->
                             <argLine>@{argLine} ${query.test.args}</argLine>
                         </configuration>
+                    </plugin>
+                    <plugin>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>3.5.6</version>
+                        <configuration>
+                            <argLine>@{argLine} ${query.test.args}</argLine>
+                            <systemPropertyVariables>
+                                <connector.jar>${project.build.directory}/${connector.file.name}.jar</connector.jar>
+                            </systemPropertyVariables>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals><goal>integration-test</goal><goal>verify</goal></goals>
+                            </execution>
+                        </executions>
                     </plugin>
                 </plugins>
             </build>

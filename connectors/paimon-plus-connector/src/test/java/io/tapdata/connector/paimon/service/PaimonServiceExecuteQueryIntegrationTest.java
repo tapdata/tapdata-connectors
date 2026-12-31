@@ -80,6 +80,15 @@ class PaimonServiceExecuteQueryIntegrationTest {
                     cdcInsert(map("id", 3, "category", "A", "created", timestamp("2026-04-03 00:00:00")))),
                     tapTable, context);
 
+            List<Map<String, Object>> expressions = castRows(service.executeQuery(
+                    "SELECT UPPER(COALESCE(category, 'unknown')) AS area, id + 1 AS next_id FROM " + TABLE
+                            + " WHERE id = 1 AND (1=1 OR id=3)", mock(Log.class)));
+            assertEquals(List.of(map("area", "A", "next_id", 2)), expressions);
+            List<Map<String, Object>> aggregates = castRows(service.executeQuery(
+                    "SELECT category, SUM(CASE WHEN id > 1 THEN id ELSE 0 END) AS paid, AVG(id) AS mean FROM "
+                            + TABLE + " GROUP BY category ORDER BY paid DESC", mock(Log.class)));
+            assertEquals(List.of(map("category", "A", "paid", new java.math.BigDecimal(3), "mean", new java.math.BigDecimal(2)),
+                    map("category", "B", "paid", new java.math.BigDecimal(2), "mean", new java.math.BigDecimal(2))), aggregates);
             List<Map<String, Object>> rows = castRows(service.executeQuery(
                     "SELECT * FROM " + TABLE + " WHERE category = 'A'", mock(Log.class)));
             assertEquals(2, rows.size());
