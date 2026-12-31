@@ -2,6 +2,8 @@ package io.tapdata.oceanbase.connector;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
+import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
@@ -181,6 +183,40 @@ public class OceanbaseConnectorIT extends TpccConnectorIT {
 
     @Test
     @UnderTest(value = "streamRead", requiresVerifier = true)
+    void should_decode_rows_after_commented_mixed_alter_in_source_order() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name) + " (id BIGINT PRIMARY KEY, payload BIGINT)");
+        TapTable table = new TapTable(name)
+                .add(new TapField("id", "BIGINT").tapType(TapSimplify.tapNumber().bit(64)).isPrimaryKey(true).primaryKeyPos(1))
+                .add(new TapField("payload", "BIGINT").tapType(TapSimplify.tapNumber().bit(64)));
+        registerTable(table);
+        Capture capture = startCapture(table, currentOffset());
+        try {
+            execute("/* ApplicationName=DBeaver */ ALTER TABLE " + qualified(name)
+                    + " ADD COLUMN updated_at_ms BIGINT NOT NULL DEFAULT 0,"
+                    + " /* next clause */ MODIFY COLUMN payload VARCHAR(128) NOT NULL");
+            execute("INSERT INTO " + qualified(name) + " (id,payload,updated_at_ms) VALUES (1,'row-1',1),(2,'row-2',2)");
+            waitForIds(capture, 1L, 2L);
+            List<TapEvent> changes = new ArrayList<>();
+            for (TapEvent event : capture.events) {
+                if (event instanceof TapInsertRecordEvent) break;
+                if (event instanceof TapNewFieldEvent || event instanceof TapAlterFieldAttributesEvent) changes.add(event);
+            }
+            assertEquals(2, changes.size());
+            assertEquals("updated_at_ms", ((TapNewFieldEvent) changes.get(0)).getNewFields().iterator().next().getName());
+            assertEquals("payload", ((TapAlterFieldAttributesEvent) changes.get(1)).getFieldName());
+            for (long id : new long[]{1, 2}) {
+                Map<String, Object> row = findRow(capture.rows, id);
+                assertEquals("row-" + id, row.get("payload"));
+                assertEquals(BigDecimal.valueOf(id), row.get("updated_at_ms"));
+            }
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
     void should_stream_insert_update_and_delete() throws Throwable {
         String tableName = spec.getTableName();
         createTransactionTable(tableName);
@@ -193,6 +229,131 @@ public class OceanbaseConnectorIT extends TpccConnectorIT {
             execute("UPDATE " + qualified(tableName) + " SET value='updated' WHERE id=81");
             execute("DELETE FROM " + qualified(tableName) + " WHERE id=81");
             waitForMutationEvents(capture, 81L);
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(60)
+    @UnderTest(value = "batchRead", requiresVerifier = true)
+    void should_propagate_partition_consumer_failure_to_batch_caller() throws Throwable {
+        String name = spec.getTableName();
+        execute("CREATE TABLE " + qualified(name)
+                + " (id BIGINT PRIMARY KEY, value VARCHAR(100)) PARTITION BY HASH(id) PARTITIONS 8");
+        execute("INSERT INTO " + qualified(name) + " VALUES (1,'partition probe')");
+        TapTable table = transactionTable(name);
+        registerTable(table);
+        OceanbaseConnector connector = (OceanbaseConnector) context.getConnector();
+        for (boolean hash : new boolean[]{false, true}) {
+            IllegalStateException failure = new IllegalStateException("partition consumer failed");
+            java.util.function.BiConsumer<List<TapEvent>, Object> reject = (events, offset) -> { throw failure; };
+            Exception thrown = org.junit.jupiter.api.Assertions.assertThrows(Exception.class, () -> {
+                if (hash) {
+                    connector.batchReadWithHashSplit(nodeContext(), table, null, 1, reject);
+                } else {
+                    connector.batchReadWithPartition(nodeContext(), table, null, 1, reject);
+                }
+            });
+            Throwable cause = thrown;
+            while (cause.getCause() != null) cause = cause.getCause();
+            org.junit.jupiter.api.Assertions.assertSame(failure, cause);
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    void should_stream_utf8_binary_empty_null_and_datetime() throws Throwable {
+        String name = spec.getTableName();
+        String sqlTable = qualified(name);
+        execute("CREATE TABLE " + sqlTable + " (id BIGINT PRIMARY KEY, c_varchar VARCHAR(100), "
+                + "c_text LONGTEXT, c_blob LONGBLOB, c_datetime DATETIME(6)) DEFAULT CHARSET=utf8mb4");
+        TapTable table = new TapTable(name)
+                .add(new TapField("id", "BIGINT").tapType(TapSimplify.tapNumber().bit(64)).isPrimaryKey(true).primaryKeyPos(1))
+                .add(new TapField("c_varchar", "VARCHAR(100)").tapType(TapSimplify.tapString()))
+                .add(new TapField("c_text", "LONGTEXT").tapType(TapSimplify.tapString()))
+                .add(new TapField("c_blob", "LONGBLOB").tapType(TapSimplify.tapBinary()))
+                .add(new TapField("c_datetime", "DATETIME(6)").tapType(TapSimplify.tapDateTime()));
+        registerTable(table);
+        Capture capture = startCapture(table, currentOffset());
+        try {
+            String text = "中文🚚";
+            String literal = "CONVERT(0xE4B8ADE69687F09F9A9A USING utf8mb4)";
+            execute("INSERT INTO " + sqlTable + " VALUES (91," + literal + "," + literal
+                    + ",X'00FF80','2026-12-24 10:54:38.123456'),(92,'','',X'',NULL),(93,NULL,NULL,NULL,NULL)");
+            execute("UPDATE " + sqlTable + " SET c_varchar='', c_text=NULL, c_blob=X'FF00' WHERE id=91");
+            execute("INSERT INTO " + sqlTable + " (id) VALUES (94)");
+            waitForIds(capture, 91L, 92L, 93L, 94L);
+            TapUpdateRecordEvent update = capture.events.stream().filter(TapUpdateRecordEvent.class::isInstance)
+                    .map(TapUpdateRecordEvent.class::cast).filter(e -> id(e.getAfter()) == 91L)
+                    .findFirst().orElseThrow(() -> new AssertionError("missing update"));
+            assertEquals(text, update.getBefore().get("c_varchar"));
+            assertEquals("", update.getAfter().get("c_varchar"));
+            assertTrue(update.getAfter().containsKey("c_text"));
+            assertNull(update.getAfter().get("c_text"));
+            assertArrayEquals(new byte[]{0, -1, -128}, (byte[]) update.getBefore().get("c_blob"));
+            assertArrayEquals(new byte[]{-1, 0}, (byte[]) update.getAfter().get("c_blob"));
+            Map<String, Object> row = findRow(capture.rows, 91L);
+            assertEquals(text, row.get("c_varchar"));
+            assertEquals(text, row.get("c_text"));
+            assertArrayEquals(new byte[]{0, -1, -128}, (byte[]) row.get("c_blob"));
+            // Use the server session's timezone independently of the agent JVM.
+            try (Connection conn = connection(); Statement stmt = conn.createStatement();
+                 java.sql.ResultSet rs = stmt.executeQuery("SELECT UNIX_TIMESTAMP(c_datetime) FROM " + sqlTable + " WHERE id=91")) {
+                assertTrue(rs.next());
+                assertEquals(java.time.LocalDateTime.ofEpochSecond(rs.getLong(1), 123456000, java.time.ZoneOffset.UTC),
+                        row.get("c_datetime"));
+            }
+            Map<String, Object> empty = findRow(capture.rows, 92L);
+            assertEquals("", empty.get("c_varchar"));
+            assertEquals("", empty.get("c_text"));
+            assertArrayEquals(new byte[0], (byte[]) empty.get("c_blob"));
+            Map<String, Object> nulls = findRow(capture.rows, 93L);
+            for (String field : new String[]{"c_varchar", "c_text", "c_blob", "c_datetime"}) {
+                assertTrue(nulls.containsKey(field), field);
+                assertNull(nulls.get(field), field);
+            }
+        } finally {
+            capture.stop();
+        }
+    }
+
+    @Test
+    @UnderTest(value = "streamRead", requiresVerifier = true)
+    void should_capture_commented_ddl_and_following_insert() throws Throwable {
+        String name = spec.getTableName();
+        createTransactionTable(name);
+        TapTable table = transactionTable(name);
+        registerTable(table);
+        Capture capture = startCapture(table, currentOffset());
+        try {
+            String alter = "ALTER TABLE " + qualified(name);
+            execute("/* ApplicationName=DBeaver 26.0.0 - SQLEditor <Script-34.sql> */\n"
+                    + alter + "\nADD COLUMN TEST_DDL INT");
+            execute(alter + " ALTER COLUMN TEST_DDL SET /* DROP */ DEFAULT 7");
+            execute(alter + " ALTER COLUMN TEST_DDL DROP /* SET */ DEFAULT");
+            execute("INSERT INTO " + qualified(name) + " (id, TEST_DDL) VALUES (82, 42)");
+            execute(alter + " DROP COLUMN TEST_DDL");
+            execute("INSERT INTO " + qualified(name) + " (id) VALUES (83)");
+            waitForIds(capture, 82L, 83L);
+            List<TapEvent> events = new ArrayList<>(capture.events);
+            List<TapNewFieldEvent> adds = events.stream().filter(TapNewFieldEvent.class::isInstance)
+                    .map(TapNewFieldEvent.class::cast).collect(java.util.stream.Collectors.toList());
+            assertEquals(1, adds.size());
+            assertEquals(name, adds.get(0).getTableId());
+            assertTrue(adds.get(0).getNewFields().stream().anyMatch(f -> "TEST_DDL".equalsIgnoreCase(f.getName())));
+            List<TapAlterFieldAttributesEvent> changes = events.stream().filter(TapAlterFieldAttributesEvent.class::isInstance)
+                    .map(TapAlterFieldAttributesEvent.class::cast).collect(java.util.stream.Collectors.toList());
+            assertEquals(2, changes.size());
+            assertTrue(events.indexOf(adds.get(0)) < events.indexOf(changes.get(0)));
+            for (TapAlterFieldAttributesEvent change : changes) {
+                assertTrue("TEST_DDL".equalsIgnoreCase(change.getFieldName()));
+            }
+            assertEquals("7", changes.get(0).getDefaultChange().getAfter());
+            assertNull(changes.get(1).getDefaultChange().getAfter());
+            assertEquals("42", String.valueOf(findRow(capture.rows, 82L).get("TEST_DDL")));
+            assertTrue(events.stream().anyMatch(io.tapdata.entity.event.ddl.table.TapDropFieldEvent.class::isInstance));
+            assertFalse(findRow(capture.rows, 83L).containsKey("TEST_DDL"));
         } finally {
             capture.stop();
         }
