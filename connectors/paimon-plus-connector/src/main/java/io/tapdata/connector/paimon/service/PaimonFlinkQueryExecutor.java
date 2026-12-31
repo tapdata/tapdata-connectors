@@ -32,7 +32,12 @@ final class PaimonFlinkQueryExecutor {
     Object execute(String sql, String database, PaimonStopController.CheckedSupplier<CatalogContext> context,
                    PaimonQueryLimits limits, Consumer<Object> consumer, int batchSize,
                    PaimonStopResources resources, PaimonStopController controller) throws Exception {
-        PaimonQueryHandle handle = new PaimonQueryHandle(limits, consumer);
+        return execute(sql, database, context, new PaimonQueryHandle(limits, consumer), batchSize, resources, controller);
+    }
+
+    Object execute(String sql, String database, PaimonStopController.CheckedSupplier<CatalogContext> context,
+                   PaimonQueryHandle handle, int batchSize,
+                   PaimonStopResources resources, PaimonStopController controller) throws Exception {
         PaimonStopResources.Scope scope;
         synchronized (this) {
             if (stopping) throw new CancellationException("Paimon service is stopping");
@@ -44,14 +49,15 @@ final class PaimonFlinkQueryExecutor {
             handle.register();
             Thread worker = new Thread(() -> {
                 try {
-                    run(sql, database, context, limits, batchSize, handle);
+                    handle.configureLogContext();
+                    run(sql, database, context, handle.limits, batchSize, handle);
                 } catch (Throwable error) {
                     handle.fail(error);
                 } finally {
                     handle.awaitTerminal();
                     complete(handle, scope);
                 }
-            }, "paimon-flink-query");
+            }, "paimon-flink-query-" + handle.queryId);
             worker.setContextClassLoader(getClass().getClassLoader());
             worker.setDaemon(true);
             worker.start();

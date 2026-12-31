@@ -644,7 +644,7 @@ public class PaimonConnector extends ConnectorBase {
                     : parseBatchSize(requestedBatchSize);
             if (batchSize <= 0) batchSize = 1000;
             paimonService.executeQueryBatches((String) sql, params, connectorContext.getLog(),
-                    result -> consumer.accept(new ExecuteResult<>().result(result)), batchSize);
+                    result -> consumer.accept(new ExecuteResult<>().result(result)), batchSize, connectorContext);
         } catch (Throwable throwable) {
             consumer.accept(new ExecuteResult<>().error(throwable));
         }

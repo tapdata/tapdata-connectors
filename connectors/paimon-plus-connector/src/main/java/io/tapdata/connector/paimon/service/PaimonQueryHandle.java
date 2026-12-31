@@ -1,22 +1,22 @@
 package io.tapdata.connector.paimon.service;
 
+import io.tapdata.pdk.apis.context.TapConnectorContext;
 import org.apache.flink.core.execution.JobClient;
 
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /** The command owns callbacks. The worker owns Flink resources, even after the caller returns. */
 final class PaimonQueryHandle {
-    private final PaimonQueryLimits limits;
-    private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, task -> {
-        Thread thread = new Thread(task, "paimon-query-deadline");
-        thread.setDaemon(true);
-        thread.setContextClassLoader(null);
-        return thread;
-    });
+    private static final AtomicLong QUERY_SEQUENCE = new AtomicLong();
+    final PaimonQueryLimits limits;
+    final String queryId;
+    private volatile TapConnectorContext logContext;
+    private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, this::newDeadlineThread);
     private volatile Throwable failure;
     private volatile JobClient job;
     private final java.util.Deque<PaimonStopController.CheckedRunnable> unclosed = new java.util.ArrayDeque<>();
@@ -28,8 +28,39 @@ final class PaimonQueryHandle {
     private final Consumer<Object> consumer;
 
     PaimonQueryHandle(PaimonQueryLimits limits, Consumer<Object> consumer) {
+        this(limits, consumer, null);
+    }
+
+    PaimonQueryHandle(PaimonQueryLimits limits, Consumer<Object> consumer, TapConnectorContext connectorContext) {
         this.limits = limits;
         this.consumer = consumer;
+        this.logContext = connectorContext;
+        String id = connectorContext == null ? null : connectorContext.getId();
+        queryId = (id == null || id.trim().isEmpty() ? "" : id + "-") + QUERY_SEQUENCE.incrementAndGet();
+    }
+
+    void configureLogContext() {
+        TapConnectorContext context = logContext;
+        if (context == null) return;
+        try {
+            context.configContext();
+        } catch (RuntimeException e) {
+            PaimonStopLog.offerWarn(context.getLog(), "Failed to bind Paimon query log context " + queryId, e);
+        }
+    }
+
+    private Thread newDeadlineThread(Runnable task) {
+        Thread thread = new Thread(() -> {
+            try {
+                configureLogContext();
+            } finally {
+                // The scheduler must run its worker even if the logging hook fails.
+                task.run();
+            }
+        }, "paimon-query-deadline-" + queryId);
+        thread.setDaemon(true);
+        thread.setContextClassLoader(null);
+        return thread;
     }
 
     void register() throws Exception {
@@ -165,6 +196,7 @@ final class PaimonQueryHandle {
 
     synchronized void finish() {
         finished = true;
+        logContext = null;
         timer.shutdownNow();
         notifyAll();
     }

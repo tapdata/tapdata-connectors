@@ -3088,33 +3088,41 @@ public class PaimonService implements AutoCloseable {
         options.putIfAbsent("allowFullScan", config.getQueryAllowFullScan());
         try (PaimonServiceLifecycle.Ingress ignored = enterIngress("executeQuery")) {
             PaimonQueryLimits limits = new PaimonQueryLimits(options);
-            return executeQueryAdmitted(sql, limits, log, null, 0);
+            return executeQueryAdmitted(sql, limits, log, null, 0, null);
         }
     }
 
     /** Uses the existing executeCommand callback to stream unordered rows; callback failures stop the reader. */
     public void executeQueryBatches(String sql, Map<String, Object> params, Log log,
                                     java.util.function.Consumer<Object> consumer, int batchSize) throws Exception {
+        executeQueryBatches(sql, params, log, consumer, batchSize, null);
+    }
+
+    public void executeQueryBatches(String sql, Map<String, Object> params, Log log,
+                                    java.util.function.Consumer<Object> consumer, int batchSize,
+                                    TapConnectorContext connectorContext) throws Exception {
         if (batchSize <= 0) throw new IllegalArgumentException("batchSize must be positive");
         Map<String, Object> options = new java.util.HashMap<>();
         if (params != null) options.putAll(params);
         options.putIfAbsent("allowFullScan", config.getQueryAllowFullScan());
         try (PaimonServiceLifecycle.Ingress ignored = enterIngress("executeQuery")) {
-            executeQueryAdmitted(sql, new PaimonQueryLimits(options), log, consumer, batchSize);
+            executeQueryAdmitted(sql, new PaimonQueryLimits(options), log, consumer, batchSize, connectorContext);
         }
     }
 
     private Object executeQueryAdmitted(String sql, PaimonQueryLimits limits, Log log,
-                                         java.util.function.Consumer<Object> consumer, int batchSize) throws Exception {
+                                         java.util.function.Consumer<Object> consumer, int batchSize,
+                                         TapConnectorContext connectorContext) throws Exception {
+        PaimonQueryHandle handle = new PaimonQueryHandle(limits, consumer, connectorContext);
         try {
             return queries.execute(sql, config.getDatabase(), () -> {
                 Options options = new Options();
                 options.set("warehouse", config.getFullWarehousePath());
                 configureStorage(options);
                 return CatalogContext.create(options, buildHadoopConfiguration());
-            }, limits, consumer, batchSize, stopResources, stopController);
+            }, handle, batchSize, stopResources, stopController);
         } finally {
-            log.info("Paimon executeQuery elapsedMs={}", limits.elapsedMillis());
+            log.info("Paimon executeQuery elapsedMs={} queryId={}", limits.elapsedMillis(), handle.queryId);
         }
     }
 

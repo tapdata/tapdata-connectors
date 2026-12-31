@@ -1,5 +1,6 @@
 package io.tapdata.connector.paimon.service;
 
+import io.tapdata.pdk.apis.context.TapConnectorContext;
 import org.apache.flink.api.common.JobExecutionResult;
 import org.apache.flink.core.execution.JobClient;
 import org.junit.jupiter.api.Test;
@@ -14,6 +15,51 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class PaimonQueryHandleTest {
+    @Test
+    void missingContextIdStillGetsUniqueIdsAndNoTimerWithoutDeadline() throws Exception {
+        TapConnectorContext context = mock(TapConnectorContext.class);
+        when(context.getId()).thenReturn(null, "  ");
+        PaimonQueryHandle first = new PaimonQueryHandle(new PaimonQueryLimits(Map.of()), null, context);
+        PaimonQueryHandle second = new PaimonQueryHandle(new PaimonQueryLimits(Map.of()), null, context);
+        try {
+            first.register();
+            second.register();
+            assertTrue(first.queryId.matches("[0-9]+"));
+            assertTrue(second.queryId.matches("[0-9]+"));
+            assertNotEquals(first.queryId, second.queryId);
+            verify(context, never()).configContext();
+        } finally {
+            first.finish();
+            second.finish();
+        }
+    }
+
+    @Test
+    void failingLogHookDoesNotDisableDeadlineOrRetainContextAfterFinish() throws Exception {
+        TapConnectorContext context = mock(TapConnectorContext.class);
+        when(context.getId()).thenReturn("deadline");
+        AtomicReference<Thread> deadline = new AtomicReference<>();
+        doAnswer(call -> {
+            deadline.set(Thread.currentThread());
+            throw new IllegalStateException("logging unavailable");
+        }).when(context).configContext();
+        PaimonQueryHandle handle = new PaimonQueryHandle(
+                new PaimonQueryLimits(Map.of("queryTimeoutSeconds", 1)), null, context);
+        try {
+            handle.register();
+            assertTimeoutPreemptively(java.time.Duration.ofSeconds(5),
+                    () -> assertThrows(SQLTimeoutException.class, handle::receive));
+        } finally {
+            handle.finish();
+        }
+        Thread thread = deadline.get();
+        assertEquals("paimon-query-deadline-" + handle.queryId, thread.getName());
+        thread.join(5000);
+        assertFalse(thread.isAlive());
+        handle.configureLogContext();
+        verify(context, times(1)).configContext();
+    }
+
     @Test
     void cancelsLateJobOnlyOnceAndNeverDeliversAfterCancel() throws Exception {
         AtomicReference<Runnable> hook = new AtomicReference<>();
