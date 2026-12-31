@@ -54,6 +54,17 @@ public final class PaimonDmlImageValidator {
                         false);
             } else if (event instanceof TapUpdateRecordEvent) {
                 TapUpdateRecordEvent update = (TapUpdateRecordEvent) event;
+                // C3: Validate UPDATE_BEFORE consistently with validateUpdate() so tables requiring
+                // full changelogs or cross-partition retractions never silently drop UPDATE_BEFORE.
+                validateImage(
+                        tableKey,
+                        contract,
+                        requirements,
+                        update.getBefore(),
+                        "UPDATE_BEFORE",
+                        "PAIMON_INCOMPLETE_BEFORE_IMAGE",
+                        contract.requiresFullChangelog(),
+                        false);
                 validateUpdateAfter(
                         tableKey,
                         contract,

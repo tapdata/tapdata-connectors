@@ -240,9 +240,11 @@ public final class PaimonTableWriteContextFactory {
             scope.check("publish table context");
             return context;
         } catch (Exception | Error original) {
-            Throwable failure = original instanceof IncompleteCleanupException ? original.getCause()
-                    : original instanceof Exception && fileStoreTable.bucketMode() == BucketMode.KEY_DYNAMIC
-                    ? PaimonDynamicBucketPollutedException.wrapIfPolluted(tableKey, (Exception) original) : original;
+            Throwable cause = original instanceof IncompleteCleanupException && original.getCause() != null
+                    ? original.getCause() : original;
+            Throwable failure = cause instanceof Exception && fileStoreTable.bucketMode() == BucketMode.KEY_DYNAMIC
+                    ? PaimonDynamicBucketPollutedException.wrapIfPolluted(tableKey, (Exception) cause)
+                    : cause;
             final PaimonNativeWriteAccess access = nativeWriteAccess;
             final AutoCloseable writer = writerStrategy != null ? writerStrategy : rawWriter;
             final AutoCloseable committer = tableCommitter != null ? tableCommitter
@@ -252,19 +254,30 @@ public final class PaimonTableWriteContextFactory {
                     : () -> { throw new IllegalArgumentException("Unknown committer maintenance executor"); };
             final IOManager ownedIo = ioManager;
             final List<String> ownedDirs = spillDirs;
+            // F12: 构造失败同样先受控取消并停止实际 Compaction 任务，再按 writer -> committer -> IOManager
+            // fail-closed 关闭。取消令牌在重试之间保持不变；已成功完成的步骤不会重放。
+            final Object cancelToken = new Object();
             io.tapdata.connector.paimon.service.PaimonCleanupPlan rollback =
                     new io.tapdata.connector.paimon.service.PaimonCleanupPlan()
                     .add(scope::recoverPrerequisites)
                     .add(() -> {
-                        scope.run("shutdown construction compaction", compactionLifecycle::shutdown);
+                        scope.run("cancel construction compaction", () -> compactionLifecycle.cancelForStop(cancelToken));
                         while (!compactionLifecycle.isTerminated()) {
                             scope.check("await construction compaction");
                             compactionLifecycle.awaitTermination(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50));
                         }
+                        boolean unsafe = false;
                         if (access != null) {
                             for (Throwable syncFailure : access.syncAll(scope)) {
-                                if (syncFailure != failure) { PaimonFailures.append(failure, syncFailure); }
+                                if (!compactionLifecycle.isStopCancellation(syncFailure, cancelToken)
+                                        && !PaimonCompactionExecutor.isNativeCompactionFailure(syncFailure)) {
+                                    unsafe = true;
+                                    if (syncFailure != failure) { PaimonFailures.append(failure, syncFailure); }
+                                }
                             }
+                        }
+                        if (unsafe) {
+                            throw new IllegalStateException("Bucket compaction failed during construction rollback");
                         }
                     })
                     .add(() -> { if (writer != null) { scope.run("close construction writer", writer::close); } })
@@ -275,6 +288,7 @@ public final class PaimonTableWriteContextFactory {
                                 () -> PaimonSpillDirCleaner.releaseAfterClose(ownedDirs, true, scope.controller()));
                         if (!release.complete()) { throw new IllegalStateException("Spill release incomplete", release.failure()); }
                     })
+                    .add(() -> scope.check("publish construction rollback"))
                     .add(scope::completed);
             scope.recovery(rollback::run);
             try {

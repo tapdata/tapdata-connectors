@@ -884,17 +884,34 @@ class PaimonTableWriteContextIntegrationTest {
     private static final class RawWriterStrategy implements PaimonBucketWriterStrategy {
         private final BucketMode bucketMode;
         private final StreamTableWrite writer;
+        private final boolean requiresCompactionForCommit;
         private final PaimonWriteSemanticContract semanticContract =
                 mock(PaimonWriteSemanticContract.class);
 
         private RawWriterStrategy(BucketMode bucketMode, StreamTableWrite writer) {
+            this(bucketMode, writer, false);
+        }
+
+        private RawWriterStrategy(BucketMode bucketMode, StreamTableWrite writer,
+                boolean requiresCompactionForCommit) {
             this.bucketMode = bucketMode;
             this.writer = writer;
+            this.requiresCompactionForCommit = requiresCompactionForCommit;
         }
 
         @Override
         public BucketMode bucketMode() {
             return bucketMode;
+        }
+
+        @Override
+        public boolean requiresCompactionForCommit() {
+            return requiresCompactionForCommit;
+        }
+
+        @Override
+        public boolean compactionResultPublished(long commitIdentifier) {
+            throw new UnsupportedOperationException("no table behind this strategy");
         }
 
         @Override

@@ -23,6 +23,7 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
     protected final io.tapdata.connector.paimon.service.PaimonStopResources.Scope stopScope;
     protected final String tableKey;
     protected final FileStoreTable table;
+    private final String commitUser;
     protected final StreamTableWrite delegate;
     private final PaimonWriteSemanticContract writeSemanticContract;
 
@@ -39,6 +40,7 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
         this.stopScope = context.stopScope();
         this.tableKey = context.tableKey();
         this.table = context.table();
+        this.commitUser = context.commitUser();
         this.delegate = context.writer();
         this.writeSemanticContract = context.writeSemanticContract();
         this.expectedMode = Objects.requireNonNull(expectedMode, "expectedMode");
@@ -78,6 +80,41 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
     @Override
     public final BucketMode bucketMode() {
         return expectedMode;
+    }
+
+    @Override
+    public final boolean requiresCompactionForCommit() {
+        // CoreOptions#needLookup covers deletion vectors, FIRST_ROW, lookup changelog and force-lookup:
+        // batch reads then skip level 0 (CoreOptions#batchScanSkipLevel0), and ForceUpLevel0Compaction
+        // decides on its own when level 0 is promoted. A FULL_COMPACTION changelog is likewise only
+        // produced by compaction. Append-only tables read level 0.
+        //
+        // Excluded: POSTPONE tables become readable through bucket assignment, which this connector
+        // does not run (PostponeBucketWriter#compact is a no-op); write-only tables have no local
+        // compaction (NoopCompactManager) and rely on an external compaction job.
+        return !table.primaryKeys().isEmpty()
+                && table.bucketMode() != org.apache.paimon.table.BucketMode.POSTPONE_MODE
+                && !table.coreOptions().writeOnly()
+                && (table.coreOptions().needLookup()
+                        || table.coreOptions().changelogProducer()
+                                == org.apache.paimon.CoreOptions.ChangelogProducer.FULL_COMPACTION);
+    }
+
+    @Override
+    public final boolean compactionResultPublished(long commitIdentifier) throws Exception {
+        // Paimon 1.3.2 publishes APPEND and COMPACT of one envelope as two snapshots that share the
+        // commit identifier (FileStoreCommitImpl#commit). The identifier is only unique per commit
+        // user, so a snapshot of an earlier task with the same identifier must not count.
+        java.util.Iterator<org.apache.paimon.Snapshot> snapshots = table.snapshotManager().snapshots();
+        while (snapshots.hasNext()) {
+            org.apache.paimon.Snapshot snapshot = snapshots.next();
+            if (snapshot.commitIdentifier() == commitIdentifier
+                    && snapshot.commitKind() == org.apache.paimon.Snapshot.CommitKind.COMPACT
+                    && commitUser.equals(snapshot.commitUser())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -135,7 +172,7 @@ public abstract class AbstractPaimonBucketWriterStrategy implements PaimonBucket
     }
 
     @Override
-    public final void close() throws Exception {
+    public final synchronized void close() throws Exception {
         if (modeClosed && delegateClosed) {
             return;
         }

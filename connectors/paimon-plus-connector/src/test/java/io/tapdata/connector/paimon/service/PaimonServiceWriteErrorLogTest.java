@@ -467,6 +467,16 @@ class PaimonServiceWriteErrorLogTest {
         }
 
         @Override
+        public boolean requiresCompactionForCommit() {
+            return false;
+        }
+
+        @Override
+        public boolean compactionResultPublished(long commitIdentifier) {
+            throw new UnsupportedOperationException("no compaction in this strategy");
+        }
+
+        @Override
         public void write(InternalRow row) {
             int current = writeCount.incrementAndGet();
             failedRow.set((GenericRow) row);

@@ -7,6 +7,11 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.data.BinaryRow;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
@@ -84,6 +89,79 @@ class PaimonTableWriteContextTest {
         verify(fixture.committer).commit(7L, messages);
         verify(fixture.committer, never()).filterAndCommit(anyMap());
         assertFalse(fixture.context.hasPendingCommit());
+    }
+
+    @Test
+    void aCompactResultMustBeProvenPublishedBeforeItsEnvelopeIsConfirmed() throws Exception {
+        // Paimon 1.3.2 publishes APPEND and COMPACT of one envelope as two snapshots. If COMPACT
+        // fails after APPEND, filterAndCommit drops the whole envelope because the identifier of
+        // the latest commit-user snapshot already equals it, and reports success.
+        for (boolean published : new boolean[] {false, true}) {
+            Fixture fixture = new Fixture(7L);
+            when(fixture.strategy.requiresCompactionForCommit()).thenReturn(true);
+            CommitMessage message = new CommitMessageImpl(BinaryRow.EMPTY_ROW, 0, 1,
+                    DataIncrement.emptyIncrement(),
+                    new CompactIncrement(Collections.emptyList(),
+                            Collections.singletonList(mock(DataFileMeta.class)), Collections.emptyList()));
+            when(fixture.strategy.prepareCommit(7L)).thenReturn(Collections.singletonList(message));
+            doThrow(new RuntimeException("COMPACT snapshot publication failed after APPEND"))
+                    .when(fixture.committer).commit(eq(7L), anyList());
+            when(fixture.committer.filterAndCommit(anyMap())).thenReturn(1);
+            when(fixture.strategy.compactionResultPublished(7L)).thenReturn(published);
+
+            if (published) {
+                assertEquals(7L, fixture.context.commit());
+                assertFalse(fixture.context.hasPendingCommit());
+            } else {
+                IllegalStateException rejected = assertThrows(IllegalStateException.class, fixture.context::commit);
+                assertTrue(rejected.getMessage().contains("COMPACT"), rejected.getMessage());
+                assertTrue(fixture.context.hasPendingCommit(), "the envelope stays pending");
+            }
+        }
+    }
+
+    @Test
+    void aStopBusinessCommitConfirmedOnlyThroughRetryStillOwesTheFinalCompaction() throws Exception {
+        Fixture fixture = new Fixture(7L);
+        when(fixture.strategy.requiresCompactionForCommit()).thenReturn(true);
+        CommitMessage message = new CommitMessageImpl(BinaryRow.EMPTY_ROW, 0, 1,
+                DataIncrement.emptyIncrement(),
+                new CompactIncrement(Collections.emptyList(),
+                        Collections.singletonList(mock(DataFileMeta.class)), Collections.emptyList()));
+        when(fixture.strategy.prepareFinalCommit(7L)).thenReturn(Collections.singletonList(message));
+        doThrow(new RuntimeException("direct commit outcome unknown")).when(fixture.committer).commit(eq(7L), anyList());
+        when(fixture.committer.filterAndCommit(anyMap())).thenReturn(1);
+        when(fixture.strategy.compactionResultPublished(7L))
+                .thenThrow(new java.io.IOException("snapshot listing failed"))
+                .thenReturn(true);
+
+        assertThrows(java.io.IOException.class, fixture.context::commitForStop);
+        assertTrue(fixture.context.hasPendingCommit());
+        assertTrue(fixture.context.needsFinalCompaction(), "the obligation must survive a failed confirmation");
+
+        // The service retries the pending envelope on its own path.
+        fixture.context.retryPendingCommit();
+        assertFalse(fixture.context.hasPendingCommit());
+        assertTrue(fixture.context.needsFinalCompaction(), "a business commit confirmed by retry still owes its compaction");
+
+        when(fixture.strategy.prepareFinalCommit(8L)).thenReturn(Collections.emptyList());
+        fixture.context.commitFinalCompaction();
+        assertFalse(fixture.context.needsFinalCompaction());
+    }
+
+    @Test
+    void aTableThatDependsOnCompactionOwesAFinalCompactionAfterEachBusinessCommit() throws Exception {
+        Fixture fixture = new Fixture(7L);
+        when(fixture.strategy.requiresCompactionForCommit()).thenReturn(true);
+        when(fixture.strategy.prepareCommit(7L)).thenReturn(Collections.emptyList());
+        assertFalse(fixture.context.needsFinalCompaction());
+
+        fixture.context.commit();
+
+        assertTrue(fixture.context.needsFinalCompaction());
+        when(fixture.strategy.prepareFinalCommit(8L)).thenReturn(Collections.emptyList());
+        fixture.context.commitFinalCompaction();
+        assertFalse(fixture.context.needsFinalCompaction());
     }
 
     @Test

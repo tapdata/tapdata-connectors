@@ -3,8 +3,6 @@ package io.tapdata.connector.paimon.write;
 import io.tapdata.connector.paimon.service.PaimonStopResources;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.operation.FileStoreWrite;
-import org.apache.paimon.table.sink.CommitMessage;
-import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.utils.RecordWriter;
@@ -65,22 +63,21 @@ public final class PaimonNativeWriteAccess {
         return errors;
     }
 
-    public static boolean hasFinalCompaction(List<CommitMessage> messages) {
-        boolean nonEmpty = false;
-        for (CommitMessage message : messages) {
-            if (!(message instanceof CommitMessageImpl)) {
-                throw new IllegalArgumentException("Paimon message type drift: expected CommitMessageImpl");
-            }
-            // CommitMessage 接口没有 increment/isEmpty；DataIncrement.isEmpty 包含 data、
-            // changelog、index 的全部集合。最终 STOP 不能把未确认业务误当作 Compaction 提交。
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/table/sink/CommitMessageImpl.java#L79
-            // https://github.com/apache/paimon/blob/c05f7d1f1b1e5d37e64edab0f2978124d90b64f7/paimon-core/src/main/java/org/apache/paimon/io/DataIncrement.java#L83
-            CommitMessageImpl nativeMessage = (CommitMessageImpl) message;
-            if (!nativeMessage.newFilesIncrement().isEmpty()) {
-                throw new IllegalStateException("Final Paimon Compaction contains unconfirmed business data");
-            }
-            nonEmpty |= !nativeMessage.isEmpty();
+    /** Triggers a full compaction on every open bucket writer; prepareFinalCommit then waits for it. */
+    public void forceFullCompaction() throws Exception {
+        if (write == null) { return; }
+        List<org.apache.paimon.data.BinaryRow> partitions = new ArrayList<>();
+        for (org.apache.paimon.data.BinaryRow partition : write.writers().keySet()) {
+            partitions.add(partition.copy());
         }
-        return nonEmpty;
+        List<Map.Entry<org.apache.paimon.data.BinaryRow, Integer>> buckets = new ArrayList<>();
+        for (org.apache.paimon.data.BinaryRow partition : partitions) {
+            for (Integer bucket : write.writers().get(partition).keySet()) {
+                buckets.add(new java.util.AbstractMap.SimpleImmutableEntry<>(partition, bucket));
+            }
+        }
+        for (Map.Entry<org.apache.paimon.data.BinaryRow, Integer> bucket : buckets) {
+            write.compact(bucket.getKey(), bucket.getValue(), true);
+        }
     }
 }
