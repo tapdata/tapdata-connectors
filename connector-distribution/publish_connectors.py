@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BATCH_SIZE = 10
 ATTEMPTS = 3
-REQUEST_TOTAL_TIMEOUT = 600
+REQUEST_TOTAL_TIMEOUT = 3600
 PROGRESS_INTERVAL = 10
 VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}

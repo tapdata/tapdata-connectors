@@ -12,7 +12,7 @@ are removed on success or failure without altering the source checkout.
 
 Every Nexus request logs its target name, method, artifact path, completion time,
 and retries. Downloads report byte progress every ten seconds while data arrives.
-Requests have a ten-minute wall-clock limit covering connection setup, transfer,
+Requests have a one-hour wall-clock limit covering connection setup, transfer,
 and all retries, in addition to socket inactivity timeouts. This uses POSIX timers
 in the publisher's main thread on the Linux CI runner; continuously trickling
 responses cannot extend the deadline. Upload steps default to 120 minutes and final inventory verification/BOM
