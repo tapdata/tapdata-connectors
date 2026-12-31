@@ -476,7 +476,12 @@ public class DorisConnector extends CommonDbConnector {
             tapLogger.info("Field ddl handler: {}", sqlList);
             jdbcContext.batchExecute(sqlList);
         } catch (SQLException e) {
-            if (e.getErrorCode() == 1105 && e.getMessage().contains("Nothing is changed")) {
+            if (e.getErrorCode() == 1105 && e.getMessage() != null && e.getMessage().contains("Nothing is changed")) {
+                if (tapFieldBaseEvent instanceof TapAlterFieldAttributesEvent
+                        && ((TapAlterFieldAttributesEvent) tapFieldBaseEvent).getDefaultChange() != null) {
+                    throw new SQLException("Doris did not apply the requested column default. Check schema change support for this version.",
+                            e.getSQLState(), e.getErrorCode(), e);
+                }
                 return;
             }
             exceptionCollector.collectWritePrivileges("execute sqls: " + TapSimplify.toJson(sqlList), Collections.emptyList(), e);
