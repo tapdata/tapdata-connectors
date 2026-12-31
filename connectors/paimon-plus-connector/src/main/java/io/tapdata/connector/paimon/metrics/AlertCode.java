@@ -1,0 +1,14 @@
+package io.tapdata.connector.paimon.metrics;
+
+public enum AlertCode {
+    BUFFER_PREEMPT_SURGE,
+    BUFFER_HIGH_WATERMARK,
+    COMMIT_RETRY,
+    SLOW_COMMIT,
+    COMMIT_FAILED,
+    LEVEL0_BACKLOG,
+    COMPACTION_QUEUE_BACKLOG,
+    SLOW_COMPACTION,
+    COMPACTION_FAILED,
+    COMPACTION_DISCARDED_ON_STOP
+}
