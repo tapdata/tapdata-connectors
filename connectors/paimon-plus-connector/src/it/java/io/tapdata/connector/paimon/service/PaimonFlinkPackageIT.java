@@ -8,6 +8,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.*;
 import java.util.*;
+import java.util.jar.Attributes;
 import java.util.jar.JarFile;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -18,8 +19,20 @@ class PaimonFlinkPackageIT {
 
     @Test
     void shadedPluginOwnsPlannerServicesAndExecutesAQuery() throws Exception {
-        Path path = Paths.get(System.getProperty("connector.jar"));
+        Path marker = Paths.get(System.getProperty("connector.it.jar.file"));
+        assertTrue(Files.isRegularFile(marker), "Run Maven package before Failsafe. Missing " + marker);
+        String fileName = Files.readString(marker).trim();
+        assertTrue(fileName.endsWith(".jar") && fileName.equals(Paths.get(fileName).getFileName().toString()),
+                "Expected a single shaded JAR file name in " + marker);
+        Path path = marker.resolveSibling(fileName);
+        assertTrue(Files.isRegularFile(path), "Missing packaged connector " + path);
         try (JarFile jar = new JarFile(path.toFile())) {
+            assertNotNull(jar.getManifest(), "Missing connector manifest");
+            Attributes attributes = jar.getManifest().getMainAttributes();
+            assertEquals(System.getProperty("connector.it.artifactId"), attributes.getValue("Implementation-Title"));
+            assertEquals(System.getProperty("connector.it.version"), attributes.getValue("Implementation-Version"));
+            assertEquals(System.getProperty("connector.it.revision"), attributes.getValue("Git-Commit-Id"),
+                    "Rebuild the connector after changing revisions");
             for (String name : List.of("org/apache/paimon/utils/HintFileUtils.class","org/apache/paimon/utils/ThreadUtils.class",
                     "org/apache/flink/sql/parser/impl/FlinkSqlParserImpl.class", "META-INF/services/org.apache.flink.table.factories.Factory",
                     "META-INF/services/org.apache.flink.core.execution.PipelineExecutorFactory")) {

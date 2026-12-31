@@ -19,6 +19,7 @@
         <java.version>8</java.version>
         <flink.version>1.19.2</flink.version>
         <paimon.version>1.3.2</paimon.version>
+        <connector.it.jar.file>${project.build.directory}/paimon-it-jar.txt</connector.it.jar.file>
         <pdk-error-code.version>2.12-SNAPSHOT</pdk-error-code.version>
         <!-- Must stay aligned with the RocksDB JNI supplied by Tapdata Engine. -->
         <tapdata.rocksdb.version>7.3.1</tapdata.rocksdb.version>
@@ -294,6 +295,23 @@
                 </executions>
 
             </plugin>
+            <!-- CI invokes Failsafe in a second Maven process with a different build timestamp. -->
+            <plugin>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>1.8</version>
+                <executions>
+                    <execution>
+                        <id>record-shaded-jar-for-it</id>
+                        <phase>package</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <echo file="${connector.it.jar.file}" encoding="UTF-8">${connector.file.name}.jar</echo>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>pl.project13.maven</groupId>
                 <artifactId>git-commit-id-plugin</artifactId>
@@ -447,7 +465,10 @@
                         <configuration>
                             <argLine>@{argLine} ${query.test.args}</argLine>
                             <systemPropertyVariables>
-                                <connector.jar>${project.build.directory}/${connector.file.name}.jar</connector.jar>
+                                <connector.it.jar.file>${connector.it.jar.file}</connector.it.jar.file>
+                                <connector.it.artifactId>${project.artifactId}</connector.it.artifactId>
+                                <connector.it.version>${project.version}</connector.it.version>
+                                <connector.it.revision>${git.commit.id}</connector.it.revision>
                             </systemPropertyVariables>
                         </configuration>
                         <executions>
