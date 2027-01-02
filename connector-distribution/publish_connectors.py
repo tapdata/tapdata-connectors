@@ -3,6 +3,8 @@
 
 import argparse
 import base64
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
 import hashlib
 import io
 import signal
@@ -252,9 +254,19 @@ def put_immutable(repo, url, content):
             headers = request(repo, url, method="HEAD")
             if headers is None:
                 return None
-            digest = nexus_sha256(headers)
+            size = headers.get("Content-Length")
+            if size is not None and int(size) != len(content):
+                return False
+            digest = nexus_sha256(headers) or asset_sha256(repo, url, headers)
             if digest:
                 return digest == hashlib.sha256(content).hexdigest()
+            print(f"Verify {repo['name']} JAR by readback (no server SHA-256): "
+                  f"{urllib.parse.urlsplit(url).path}", flush=True)
+            with tempfile.TemporaryDirectory() as directory:
+                copy = Path(directory) / "verify.jar"
+                if request(repo, url, destination=copy) is None:
+                    return None
+                return file_sha256(copy) == hashlib.sha256(content).hexdigest()
         existing = nexus_read(url, repo)
         return None if existing is None else existing == content
 
@@ -308,6 +320,56 @@ def sidecar_digest(repo, url):
 def nexus_sha256(headers):
     digest = headers.get("X-Checksum-Sha256", "").strip().lower()
     return digest if re.fullmatch(r"[0-9a-f]{64}", digest) else None
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def asset_sha256(repo, url, headers):
+    """Use the pinned Nexus 3 index only for an exact, unambiguous asset."""
+    if not repo.get("connect_ip") or headers.get("X-Maven-Backend", "").lower() == "reposilite":
+        return None
+    base = urllib.parse.urlsplit(repo["url"])
+    match = re.fullmatch(r"(.*/)?repository/([^/]+)/", base.path)
+    size = headers.get("Content-Length")
+    if not match or not size or not url.startswith(repo["url"]):
+        return None
+    path = url[len(repo["url"]):]
+    parts = path.split("/")
+    if len(parts) < 4:
+        return None
+    repository = match[2]
+    query = urllib.parse.urlencode({"repository": repository, "maven.groupId": ".".join(parts[:-3]),
+                                    "maven.artifactId": parts[-3], "version": parts[-2],
+                                    "maven.extension": "jar"})
+    endpoint = base._replace(path=(match[1] or "/") + "service/rest/v1/search/assets",
+                             query=query).geturl()
+    try:
+        payload = json.loads(request(repo, endpoint) or b"{}")
+    except (ValueError, RuntimeError, OSError, http.client.HTTPException) as exc:
+        if isinstance(exc, RequestDeadlineExceeded):
+            raise
+        print(f"::warning::Asset lookup unavailable in {repo['name']} ({type(exc).__name__})")
+        return None
+    if not isinstance(payload, dict) or payload.get("continuationToken"):
+        return None
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return None
+    hits = [a for a in items if isinstance(a, dict) and a.get("repository") == repository
+            and a.get("path") in (path, "/" + path) and a.get("fileSize") == int(size)]
+    if len(hits) != 1 or not isinstance(hits[0].get("checksum"), dict):
+        return None
+    digest = hits[0]["checksum"].get("sha256")
+    if isinstance(digest, str) and re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        print(f"Verified asset metadata in {repo['name']}: {path}", flush=True)
+        return digest.lower()
+    return None
 
 
 def jar_exists(repo, url):
@@ -773,7 +835,8 @@ def sync_connector(item, targets, temp, *, jar=None):
         headers = request(repo, urls[name], method="HEAD")
         if headers is None:
             continue
-        digest = nexus_sha256(headers) or sidecar_digest(repo, urls[name])
+        digest = (nexus_sha256(headers) or sidecar_digest(repo, urls[name])
+                  or asset_sha256(repo, urls[name], headers))
         if digest is not None:
             sidecars[name] = digest
             continue
@@ -784,7 +847,7 @@ def sync_connector(item, targets, temp, *, jar=None):
     canonical = None
     digest = None
     if present:
-        digests = {name: hashlib.sha256(path.read_bytes()).hexdigest()
+        digests = {name: file_sha256(path)
                    for name, path in existing.items()}
         digests.update(sidecars)
         if len(set(digests.values())) > 1:
@@ -799,19 +862,19 @@ def sync_connector(item, targets, temp, *, jar=None):
                         digests.pop(name, None)
                         continue
                     existing[name] = path
-                digests[name] = hashlib.sha256(existing[name].read_bytes()).hexdigest()
+                digests[name] = file_sha256(existing[name])
             if len({digests[name] for name in present}) > 1:
                 raise RuntimeError(f"Immutable JAR differs between Nexus environments: {item['artifactId']}")
         if present:
             digest = digests[next(iter(present))]
-            if jar and hashlib.sha256(jar.read_bytes()).hexdigest() != digest:
+            if jar and file_sha256(jar) != digest:
                 print(f"::warning::SHA-256 mismatch for {item['artifactId']}:{item['version']}; "
                       "reusing Nexus bytes in both environments.")
     if digest is None:
         if jar is None:
             return None
         canonical = jar
-        digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+        digest = file_sha256(jar)
 
     def ensure_canonical_bytes():
         nonlocal canonical
@@ -828,7 +891,7 @@ def sync_connector(item, targets, temp, *, jar=None):
                     if path is None:
                         continue
                     existing[name] = path
-                    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                    if file_sha256(path) != digest:
                         raise RuntimeError(
                             f"Immutable JAR differs between Nexus environments: {item['artifactId']}")
                     canonical = path
@@ -921,7 +984,25 @@ def update_bom_metadata(repo, version):
         raise RuntimeError(f"BOM metadata update failed in {repo['name']}")
 
 
-def publish_plan(plan, targets, temp, artifacts_path, scripts_dir, *, batch_index=None, finalize=False):
+def sync_batch_item(item, targets, temp, artifacts_path, finalize):
+    jar = None
+    if not finalize:
+        target = artifacts_path / item["artifactId"]
+        jars = [p for p in target.glob("*.jar")
+                if not p.name.startswith("original-")
+                and not p.name.endswith(("-sources.jar", "-javadoc.jar"))]
+        if len(jars) > 1:
+            raise RuntimeError(f"expected one shaded JAR in {target}, found {len(jars)}")
+        jar = jars[0] if jars else None
+    record = sync_connector(item, targets, temp, jar=jar)
+    if record is None:
+        if finalize:
+            raise RuntimeError(f"release missing before BOM publication: {item['artifactId']}")
+        raise RuntimeError(f"expected one shaded JAR in {target}, found 0")
+    return record
+
+
+def publish_plan(plan, targets, temp, artifacts_path, scripts_dir, *, batch_index=None, finalize=False, workers=1):
     items = plan["items"]
     seen = set()
     for item in items:
@@ -941,26 +1022,16 @@ def publish_plan(plan, targets, temp, artifacts_path, scripts_dir, *, batch_inde
     for start in range(0, len(selected), BATCH_SIZE):
         batch = selected[start:start + BATCH_SIZE]
         print(f"Batch {start // BATCH_SIZE + 1}: {len(batch)} connector(s)", flush=True)
-        pending = []
-        for item in batch:
-            record = sync_connector(item, targets, temp)
-            if record is None:
-                pending.append(item)
-            else:
-                inventory["releases"].append(record)
-        if pending:
-            # Expect pre-built artifacts from the credential-free build phase
-            for item in pending:
-                # Look for JARs in the artifacts directory instead of ROOT
-                artifact_target = artifacts_path / item["artifactId"]
-                jars = [p for p in artifact_target.glob("*.jar")
-                        if not p.name.startswith("original-")
-                        and not p.name.endswith(("-sources.jar", "-javadoc.jar"))]
-                if finalize:
-                    raise RuntimeError(f"release missing before BOM publication: {item['artifactId']}")
-                if len(jars) != 1:
-                    raise RuntimeError(f"expected one shaded JAR in {artifact_target}, found {len(jars)}")
-                inventory["releases"].append(sync_connector(item, targets, temp, jar=jars[0]))
+        if workers == 2 and batch_index is not None and not finalize and len(batch) > 1:
+            # Each process needs its own main thread for the SIGALRM deadline.
+            with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn")) as pool:
+                jobs = [pool.submit(sync_batch_item, item, targets, temp, artifacts_path, False)
+                        for item in batch]
+                for job in jobs:
+                    inventory["releases"].append(job.result())
+        else:
+            for item in batch:
+                inventory["releases"].append(sync_batch_item(item, targets, temp, artifacts_path, finalize))
     if batch_index is not None:
         return
     for item in items:
@@ -1030,7 +1101,7 @@ def prepare_batch(plan_path, batch_index, output):
 
 
 def upload_artifacts(source_dir=".", artifacts_dir="build-output", scripts_dir=None,
-                     *, plan_path="release_plan.json", batch_index=None, finalize=False):
+                     *, plan_path="release_plan.json", batch_index=None, finalize=False, workers=1):
     """Upload in a fresh runner; only trusted scripts execute with credentials."""
     global ROOT
     ROOT = Path(source_dir).resolve()
@@ -1047,7 +1118,7 @@ def upload_artifacts(source_dir=".", artifacts_dir="build-output", scripts_dir=N
         ROOT = checkout
         try:
             publish_plan(plan, targets, temp, artifacts_path, scripts_dir,
-                         batch_index=batch_index, finalize=finalize)
+                         batch_index=batch_index, finalize=finalize, workers=workers)
         finally:
             ROOT = original_root
             run(["git", "worktree", "remove", "--force", str(checkout)], cwd=ROOT)
@@ -1060,6 +1131,7 @@ def cli():
     parser.add_argument("--plan", default="release_plan.json")
     parser.add_argument("--artifacts", default="build-output")
     parser.add_argument("--batch", type=int)
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
     parser.add_argument("--output", default="build-request.json")
     args = parser.parse_args()
     if args.mode == "validate-config":
@@ -1079,7 +1151,7 @@ def cli():
         prepare_batch(args.plan, args.batch, args.output)
     else:
         upload_artifacts(args.source, args.artifacts, plan_path=args.plan,
-                         batch_index=args.batch, finalize=args.mode == "finalize")
+                         batch_index=args.batch, finalize=args.mode == "finalize", workers=args.workers)
 
 
 if __name__ == "__main__":

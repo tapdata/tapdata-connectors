@@ -213,7 +213,7 @@ jobs:
           done
 
       - name: Upload each local batch directly to both Nexus installations
-        timeout-minutes: ${{ fromJSON(vars.CONNECTOR_UPLOAD_TIMEOUT_MINUTES || '120') }}
+        timeout-minutes: ${{ fromJSON(vars.CONNECTOR_UPLOAD_TIMEOUT_MINUTES || '300') }}
         if: steps.plan.outputs.batches != '[]'
         env:
           BATCHES: ${{ steps.plan.outputs.batches }}
@@ -229,7 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           for batch in $(python3 -I -c 'import json, os; print(" ".join(map(str, json.loads(os.environ["BATCHES"]))))'); do
-            python3 -I scripts/connector-distribution/publish_connectors.py upload \
+            python3 -I scripts/connector-distribution/publish_connectors.py upload --workers 2 \
               --source source --plan release_plan.json --batch "$batch" \
               --artifacts "build-output/batch-${batch}"
           done

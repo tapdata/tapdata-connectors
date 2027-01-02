@@ -195,7 +195,7 @@ class PublishingTests(unittest.TestCase):
             target.mkdir(exist_ok=True)
             (target / 'connector.jar').write_bytes(f'build-{len(self.builds)}-{name}'.encode())
 
-    def publish(self):
+    def publish(self, workers=1):
         plan_file = Path(self.temp.name) / 'release_plan.json'
         artifacts = Path(self.temp.name) / 'artifacts'
         with patch.object(publisher, 'repositories', return_value=self.targets), \
@@ -210,7 +210,7 @@ class PublishingTests(unittest.TestCase):
                 publisher.prepare_batch(plan_file, index, request)
                 shutil.rmtree(artifacts, ignore_errors=True)
                 builder.build(request, self.root, artifacts)
-                publisher.upload_artifacts(self.root, artifacts, plan_path=plan_file, batch_index=index)
+                publisher.upload_artifacts(self.root, artifacts, plan_path=plan_file, batch_index=index, workers=workers)
             publisher.upload_artifacts(self.root, artifacts, plan_path=plan_file, finalize=True)
 
     def assert_replicated(self):
@@ -404,6 +404,48 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual([item['artifactId'] for item in json.loads(output.read_text())['items']], ['c01'])
         self.assertEqual([len(n.heads) for n in self.nexuses], [2, 1])
         self.assertFalse(any(n.gets for n in self.nexuses))
+
+    def test_parallel_batch_upload_and_serial_finalize(self):
+        self.seed(3)
+        self.publish(workers=2)
+        self.assert_replicated()
+        for nexus in self.nexuses:
+            self.assertEqual(len([p for p in nexus.puts if p.endswith('.jar')]), 3)
+            self.assertIsNotNone(publisher.latest_bom(nexus.repo))
+
+    def test_pinned_asset_search_requires_exact_unique_match(self):
+        repo = dict(self.targets[0], connect_ip='127.0.0.1')
+        path = "io/tapdata/c00/2.12.0/c00-2.12.0.jar"
+        url = repo['url'] + path
+        digest = hashlib.sha256(b'jar').hexdigest()
+        asset = dict(path='/' + path, repository='releases', fileSize=3, checksum={'sha256': digest})
+        headers = {'Content-Length': '3'}
+        with patch.object(publisher, 'request') as request:
+            request.return_value = json.dumps({'items': [asset]}).encode()
+            self.assertEqual(publisher.asset_sha256(repo, url, headers), digest)
+            self.assertEqual(request.call_args.args[0], repo)
+            self.assertIn('/service/rest/v1/search/assets?repository=releases&', request.call_args.args[1])
+            for items in ([], [asset, asset], [dict(asset, fileSize=30)], [dict(asset, path='wrong')],
+                          [dict(asset, repository='other')], [dict(asset, checksum={'sha256': 'abc'})]):
+                request.return_value = json.dumps({'items': items}).encode()
+                self.assertIsNone(publisher.asset_sha256(repo, url, headers))
+            request.return_value = b"not JSON"
+            self.assertIsNone(publisher.asset_sha256(repo, url, headers))
+            request.reset_mock()
+            self.assertIsNone(publisher.asset_sha256(repo, url, {**headers, 'X-Maven-Backend': 'reposilite'}))
+            request.assert_not_called()
+
+    def test_pinned_upload_uses_server_digest_and_rejects_mismatch(self):
+        repo = dict(self.targets[0], connect_ip='127.0.0.1')
+        url = repo['url'] + 'io/tapdata/c00/2.12.0/c00-2.12.0.jar'
+        with patch.object(publisher, 'request', side_effect=[None, b'', {'Content-Length': '3'}]) as request, \
+             patch.object(publisher, 'asset_sha256', return_value=hashlib.sha256(b'jar').hexdigest()):
+            publisher.put_immutable(repo, url, b'jar')
+            self.assertEqual(request.call_count, 3)
+        with patch.object(publisher, 'request', return_value={'Content-Length': '3'}), \
+             patch.object(publisher, 'asset_sha256', return_value='0' * 64):
+            with self.assertRaisesRegex(RuntimeError, 'Immutable file differs'):
+                publisher.put_immutable(repo, url, b'jar')
 
     def test_jar_upload_checks_nexus_digest_before_downloading(self):
         nexus = self.nexuses[0]
