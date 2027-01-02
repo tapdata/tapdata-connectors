@@ -176,16 +176,28 @@ ARRAY/MAP/ROW/MULTISET/VARIANT 目标列会被拒绝。复杂 CDC 值必须以 J
 
 ## 自定义 SQL 查询校验（executeCommand）
 
-`executeCommand` 的 `executeQuery` 命令支持以下单表只读子集，复用 Paimon Core 和 JSqlParser，不引入 Flink、Spark 或其他 SQL 引擎：
+查询在连接器内以 Flink SQL 批模式运行。每次查询使用独立的 Catalog，在当前库中读取一张表，读表与限制检查的并行度均为 1。无需外部 Flink 集群。
+
+投影支持四则运算、`UPPER`、`COALESCE` 和 `CASE WHEN`。以下示例按地区汇总已付款金额。`SUM` 和 `AVG` 接受数值列及数值型条件表达式，忽略 NULL，精确累加后只在计算均值时使用 DECIMAL128 舍入。
+
+```sql
+SELECT region,
+       SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) AS paid_amount
+FROM orders
+GROUP BY region
+ORDER BY paid_amount DESC
+```
+
+`executeCommand` 的 `executeQuery` 命令支持以下单表只读子集：
 
 - `SELECT *`、普通列投影、列别名。
-- `COUNT(*)`、`COUNT(1)`、`COUNT(col)`、`SUM`、`MIN`、`MAX`、`AVG`；不支持 DISTINCT 聚合。`SUM/AVG` 只接受数值列，DECIMAL 全程使用 BigDecimal；AVG 按 DECIMAL128 精度舍入。空输入的 COUNT 为 0，其余聚合为 NULL；分组查询的空输入返回空结果集。
+- `COUNT(*)`、`COUNT(1)`、`COUNT(col)`、`SUM`、`MIN`、`MAX`、`AVG`；不支持 DISTINCT 聚合。DECIMAL 全程使用 BigDecimal；AVG 按 DECIMAL128 精度舍入。空输入的 COUNT 为 0，其余聚合为 NULL；分组查询的空输入返回空结果集。
 - 多列 `GROUP BY`，以及 `CAST(timestamp_column AS DATE)` 日期投影、分组。日期转换仅接受 DATE 或无时区 TIMESTAMP，不隐式选择时区。
 - 按已选择的表达式、别名、列序号 `ORDER BY`，支持 ASC/DESC、NULLS FIRST/LAST；默认 ASC 时 NULL 在前、DESC 时 NULL 在后。排序需要把结果行缓存在内存中，受 `maxBufferedRows` 限制：超过限制整次失败，不会返回截断或未排序的结果。
-- 原有 WHERE 子集：列与常量比较、BETWEEN、IN、IS NULL、有限的 LIKE、AND/OR/NOT。整型列只接受列范围内的整数字面量；小数或超范围字面量会以 `literal ... is not representable as ...` 明确报错，不会被静默截断，也不会被误报为语法错误。WHERE 下推至 Paimon，并由 reader 精确执行；读取投影保留 SELECT、GROUP BY、WHERE 所需的列。
+- 原有 WHERE 子集：列与常量比较、BETWEEN、IN、IS NULL、有限的 LIKE、AND/OR/NOT。整型列只接受列范围内的整数字面量；小数或超范围字面量会以 `literal ... is not representable as ...` 明确报错，不会被静默截断，也不会被误报为语法错误。Flink 将可下推条件交给 Paimon，并执行剩余过滤；读取投影保留 SELECT、GROUP BY、WHERE 所需的列。
 - 支持数字常量之间的比较，例如 `WHERE 1=1`、`WHERE 1=0`，以及与列条件的 AND/OR/NOT 组合。常量条件不计作分区列或前导主键过滤，显式禁止全表扫描时仍需提供键过滤条件。
 
-不支持 JOIN、通用子查询、WITH、UNION、HAVING、窗口函数、通用算术表达式、分页、表别名或带数据库/schema 前缀的表名。不支持的语法明确报错，不会静默忽略。历史 `COUNT(1) FROM (SELECT * ...)` 计数包装继续支持，历史直接 COUNT(1) 和计数包装仍返回 Long；其他查询返回 `List<Map<String,Object>>`，建议为所有表达式指定唯一别名。
+不支持 JOIN、通用子查询、WITH、UNION、HAVING、窗口函数、任意函数、分页、表别名或带数据库/schema 前缀的表名。不支持的语法明确报错，不会静默忽略。历史 `COUNT(1) FROM (SELECT * ...)` 计数包装继续支持，历史直接 COUNT(1) 和计数包装仍返回 Long；其他查询返回 `List<Map<String,Object>>`，建议为所有表达式指定唯一别名。
 
 客户示例可写成以下形式；SQL Server 源端也使用相同的四个别名，避免两种驱动对未命名表达式返回不同字段名：
 
@@ -212,15 +224,15 @@ ORDER BY CAST(CreationTime AS DATE)
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `queryTimeoutSeconds` | 0 | 整数秒，范围 0..2147483647（与 JDBC 上界一致）；省略或 0 不设超时，正值在 catalog/规划/批次/行/排序/结果阶段检查协作式截止时间 |
-| `maxScanRows` | 10000000 | 最多处理 N 行，若 reader 还有下一行则命令失败；**不是底层文件物理扫描行数** |
+| `maxScanRows` | 10000000 | 最多处理 N 行，在 WHERE 后、聚合前检查，第 N+1 行触发失败；**不是底层文件物理扫描行数** |
 | `maxGroups` | 100000 | 最大聚合分组数，按组保存状态，不缓存全部明细行 |
 | `maxResultRows` | 默认不设校验行数上限 | 最大结果行数；失败时应丢弃已收到的批次 |
 | `maxBufferedRows` | 100000 | 带 `ORDER BY` 的查询必须缓存全部结果行后才能排序，缓存超过 N 行整次失败；带 `ORDER BY` 的聚合查询也会按组缓存一行并受此限制；无排序投影按 `batchSize` 流式返回，不受此限制 |
 | `allowFullScan` | 连接配置，默认 true | 布尔值或 `"true"`/`"false"` 字符串；是否允许没有上述键过滤的查询 |
 
-行数与分组数参数必须是范围内的正整数；超时接受 0 到 2147483647 的整数秒（JDBC 参数兼容上界，0 明确表示关闭，不必填写大数模拟无限制）。负数、小数、溢出值均拒绝。任一限制触发，整次命令失败，调用方应丢弃已收到的批次。reader 和 batch 在异常路径也会释放。日志记录计划 splits 数、投影列数、reader 交付行数、有效行数、分组数和耗时。
+行数与分组数参数必须是范围内的正整数；超时接受 0 到 2147483647 的整数秒（JDBC 参数兼容上界，0 明确表示关闭，不必填写大数模拟无限制）。负数、小数、溢出值均拒绝。任一限制触发，整次命令失败，调用方应丢弃已收到的批次。无排序的历史 `SELECT *` 及直接或包装的 `COUNT(1)` 默认不设扫描上限，显式上限仍生效。
 
-存在键过滤只表示可能裁剪，不保证实际裁剪。非键过滤、宽范围过滤仍可能读取大量文件；聚合成本取决于过滤后行数和分组数。行数、分组数限制不等于精确的内存字节上限。超时不能强制中断已阻塞的 Paimon/文件系统 I/O，也不能代替存储端 I/O 超时；不会启动超时后仍在后台继续扫描的查询线程。需要用客户表布局、存储和代表性数据评估吞吐及裁剪效果。
+存在键过滤只表示可能裁剪，不保证实际裁剪。非键过滤、宽范围过滤仍可能读取大量文件；聚合成本取决于过滤后行数和分组数。行数、分组数限制不等于精确的内存字节上限。超时不能强制中断已阻塞的 Paimon/文件系统 I/O，也不能代替存储端 I/O 超时；超时、外部取消或回调出错会请求取消作业，停止后续数据回调。正在执行的回调和阻塞 I/O 可能延迟资源释放。需要用客户表布局、存储和代表性数据评估吞吐及裁剪效果。
 
 ### 返回类型与数值边界
 
@@ -241,7 +253,7 @@ ORDER BY CAST(CreationTime AS DATE)
 
 SUM/AVG 对所有数值类型返回 BigDecimal，AVG 使用 DECIMAL128 舍入。SUM/AVG 遇到 NaN 或正负无穷会明确报数据错误，调用方应丢弃已收到的批次。MIN/MAX 和 ORDER BY 的顺序为 -Infinity < 有限数值 < +Infinity < NaN；正负零相等。`GROUP BY` 同样把正负零归入同一分组，所有 NaN 也归入同一分组。COUNT 和普通投影允许上述浮点特殊值。
 
-不支持选择或在表达式中引用 ARRAY/MAP/MULTISET/ROW 列；含复杂列的表请显式列出标量列。ORDER BY 未加引号的别名忽略大小写，带引号的别名精确匹配；当前 JSqlParser 4.4 不接受标识符内部双写双引号的语法。WHERE 比较支持列在左右任一侧；DATE(column) 不受支持，请使用 CAST(column AS DATE)。
+不支持选择或在表达式中引用 ARRAY/MAP/MULTISET/ROW 列；含复杂列的表请显式列出标量列。ORDER BY 未加引号的别名忽略大小写，带引号的别名精确匹配；不接受标识符内部双写双引号的语法。WHERE 比较支持列在左右任一侧；DATE(column) 不受支持，请使用 CAST(column AS DATE)。
 
 截止时间与耗时在生命周期准入完成后开始计算，包含 catalog、规划、读取、排序及结果构建。排序取消时丢弃内部缓冲，不发布部分排序结果。
 

@@ -41,6 +41,16 @@ final class PaimonQueryLimits {
         if (listener instanceof java.util.function.Consumer) ((java.util.function.Consumer<java.util.List<java.util.Map<String, String>>>) listener).accept(columns);
     }
 
+    long remainingNanos() {
+        return timeoutNanos == 0 ? Long.MAX_VALUE : Math.max(0L, timeoutNanos - (clock.getAsLong() - started));
+    }
+
+    @SuppressWarnings("unchecked")
+    void registerCancel(Runnable cancel) {
+        Object hook = params.get("inspectRegisterCancel");
+        if (hook instanceof java.util.function.Consumer) ((java.util.function.Consumer<Runnable>) hook).accept(cancel);
+    }
+
     void check() throws SQLTimeoutException, InterruptedException {
         if (Thread.currentThread().isInterrupted()) { throw new InterruptedException("Paimon executeQuery interrupted"); }
         if (timeoutNanos > 0 && clock.getAsLong() - started >= timeoutNanos) {
