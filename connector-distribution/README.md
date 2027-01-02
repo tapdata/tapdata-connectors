@@ -15,17 +15,23 @@ and retries. Downloads report byte progress every ten seconds while data arrives
 Requests have a one-hour wall-clock limit covering connection setup, transfer,
 and all retries, in addition to socket inactivity timeouts. This uses POSIX timers
 in the publisher's main thread on the Linux CI runner; continuously trickling
-responses cannot extend the deadline. Upload steps default to 120 minutes and final inventory verification/BOM
+responses cannot extend the deadline. Upload steps default to 300 minutes and final inventory verification/BOM
 publication to 180 minutes. Override these with positive integer Actions Variables
 `CONNECTOR_UPLOAD_TIMEOUT_MINUTES` and `CONNECTOR_FINALIZE_TIMEOUT_MINUTES`
 respectively (both must fit within the 480-minute job limit). A timeout fails the
 run; rerun the workflow to resume its immutable Nexus release plan.
 
 Batch preparation probes JARs with HEAD and stops at the first hit. During
-synchronization the publisher compares SHA-256 digests from Nexus HEAD responses
-or Maven sidecars, checking that each JAR exists. Missing or conflicting digests
-trigger full reads. A new upload is verified against the server's SHA-256 header
-or by reading back the bytes. Existing releases are never overwritten.
+synchronization, existing JARs can be verified by SHA-256 headers or Maven
+sidecars. For pinned Nexus 3 endpoints, the publisher can also use the asset
+search API on the same host and pinned IP. Only a unique match for repository,
+path and byte count with a valid SHA-256 is accepted. Conflicting digests
+trigger a byte comparison.
+
+New uploads require a server SHA-256 (header or asset search) or full readback
+to a temporary file for hashing. A client-written sidecar alone cannot verify
+a new upload. Reposilite endpoints skip Nexus search because that index can
+describe a different backend. Existing releases are never overwritten.
 
 Within a request, interrupted JAR downloads with a known size and strong ETag
 retry with Range and If-Range. A full response replaces partial bytes. Invalid
@@ -201,7 +207,9 @@ the version, so Nexus must still reject concurrent redeployment.
 
 A release processes selected connectors in serial batches of **at most 10**.
 Each batch prepares its missing-JAR list, builds without credentials, then uploads
-to both repositories in a separate job before the next batch starts.
+to both repositories. CI passes `--workers 2` to overlap up to two independent
+connectors per batch in separate processes. Each keeps its own request deadline.
+The CLI defaults to one worker. Final inventory and BOM publication stay serial.
 For 23 selected connectors the batches are 10, 10, and 3. There is one complete
 BOM for the release, published after every connector JAR and POM is present in
 both environments. A single workflow run continues through all batches; the
